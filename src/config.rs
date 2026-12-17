@@ -222,7 +222,7 @@ pub fn resolve_settings(cli: &CliOverrides, config: &ConfigData) -> ResolvedSett
         "default".to_string()
     };
 
-    let size = cli.size.or(config.size).unwrap_or(25);
+    let size = cli.size.or(config.size).unwrap_or(50);
     let db = cli
         .db
         .clone()

@@ -92,7 +92,7 @@ pub struct CliArgs {
     #[arg(long = "history", num_args = 0..=1, default_missing_value = "20", value_name = "N", help = "Print saved test history from SQLite to stdout (default: 20 runs, 0 for all)")]
     pub history: Option<usize>,
 
-    #[arg(short = 's', long = "size", value_parser = clap::value_parser!(u32).range(25..=100), help = "Download payload size preset in MB: 25 (default), 50, or 100")]
+    #[arg(short = 's', long = "size", value_parser = clap::value_parser!(u32).range(25..=100), help = "Download payload size preset in MB: 25, 50 (default), or 100")]
     pub size: Option<u32>,
 
     #[arg(
