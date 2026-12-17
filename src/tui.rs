@@ -1568,20 +1568,17 @@ impl BlipTuiApp {
                 (format!("{:>3}  ", row.id), style_cell(colors.muted, false)),
             ];
 
-            let (date_part, time_part) = if let Some((d, t)) = row.tested_at.split_once(' ') {
+            let disp_dt = if let Some((d, t)) = row.tested_at.split_once(' ') {
                 let short_d = if compact && d.len() >= 10 {
                     &d[5..]
                 } else {
                     d
                 };
-                (short_d.to_string(), format!(" {t}  "))
+                format!("{short_d} {t}  ")
             } else {
-                (String::new(), format!("{:<16}  ", row.tested_at))
+                format!("{:<16}  ", row.tested_at)
             };
-            if !date_part.is_empty() {
-                cols_data.push((date_part, style_cell(colors.muted, false)));
-            }
-            cols_data.push((time_part, style_cell(colors.white, selected)));
+            cols_data.push((disp_dt, style_cell(colors.muted, false)));
 
             cols_data.push((
                 format!("{:>5.1} ms  ", row.ping_ms),

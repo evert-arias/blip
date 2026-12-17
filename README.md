@@ -187,8 +187,8 @@ The TUI needs a terminal of at least **82×27** characters. Smaller windows show
 # Run a speed test and print logs plus a summary
 blip --cli
 
-# Use a larger payload preset (50 MB down / 20 MB up)
-blip --cli --size 50
+# Use the largest payload preset (100 MB down / 25 MB up)
+blip --cli --size 100
 
 # Run with Privacy Mode enabled
 blip --cli --privacy
@@ -387,8 +387,8 @@ metadata, and exits non-zero if a check fails.
 
 | Preset | Download payload | Upload payload |
 | :--- | :---: | :---: |
-| `25 MB` *(default)* | 25 MB | 10 MB |
-| `50 MB` | 50 MB | 20 MB |
+| `25 MB` | 25 MB | 10 MB |
+| `50 MB` *(default)* | 50 MB | 20 MB |
 | `100 MB` | 100 MB | 25 MB |
 
 ---
@@ -408,7 +408,7 @@ Enable with `-p` / `--privacy`, or press `P` in the TUI. `blip` redacts sensitiv
 
 ## Data and storage
 
-- Everything is stored locally in SQLite at `~/.blip/history.db` (override with `--db`).
+- Everything is stored locally in SQLite at `~/.blip/history.db` (override with `--db`): test runs in `results`, and TUI preferences (`theme`, `privacy`, `size`, `trends_mode`) in `preferences`.
 - Use `--no-save` for one-off CLI tests, or press `D` in the TUI to delete a run.
 - New columns are added through idempotent migrations, so older databases upgrade in place.
 - `blip` contains no telemetry, analytics, or accounts. Network calls are limited to the speed test endpoints and an optional GitHub Releases update check (disable with `BLIP_NO_UPDATE_CHECK=1`).
@@ -432,7 +432,7 @@ Optional defaults live in `~/.blip/config.json` (override the path with `BLIP_CO
 }
 ```
 
-- Precedence is **CLI flag > environment variable > config file > terminal auto-detection > built-in default**.
+- Precedence is **CLI flag > environment variable > config file > saved TUI preferences > terminal auto-detection > built-in default**.
 - `size` must be `25`, `50`, or `100`; `update_interval` accepts seconds or `30s`/`15m`/`24h`/`7d`; `theme` must be one of the built-in theme names (also overridable with `BLIP_THEME`).
 - Unknown or invalid keys are reported on stderr and ignored, so a bad config never stops `blip` from running.
 - Omitting `unicode` lets `blip` auto-detect (`TERM=dumb` → ASCII). Set `unicode` to `true`/`false` to force a mode. `BLIP_NO_UNICODE=1` also forces ASCII.

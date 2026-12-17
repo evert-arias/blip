@@ -100,8 +100,8 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
 
 ### Speed Test Pipeline
 - **Payload Presets (`SIZE_PRESETS`):**
-  1. `25 MB` (Default): 25 MB download / 10 MB upload
-  2. `50 MB`: 50 MB download / 20 MB upload
+  1. `25 MB`: 25 MB download / 10 MB upload
+  2. `50 MB` (Default): 50 MB download / 20 MB upload
   3. `100 MB`: 100 MB download / 25 MB upload
 - **Primary Target (`speed.cloudflare.com`):**
   - Metadata: `GET /meta` (extracts `asn`, `asOrganization`, `city`, `region`, `country`, `clientIp`, `colo`).
@@ -121,6 +121,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
 
 ### SQLite Storage (`~/.blip/history.db`)
 - Table `results`: `id`, `tested_at`, `ping_ms`, `download_mbps`, `upload_mbps`, `isp`, `location`, `ip`, `iface`, `vpn`, `down_mb`, `up_mb`, `edge`.
+- Table `preferences`: `key`, `value` (persists TUI `size`, `privacy`, `theme`, `trends_mode`).
 - Any new columns must be added via idempotent `ALTER TABLE` checks in `HistoryStore::init_and_migrate()` so existing user databases upgrade seamlessly.
 
 ### Update Check (`~/.blip/update.json`)
