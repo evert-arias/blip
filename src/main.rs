@@ -14,10 +14,11 @@ use crate::cli::{
     render_man_page, resolve_cli_format, run_cli_check_update, run_cli_history, run_cli_test,
     CliArgs, OutputFormat,
 };
-use crate::config::{load_config, resolve_settings, CliOverrides};
+use crate::config::{load_config, resolve_settings, CliOverrides, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
 use crate::doctor::run_doctor;
-use crate::tui::run_tui;
+use crate::theme::THEME_ORDER;
+use crate::tui::{run_tui, ExplicitPrefs};
 use crate::update::UPDATE_INTERVAL_ENV;
 
 #[cfg(test)]
@@ -119,6 +120,18 @@ fn main() {
         std::process::exit(code);
     }
 
+    let env_theme = std::env::var(THEME_ENV)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let explicit = ExplicitPrefs {
+        size: overrides.size.is_some() || config.size.is_some(),
+        privacy: overrides.privacy.is_some() || config.privacy.is_some(),
+        theme: overrides.theme.is_some()
+            || THEME_ORDER.contains(&env_theme.as_str())
+            || config.theme.is_some(),
+    };
+
     match run_tui(
         settings.db,
         preset_idx,
@@ -126,6 +139,7 @@ fn main() {
         settings.no_color,
         settings.theme,
         !args.no_update_check,
+        explicit,
     ) {
         Ok(code) => std::process::exit(code),
         Err(e) => {

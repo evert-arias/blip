@@ -17,12 +17,12 @@ use ratatui::{Frame, Terminal};
 
 use crate::constants::{
     build_logo_lines, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars, render_sparkline,
-    render_sparkline_live, render_thick_bar, split_legacy_iface_vpn, to_ascii, use_unicode,
-    SIZE_PRESETS, VERSION,
+    render_sparkline_live, render_thick_bar, size_preset_for_mb, split_legacy_iface_vpn, to_ascii,
+    use_unicode, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestPhase, TestResult};
 use crate::history::{HistoryRow, HistoryStore};
-use crate::theme::{next_theme, TuiColors};
+use crate::theme::{next_theme, normalize_theme_name, TuiColors};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
     default_update_cache_path, detect_install_channel, open_url, release_notes_enabled,
@@ -41,6 +41,13 @@ enum ModalKind {
 enum TrendsMode {
     Speed,
     Latency,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExplicitPrefs {
+    pub size: bool,
+    pub privacy: bool,
+    pub theme: bool,
 }
 
 pub struct BlipTuiApp {
@@ -75,10 +82,41 @@ impl BlipTuiApp {
         no_color: bool,
         theme: String,
         check_updates: bool,
+        explicit: ExplicitPrefs,
     ) -> rusqlite::Result<Self> {
         let store = HistoryStore::open(&db_path)?;
         let rows = store.fetch_all().unwrap_or_default();
         let runner = SpeedTestRunner::new();
+
+        let size_idx = if !explicit.size {
+            store
+                .get_pref("size")
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(size_preset_for_mb)
+                .unwrap_or(size_idx)
+        } else {
+            size_idx
+        };
+        let privacy = if !explicit.privacy {
+            store
+                .get_pref("privacy")
+                .map(|v| matches!(v.as_str(), "true" | "1"))
+                .unwrap_or(privacy)
+        } else {
+            privacy
+        };
+        let theme = if !explicit.theme {
+            store
+                .get_pref("theme")
+                .map(|v| normalize_theme_name(&v).to_string())
+                .unwrap_or(theme)
+        } else {
+            theme
+        };
+        let trends_mode = match store.get_pref("trends_mode").as_deref() {
+            Some("latency") => TrendsMode::Latency,
+            _ => TrendsMode::Speed,
+        };
 
         // Spawn background metadata fetch
         let meta_runner = runner.clone();
@@ -108,7 +146,7 @@ impl BlipTuiApp {
             privacy,
             no_color,
             theme,
-            trends_mode: TrendsMode::Speed,
+            trends_mode,
             modal: ModalKind::None,
             testing: false,
             tick: 0,
@@ -251,6 +289,9 @@ impl BlipTuiApp {
                 }
                 KeyCode::Char('p' | 'P') => {
                     self.privacy = !self.privacy;
+                    let _ = self
+                        .store
+                        .set_pref("privacy", if self.privacy { "true" } else { "false" });
                 }
                 _ => {}
             }
@@ -309,6 +350,9 @@ impl BlipTuiApp {
                 if !self.testing {
                     self.size_idx = (self.size_idx + 1) % SIZE_PRESETS.len();
                     let p = SIZE_PRESETS[self.size_idx];
+                    let _ = self
+                        .store
+                        .set_pref("size", &(p.down_bytes / 1_000_000).to_string());
                     if let Ok(mut st) = self.runner.state.lock() {
                         st.status = to_ascii(&format!(
                             "Test payload set to {} ({} MB ↓ / {} MB ↑)",
@@ -321,6 +365,9 @@ impl BlipTuiApp {
             }
             KeyCode::Char('p' | 'P') => {
                 self.privacy = !self.privacy;
+                let _ = self
+                    .store
+                    .set_pref("privacy", if self.privacy { "true" } else { "false" });
                 if !self.testing {
                     let msg = if self.privacy {
                         "Privacy Mode enabled (PII masked)"
@@ -334,6 +381,7 @@ impl BlipTuiApp {
             }
             KeyCode::Char('c' | 'C') => {
                 self.theme = next_theme(&self.theme).to_string();
+                let _ = self.store.set_pref("theme", &self.theme);
                 if !self.testing {
                     if let Ok(mut st) = self.runner.state.lock() {
                         st.status = format!("Theme: {}", self.theme);
@@ -345,6 +393,14 @@ impl BlipTuiApp {
                     TrendsMode::Speed => TrendsMode::Latency,
                     TrendsMode::Latency => TrendsMode::Speed,
                 };
+                let _ = self.store.set_pref(
+                    "trends_mode",
+                    if self.trends_mode == TrendsMode::Latency {
+                        "latency"
+                    } else {
+                        "speed"
+                    },
+                );
                 if !self.testing {
                     let lbl = match self.trends_mode {
                         TrendsMode::Latency => "Latency & Jitter",
@@ -1928,6 +1984,7 @@ impl BlipTuiApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_tui(
     db_path: PathBuf,
     size_idx: usize,
@@ -1935,9 +1992,18 @@ pub fn run_tui(
     no_color: bool,
     theme: String,
     check_updates: bool,
+    explicit: ExplicitPrefs,
 ) -> io::Result<i32> {
-    let mut app = BlipTuiApp::new(db_path, size_idx, privacy, no_color, theme, check_updates)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let mut app = BlipTuiApp::new(
+        db_path,
+        size_idx,
+        privacy,
+        no_color,
+        theme,
+        check_updates,
+        explicit,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();

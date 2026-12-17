@@ -160,6 +160,17 @@ fn test_history_store_crud_and_migration() {
 
     store.delete(rows[0].id).unwrap();
     assert_eq!(store.count().unwrap(), 0);
+
+    // Preferences persistence across reopen
+    assert_eq!(store.get_pref("theme"), None);
+    store.set_pref("theme", "catppuccin").unwrap();
+    store.set_pref("privacy", "true").unwrap();
+    store.set_pref("theme", "nord").unwrap();
+    drop(store);
+
+    let reopened = HistoryStore::open(&db_path).unwrap();
+    assert_eq!(reopened.get_pref("theme").as_deref(), Some("nord"));
+    assert_eq!(reopened.get_pref("privacy").as_deref(), Some("true"));
 }
 
 #[test]
