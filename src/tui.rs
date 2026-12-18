@@ -789,19 +789,21 @@ impl BlipTuiApp {
             );
         }
 
-        // Animated equalizer beside logo when testing
+        // Animated equalizer beside logo when testing (reserve slot to prevent layout shift)
         let info_x = area.x + 24;
-        let meta_x = if self.testing && area.width >= 30 {
-            let bars = pulse_bars()[self.tick % 4];
-            for (i, bar) in bars.iter().enumerate() {
-                let rect = Rect::new(info_x, area.y + 1 + i as u16, 3, 1);
-                f.render_widget(
-                    Paragraph::new(Span::styled(
-                        *bar,
-                        Style::default().fg(logo_col).add_modifier(Modifier::BOLD),
-                    )),
-                    rect,
-                );
+        let meta_x = if area.width >= 30 {
+            if self.testing {
+                let bars = pulse_bars()[self.tick % 4];
+                for (i, bar) in bars.iter().enumerate() {
+                    let rect = Rect::new(info_x, area.y + 1 + i as u16, 3, 1);
+                    f.render_widget(
+                        Paragraph::new(Span::styled(
+                            *bar,
+                            Style::default().fg(logo_col).add_modifier(Modifier::BOLD),
+                        )),
+                        rect,
+                    );
+                }
             }
             info_x + 5
         } else {
