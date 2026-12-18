@@ -12,7 +12,7 @@ use clap::Parser;
 
 use crate::cli::{
     render_man_page, resolve_cli_format, run_cli_check_update, run_cli_history, run_cli_test,
-    CliArgs, OutputFormat,
+    run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat,
 };
 use crate::config::{load_config, resolve_settings, CliOverrides, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
@@ -30,6 +30,14 @@ fn main() {
     if args.man {
         print!("{}", render_man_page());
         std::process::exit(0);
+    }
+
+    if args.install_desktop {
+        std::process::exit(run_install_desktop());
+    }
+
+    if args.uninstall_desktop {
+        std::process::exit(run_uninstall_desktop());
     }
 
     let (config, config_issues) = load_config(None);

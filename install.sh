@@ -7,6 +7,7 @@
 #   BLIP_VERSION       latest (default) or a release tag such as v0.6.0
 #   BLIP_INSTALL_DIR   installation directory (default: ~/.local/bin)
 #   BLIP_REPO          GitHub repository (default: picogeeks/blip)
+#   BLIP_NO_DESKTOP    set to 1/true/yes/on to skip Linux .desktop entry install
 #   BLIP_NO_UNICODE    set to 1/true/yes/on to force the ASCII fallback
 #   NO_COLOR           disable ANSI colours when set
 #
@@ -20,6 +21,7 @@ INSTALL_DIR="${BLIP_INSTALL_DIR:-${XDG_BIN_HOME:-${HOME:-}/.local/bin}}"
 PROG="blip"
 DRY_RUN=0
 UNINSTALL=0
+NO_DESKTOP=0
 UNICODE_MODE="auto"
 
 say() {
@@ -173,6 +175,7 @@ Options:
   -h, --help     Show this help and exit
   --dry-run      Print the detected platform and download URLs
   --uninstall    Remove the installed blip binary
+  --no-desktop   Skip installing the Linux .desktop application menu entry
   --unicode      Force the Unicode block logo and glyphs
   --no-unicode   Use the ASCII fallback logo and glyphs
 
@@ -180,6 +183,7 @@ Environment:
   BLIP_VERSION       latest (default) or a release tag such as v0.6.0
   BLIP_INSTALL_DIR   installation directory (default: ~/.local/bin)
   BLIP_REPO          GitHub repository (default: picogeeks/blip)
+  BLIP_NO_DESKTOP    set to 1/true/yes/on to skip Linux .desktop entry install
   BLIP_NO_UNICODE    set to 1/true/yes/on to force the ASCII fallback
   NO_COLOR           disable ANSI colours when set
 USAGE
@@ -197,6 +201,9 @@ for arg in "$@"; do
         --uninstall)
             UNINSTALL=1
             ;;
+        --no-desktop)
+            NO_DESKTOP=1
+            ;;
         --unicode)
             UNICODE_MODE="unicode"
             ;;
@@ -209,13 +216,29 @@ for arg in "$@"; do
     esac
 done
 
+if [ "$NO_DESKTOP" -eq 0 ]; then
+    case "${BLIP_NO_DESKTOP:-}" in
+        1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn])
+            NO_DESKTOP=1
+            ;;
+    esac
+fi
+
 UNICODE=1
 case "$UNICODE_MODE" in
     ascii)
         UNICODE=0
         ;;
     unicode)
-        UNICODE=1
+        if [ "$NO_DESKTOP" -eq 0 ]; then
+    case "${BLIP_NO_DESKTOP:-}" in
+        1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn])
+            NO_DESKTOP=1
+            ;;
+    esac
+fi
+
+UNICODE=1
         ;;
     *)
         case "${BLIP_NO_UNICODE:-}" in
@@ -272,6 +295,7 @@ case "$INSTALL_DIR" in
         ;;
 esac
 MAN_PATH="$MAN_DIR/man1/${PROG}.1"
+DESKTOP_PATH="${XDG_DATA_HOME:-${HOME:-}/.local/share}/applications/${PROG}.desktop"
 
 if [ "$UNINSTALL" -eq 1 ]; then
     print_header
@@ -291,6 +315,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
         else
             rm -f "$MAN_PATH"
             ok_row 'Removed' "$MAN_PATH"
+        fi
+    fi
+    if [ -e "$DESKTOP_PATH" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            row 'Would remove' "$DESKTOP_PATH"
+        else
+            rm -f "$DESKTOP_PATH"
+            ok_row 'Removed' "$DESKTOP_PATH"
         fi
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -373,6 +405,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
     row 'Checksums' "$SUMS_URL"
     row 'Install dir' "$INSTALL_DIR"
     row 'Man page' "$MAN_PATH"
+    if [ "$OS_NAME" = "linux" ]; then
+        if [ "$NO_DESKTOP" -eq 1 ]; then
+            row 'Desktop' 'skipped (--no-desktop)'
+        else
+            row 'Desktop' "$DESKTOP_PATH"
+        fi
+    fi
     if [ -e "$INSTALL_DIR/$PROG" ]; then
         row 'Installed' "$("$INSTALL_DIR/$PROG" --version 2>/dev/null || echo 'present')"
     fi
@@ -466,6 +505,16 @@ if "$INSTALL_DIR/$PROG" --man > "$TMPDIR/${PROG}.1" 2>/dev/null \
     ok_row 'Man page' "$MAN_PATH"
 else
     note_row 'Man page' "could not write to $MAN_PATH (run: blip --man)"
+fi
+
+if [ "$OS_NAME" = "linux" ]; then
+    if [ "$NO_DESKTOP" -eq 1 ]; then
+        note_row 'Desktop' 'skipped (--no-desktop)'
+    elif "$INSTALL_DIR/$PROG" --install-desktop >/dev/null 2>&1; then
+        ok_row 'Desktop' "$DESKTOP_PATH"
+    else
+        note_row 'Desktop' "could not write to $DESKTOP_PATH (run: blip --install-desktop)"
+    fi
 fi
 
 if [ -n "$PREV_VERSION" ] && [ "$PREV_VERSION" != "$RUN_OUTPUT" ]; then

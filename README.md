@@ -110,7 +110,7 @@ blip --cli
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash
 ```
 
-The installer detects your OS and CPU, downloads the matching binary, verifies its SHA-256 checksum, clears the macOS quarantine attribute, and installs the `blip(1)` manual page (`man blip`). Install somewhere else, pin a release, or preview without changing anything:
+The installer detects your OS and CPU, downloads the matching binary, verifies its SHA-256 checksum, clears the macOS quarantine attribute, installs the `blip(1)` manual page (`man blip`), and on Linux adds a `.desktop` application menu entry (`~/.local/share/applications/blip.desktop`) by default. Install somewhere else, pin a release, skip the desktop entry, or preview without changing anything:
 
 ```bash
 # Custom install directory and a pinned release
@@ -119,6 +119,9 @@ curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh
 
 # Preview the detected platform and URLs
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash -s -- --dry-run
+
+# Skip installing the Linux .desktop application menu entry
+curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash -s -- --no-desktop
 
 # Force the ASCII fallback banner (or --unicode to force the block banner)
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash -s -- --no-unicode
@@ -374,7 +377,7 @@ metadata, and exits non-zero if a check fails.
 | `--json` | `false` | Output the CLI test result as JSON (implies `--cli`) |
 | `--format FMT` | `pretty` | Output format for CLI mode (`pretty`, `simple`, `json`, or `csv`) |
 | `--history [N]` | `20` | Print saved test history from SQLite to `stdout` (`0` for all runs) |
-| `-s`, `--size {25,50,100}` | `25` | Download payload preset in MB (`25`, `50`, or `100`) |
+| `-s`, `--size {25,50,100}` | `50` | Download payload preset in MB (`25`, `50`, or `100`) |
 | `-p`, `--privacy` | `false` | Enable Privacy Mode (redact ISP, location, IPs, device, VPN, edge) |
 | `--no-privacy` | — | Disable Privacy Mode even when the config file enables it |
 | `--no-save` | `false` | Do not save the CLI test result to SQLite history (CLI mode only) |
@@ -382,6 +385,8 @@ metadata, and exits non-zero if a check fails.
 | `--theme NAME` | `default` | Color theme (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) |
 | `--no-color` / `--color` | auto | Force ANSI colors off or on |
 | `--no-unicode` / `--unicode` | auto | Force ASCII or Unicode boxes, bars, and glyphs |
+| `--install-desktop` | `false` | Install a Linux `.desktop` launcher (`~/.local/share/applications/blip.desktop`) and exit |
+| `--uninstall-desktop` | `false` | Remove the Linux `.desktop` launcher and exit |
 
 ### Payload presets
 

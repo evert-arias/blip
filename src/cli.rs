@@ -168,6 +168,20 @@ pub struct CliArgs {
         help = "Use ASCII-only boxes, bars, and glyphs"
     )]
     pub no_unicode: bool,
+
+    #[arg(
+        long = "install-desktop",
+        conflicts_with = "uninstall_desktop",
+        help = "Install a Linux .desktop application menu entry"
+    )]
+    pub install_desktop: bool,
+
+    #[arg(
+        long = "uninstall-desktop",
+        conflicts_with = "install_desktop",
+        help = "Remove the Linux .desktop application menu entry"
+    )]
+    pub uninstall_desktop: bool,
 }
 
 pub const MAN_PAGE_TEMPLATE: &str = include_str!("../man/blip.1");
@@ -1041,4 +1055,111 @@ pub fn run_cli_history(
     println!("{}", out.style(&"─".repeat(102), &["muted"]));
     println!("{}", out.style("by picogeeks", &["muted"]));
     0
+}
+
+pub fn desktop_entry_path(dir_override: Option<&Path>) -> PathBuf {
+    if let Some(dir) = dir_override {
+        return dir.join("blip.desktop");
+    }
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".local/share")
+        });
+    data_home.join("applications").join("blip.desktop")
+}
+
+pub fn render_desktop_entry(exec_path: &Path) -> String {
+    let raw = exec_path.to_string_lossy();
+    let exec_line = if raw.contains(' ') {
+        format!("\"{}\"", raw.replace('"', "\\\""))
+    } else {
+        raw.into_owned()
+    };
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name=blip\n\
+         GenericName=Internet Speed Test\n\
+         Comment=Terminal bandwidth & latency monitor\n\
+         Exec={exec_line}\n\
+         Icon=utilities-terminal\n\
+         Terminal=true\n\
+         Categories=Network;Monitor;ConsoleOnly;\n\
+         Keywords=speedtest;bandwidth;latency;network;\n"
+    )
+}
+
+pub fn install_desktop_entry(
+    dir_override: Option<&Path>,
+    exec_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let exec_path = match exec_override {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe()
+            .map_err(|e| format!("could not resolve blip executable path: {e}"))?,
+    };
+    let dest = desktop_entry_path(dir_override);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&dest, render_desktop_entry(&exec_path))
+        .map_err(|e| format!("could not write {}: {e}", dest.display()))?;
+    Ok(dest)
+}
+
+pub fn uninstall_desktop_entry(dir_override: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let dest = desktop_entry_path(dir_override);
+    if !dest.exists() {
+        return Ok(None);
+    }
+    std::fs::remove_file(&dest)
+        .map_err(|e| format!("could not remove {}: {e}", dest.display()))?;
+    Ok(Some(dest))
+}
+
+pub fn run_install_desktop() -> i32 {
+    if !cfg!(target_os = "linux") {
+        println!("blip: --install-desktop is only supported on Linux.");
+        return 0;
+    }
+    match install_desktop_entry(None, None) {
+        Ok(path) => {
+            println!("Installed desktop entry: {}", path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("blip: {e}");
+            1
+        }
+    }
+}
+
+pub fn run_uninstall_desktop() -> i32 {
+    if !cfg!(target_os = "linux") {
+        println!("blip: --uninstall-desktop is only supported on Linux.");
+        return 0;
+    }
+    match uninstall_desktop_entry(None) {
+        Ok(Some(path)) => {
+            println!("Removed desktop entry: {}", path.display());
+            0
+        }
+        Ok(None) => {
+            println!(
+                "Desktop entry not found: {}",
+                desktop_entry_path(None).display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("blip: {e}");
+            1
+        }
+    }
 }

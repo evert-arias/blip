@@ -312,3 +312,37 @@ fn test_cli_format_flags_and_formatters() {
     assert!(lines[0].starts_with("tested_at,ping_ms,download_mbps,upload_mbps"));
     assert!(lines[1].contains("\"Acme \"\"Fiber\"\" ISP\",\"City, CC\""));
 }
+
+#[test]
+fn test_desktop_entry_install_and_uninstall() {
+    use crate::cli::{
+        install_desktop_entry, render_desktop_entry, uninstall_desktop_entry, CliArgs,
+    };
+    use clap::Parser;
+    use std::path::Path;
+
+    let rendered = render_desktop_entry(Path::new("/usr/local/bin/blip"));
+    assert!(rendered.contains("Type=Application"));
+    assert!(rendered.contains("Terminal=true"));
+    assert!(rendered.contains("Exec=/usr/local/bin/blip"));
+
+    let quoted = render_desktop_entry(Path::new("/tmp/my dir/blip"));
+    assert!(quoted.contains("Exec=\"/tmp/my dir/blip\""));
+
+    let dir = TempDir::new().unwrap();
+    let app_dir = dir.path().join("applications");
+    let installed =
+        install_desktop_entry(Some(&app_dir), Some(Path::new("/usr/local/bin/blip"))).unwrap();
+    assert_eq!(installed, app_dir.join("blip.desktop"));
+    assert!(installed.exists());
+
+    let removed = uninstall_desktop_entry(Some(&app_dir)).unwrap();
+    assert_eq!(removed.as_deref(), Some(installed.as_path()));
+    assert!(!installed.exists());
+    assert_eq!(uninstall_desktop_entry(Some(&app_dir)).unwrap(), None);
+
+    let inst_cli = CliArgs::try_parse_from(["blip", "--install-desktop"]).unwrap();
+    assert!(inst_cli.install_desktop);
+    let uninst_cli = CliArgs::try_parse_from(["blip", "--uninstall-desktop"]).unwrap();
+    assert!(uninst_cli.uninstall_desktop);
+}
