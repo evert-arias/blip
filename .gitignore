@@ -1,4 +1,7 @@
 /target/
+/dist/
+/npm-dist/
+node_modules/
 *.db
 *.bak
 .DS_Store

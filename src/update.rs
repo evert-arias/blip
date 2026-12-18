@@ -356,6 +356,7 @@ pub fn channel_label(channel: &str) -> &'static str {
         "pipx" => "pipx",
         "aur" => "Arch (AUR)",
         "pip" => "pip / PyPI",
+        "npm" => "npm",
         "cargo" => "Cargo",
         "source" => "source checkout",
         _ => "standalone binary",
@@ -367,7 +368,7 @@ pub fn detect_install_channel() -> String {
         let norm = fake.trim().to_lowercase();
         if matches!(
             norm.as_str(),
-            "standalone" | "homebrew" | "pipx" | "aur" | "pip" | "cargo" | "source"
+            "standalone" | "homebrew" | "pipx" | "aur" | "pip" | "npm" | "cargo" | "source"
         ) {
             return norm;
         }
@@ -380,6 +381,9 @@ pub fn detect_install_channel() -> String {
         }
         if text.contains("/pipx/venvs/") {
             return "pipx".to_string();
+        }
+        if text.contains("/node_modules/@picogeeks/blip-speedtest-") {
+            return "npm".to_string();
         }
         if text == "/usr/bin/blip" && Path::new("/var/lib/pacman").is_dir() {
             return "aur".to_string();
@@ -399,9 +403,10 @@ pub fn upgrade_command(channel: &str) -> String {
         "standalone" => format!("curl -fsSL {RELEASES_URL}/latest/download/install.sh | bash"),
         "homebrew" => "brew upgrade blip-speedtest".to_string(),
         "pipx" => "pipx upgrade blip-speedtest".to_string(),
-        "aur" => "yay -Syu blip-speedtest".to_string(),
+        "aur" => "yay -Syu blip-speedtest-bin".to_string(),
         "pip" => "python3 -m pip install --user --upgrade blip-speedtest".to_string(),
-        "cargo" => "cargo install blip --force".to_string(),
+        "npm" => "npm install -g @picogeeks/blip-speedtest@latest".to_string(),
+        "cargo" => "cargo install blip-speedtest --force".to_string(),
         "source" => "git pull && cargo build --release".to_string(),
         _ => format!("See {RELEASES_URL}/latest"),
     }

@@ -10,8 +10,8 @@ use crate::doctor::run_doctor;
 use crate::history::HistoryStore;
 use crate::theme::{next_theme, normalize_theme_name};
 use crate::update::{
-    is_newer, parse_update_interval, parse_version, remember_update_prompt,
-    should_auto_prompt_update, update_badge_text, UpdateInfo,
+    channel_label, is_newer, parse_update_interval, parse_version, remember_update_prompt,
+    should_auto_prompt_update, update_badge_text, upgrade_command, UpdateInfo,
 };
 
 #[test]
@@ -231,6 +231,11 @@ fn test_update_version_and_prompt_logic() {
         30,
         100
     ));
+    assert_eq!(channel_label("npm"), "npm");
+    assert_eq!(upgrade_command("npm"), "npm install -g @picogeeks/blip-speedtest@latest");
+    assert_eq!(upgrade_command("cargo"), "cargo install blip-speedtest --force");
+    assert_eq!(upgrade_command("homebrew"), "brew upgrade blip-speedtest");
+    assert_eq!(upgrade_command("aur"), "yay -Syu blip-speedtest-bin");
 }
 
 #[test]
