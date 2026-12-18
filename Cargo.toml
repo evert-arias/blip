@@ -10,7 +10,8 @@ repository = "https://github.com/picogeeks/blip"
 keywords = ["speedtest", "bandwidth", "latency", "tui", "cli"]
 categories = ["command-line-utilities", "network-programming"]
 exclude = [
-    "assets/",
+    "assets/*",
+    "!assets/blip.svg",
     "npm/",
     "packaging/",
     "docs/",
