@@ -237,7 +237,7 @@ jobs:
             blip-linux-arm64 \
             blip; do
             echo "Publishing ${pkg}..."
-            npm publish "npm-dist/${pkg}" --access public
+            npm publish "./npm-dist/${pkg}" --access public
           done
 
   update-homebrew-tap:
