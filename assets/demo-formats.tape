@@ -5,7 +5,7 @@
 
 Output assets/demo-formats.gif
 
-Set FontSize 20
+Set FontSize 24
 Set Width 1360
 Set Height 820
 Set Padding 12
