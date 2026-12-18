@@ -296,6 +296,7 @@ case "$INSTALL_DIR" in
 esac
 MAN_PATH="$MAN_DIR/man1/${PROG}.1"
 DESKTOP_PATH="${XDG_DATA_HOME:-${HOME:-}/.local/share}/applications/${PROG}.desktop"
+DESKTOP_ICON_PATH="${XDG_DATA_HOME:-${HOME:-}/.local/share}/icons/hicolor/scalable/apps/${PROG}.svg"
 
 if [ "$UNINSTALL" -eq 1 ]; then
     print_header
@@ -323,6 +324,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
         else
             rm -f "$DESKTOP_PATH"
             ok_row 'Removed' "$DESKTOP_PATH"
+        fi
+    fi
+    if [ -e "$DESKTOP_ICON_PATH" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            row 'Would remove' "$DESKTOP_ICON_PATH"
+        else
+            rm -f "$DESKTOP_ICON_PATH"
+            ok_row 'Removed' "$DESKTOP_ICON_PATH"
         fi
     fi
     if [ "$DRY_RUN" -eq 1 ]; then

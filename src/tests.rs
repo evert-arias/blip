@@ -148,6 +148,7 @@ fn test_history_store_crud_and_migration() {
             25.0,
             10.0,
             "BLR (Bengaluru, IN)",
+            "hetzner-nbg1",
         )
         .unwrap();
 
@@ -157,6 +158,7 @@ fn test_history_store_crud_and_migration() {
     assert_eq!(rows[0].ping_ms, 12.3);
     assert_eq!(rows[0].download_mbps, 150.57);
     assert_eq!(rows[0].isp, "TestISP");
+    assert_eq!(rows[0].server, "hetzner-nbg1");
 
     store.delete(rows[0].id).unwrap();
     assert_eq!(store.count().unwrap(), 0);
@@ -316,7 +318,8 @@ fn test_cli_format_flags_and_formatters() {
 #[test]
 fn test_desktop_entry_install_and_uninstall() {
     use crate::cli::{
-        install_desktop_entry, render_desktop_entry, uninstall_desktop_entry, CliArgs,
+        desktop_icon_path, install_desktop_entry, render_desktop_entry, uninstall_desktop_entry,
+        CliArgs,
     };
     use clap::Parser;
     use std::path::Path;
@@ -324,6 +327,7 @@ fn test_desktop_entry_install_and_uninstall() {
     let rendered = render_desktop_entry(Path::new("/usr/local/bin/blip"));
     assert!(rendered.contains("Type=Application"));
     assert!(rendered.contains("Terminal=true"));
+    assert!(rendered.contains("Icon=blip"));
     assert!(rendered.contains("Exec=/usr/local/bin/blip"));
 
     let quoted = render_desktop_entry(Path::new("/tmp/my dir/blip"));
@@ -335,14 +339,85 @@ fn test_desktop_entry_install_and_uninstall() {
         install_desktop_entry(Some(&app_dir), Some(Path::new("/usr/local/bin/blip"))).unwrap();
     assert_eq!(installed, app_dir.join("blip.desktop"));
     assert!(installed.exists());
+    let icon_file = desktop_icon_path(Some(&app_dir));
+    assert!(icon_file.exists());
 
     let removed = uninstall_desktop_entry(Some(&app_dir)).unwrap();
     assert_eq!(removed.as_deref(), Some(installed.as_path()));
     assert!(!installed.exists());
+    assert!(!icon_file.exists());
     assert_eq!(uninstall_desktop_entry(Some(&app_dir)).unwrap(), None);
 
     let inst_cli = CliArgs::try_parse_from(["blip", "--install-desktop"]).unwrap();
     assert!(inst_cli.install_desktop);
     let uninst_cli = CliArgs::try_parse_from(["blip", "--uninstall-desktop"]).unwrap();
     assert!(uninst_cli.uninstall_desktop);
+}
+
+#[test]
+fn test_server_catalog_and_resolution() {
+    use crate::cli::CliArgs;
+    use crate::servers::{
+        builtin_servers, filter_servers, load_server_catalog, parse_librespeed_json,
+        resolve_server, ProviderKind,
+    };
+    use clap::Parser;
+
+    let sample = r#"[
+        {
+            "id": 42,
+            "name": "Brussels, Belgium (BE)",
+            "server": "//speed.example.be/backend/",
+            "dlURL": "garbage.php",
+            "ulURL": "empty.php",
+            "pingURL": "empty.php"
+        },
+        {
+            "id": 99,
+            "name": "Plain HTTP",
+            "server": "http://insecure.example.com/"
+        }
+    ]"#;
+    let parsed = parse_librespeed_json(sample);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].id, "ls-42");
+    assert_eq!(parsed[0].country, "BE");
+    assert_eq!(parsed[0].provider, ProviderKind::LibreSpeed);
+    assert_eq!(
+        parsed[0].down_url,
+        "https://speed.example.be/backend/garbage.php"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let cache = dir.path().join("servers.json");
+    std::fs::write(&cache, sample).unwrap();
+    let catalog = load_server_catalog(&cache, false);
+    assert!(catalog.len() > builtin_servers().len());
+
+    let by_cc = resolve_server(None, Some("be"), &catalog).unwrap();
+    assert_eq!(by_cc.id, "ls-42");
+
+    let by_id = resolve_server(Some("hetzner-nbg1"), None, &catalog).unwrap();
+    assert_eq!(by_id.country, "DE");
+
+    let custom = resolve_server(Some("https://speed.example.org/100MB.bin"), None, &catalog)
+        .unwrap();
+    assert_eq!(custom.host, "speed.example.org");
+    assert_eq!(custom.provider, ProviderKind::StaticHttp);
+
+    assert!(resolve_server(None, Some("ZZ"), &catalog).is_err());
+    assert_eq!(filter_servers(&catalog, "brussels").len(), 1);
+
+    let cli = CliArgs::try_parse_from([
+        "blip",
+        "--list-servers",
+        "--country",
+        "BE",
+        "--server",
+        "ls-42",
+    ])
+    .unwrap();
+    assert!(cli.list_servers);
+    assert_eq!(cli.country.as_deref(), Some("BE"));
+    assert_eq!(cli.server.as_deref(), Some("ls-42"));
 }

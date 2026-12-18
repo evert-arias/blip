@@ -86,9 +86,9 @@ for all runs).
 .BR \-s ", " \-\-size " " \fIMB\fR
 Select the download payload preset in megabytes:
 .B 25
-(default: 25 MB down / 10 MB up),
+(25 MB down / 10 MB up),
 .B 50
-(50 MB down / 20 MB up), or
+(default: 50 MB down / 20 MB up), or
 .B 100
 (100 MB down / 25 MB up).
 .TP
@@ -130,6 +130,31 @@ Force ANSI colors off or on, overriding terminal auto-detection and
 .TP
 .BR \-\-no\-unicode " / " \-\-unicode
 Force ASCII or Unicode box-drawing, bars, sparklines, and glyphs.
+.TP
+.BI \-\-server " ID_OR_URL"
+Select a test server by ID, name, or HTTPS URL (default:
+.BR cloudflare ).
+.TP
+.BI \-\-country " CC"
+Select a test server by 2-letter country code (e.g.,
+.BR BE ", " DE ", " US ).
+.TP
+.B \-\-list\-servers
+List available test servers (filterable with
+.BR \-\-country ,
+supports
+.BR \-\-json )
+and exit.
+.TP
+.B \-\-install\-desktop
+Install a Linux
+.I .desktop
+application menu entry and exit.
+.TP
+.B \-\-uninstall\-desktop
+Remove the Linux
+.I .desktop
+application menu entry and exit.
 .SH TUI KEYBINDINGS
 The interactive TUI requires a terminal of at least
 .B 82x27
@@ -168,6 +193,9 @@ and Latency & Jitter
 Cycle the active color theme in the main view; copy the upgrade command in the
 update popup.
 .TP
+.B G
+Open the Server / Country picker modal.
+.TP
 .B P
 Toggle Privacy Mode.
 .TP
@@ -192,8 +220,10 @@ Supported keys:
 .BR unicode " (boolean),"
 .BR db " (path string),"
 .BR update_interval " (seconds or e.g. \(dq24h\(dq),"
+.BR theme " (theme name),"
+.BR server " (server ID, name, or HTTPS URL),"
 and
-.BR theme " (theme name)."
+.BR country " (2-letter country code)."
 Unknown or invalid keys are reported on standard error and ignored.
 .SH ENVIRONMENT
 .TP
@@ -225,10 +255,13 @@ Disable ANSI color output when set.
 .SH FILES
 .TP
 .I ~/.blip/history.db
-SQLite database storing test results.
+SQLite database storing test results and saved TUI preferences.
 .TP
 .I ~/.blip/config.json
 Optional JSON configuration file.
+.TP
+.I ~/.blip/servers.json
+Cached LibreSpeed public server directory.
 .TP
 .I ~/.blip/update.json
 Cached GitHub Releases update-check state.

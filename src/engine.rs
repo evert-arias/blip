@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::constants::{parse_colo_info, USER_AGENT_BROWSER, VPN_PREFIXES};
+use crate::servers::{ProviderKind, ServerSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestPhase {
@@ -307,24 +308,40 @@ impl SpeedTestRunner {
         }
     }
 
-    pub fn run_test(&self, down_bytes: u64, up_bytes: u64) -> Result<TestResult, TestError> {
-        match self.run_cloudflare_test(down_bytes, up_bytes) {
+    pub fn run_test_with_server(
+        &self,
+        server: &ServerSpec,
+        down_bytes: u64,
+        up_bytes: u64,
+    ) -> Result<TestResult, TestError> {
+        match self.run_server_test(server, down_bytes, up_bytes) {
             Ok(res) => Ok(res),
             Err(TestError::Cancelled) => Err(TestError::Cancelled),
-            Err(TestError::Permission(_)) => self.run_fallback_test(down_bytes, up_bytes),
-            Err(e) => {
-                // On HTTP 403 or similar block, try fallback; otherwise propagate or fallback
-                if e.to_string().contains("403") {
-                    self.run_fallback_test(down_bytes, up_bytes)
+            Err(e) if server.is_cloudflare() => {
+                if matches!(e, TestError::Permission(_)) || e.to_string().contains("403") {
+                    let fallback = ServerSpec {
+                        id: "hetzner-nbg1".to_string(),
+                        name: "Hetzner Nuremberg (Fallback)".to_string(),
+                        country: "DE".to_string(),
+                        location: "Nuremberg, DE".to_string(),
+                        provider: ProviderKind::StaticHttp,
+                        host: "nbg1-speed.hetzner.com".to_string(),
+                        ping_url: "https://nbg1-speed.hetzner.com/100MB.bin".to_string(),
+                        down_url: "https://nbg1-speed.hetzner.com/100MB.bin".to_string(),
+                        up_url: "https://postman-echo.com/post".to_string(),
+                    };
+                    self.run_server_test(&fallback, down_bytes, up_bytes)
                 } else {
                     Err(e)
                 }
             }
+            Err(e) => Err(e),
         }
     }
 
-    pub fn run_cloudflare_test(
+    fn run_server_test(
         &self,
+        server: &ServerSpec,
         down_bytes: u64,
         up_bytes: u64,
     ) -> Result<TestResult, TestError> {
@@ -332,23 +349,40 @@ impl SpeedTestRunner {
         {
             let mut st = self.state.lock().unwrap();
             st.phase = TestPhase::Ping;
-            st.status = "Measuring latency (ping)...".to_string();
+            st.status = if server.is_cloudflare() {
+                "Measuring latency (ping)...".to_string()
+            } else {
+                format!("{} — Measuring latency...", server.name)
+            };
             st.progress = 0.12;
-            st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
+            st.edge_server = server.edge_label();
+            if !server.is_cloudflare() {
+                st.colo_code = server.country.clone();
+                st.colo_display = server.colo_label();
+            }
         }
 
-        // Warmup request
-        let warm =
-            Self::apply_browser_headers(agent.get("https://speed.cloudflare.com/__down?bytes=0"))
-                .call()
-                .map_err(|e| match e {
-                    ureq::Error::Status(403, _) => {
-                        TestError::Permission("Cloudflare returned 403".to_string())
-                    }
-                    ureq::Error::Status(code, _) => TestError::Other(format!("HTTP {code}")),
-                    other => TestError::Other(other.to_string()),
-                })?;
-        let _ = std::io::copy(&mut warm.into_reader(), &mut std::io::sink());
+        let do_ping_req = || -> Result<(), TestError> {
+            let req = match server.provider {
+                ProviderKind::Cloudflare => Self::apply_browser_headers(agent.get(&server.ping_url)),
+                ProviderKind::LibreSpeed => {
+                    agent.get(&server.ping_url).set("User-Agent", USER_AGENT_BROWSER)
+                }
+                ProviderKind::StaticHttp => {
+                    agent.head(&server.ping_url).set("User-Agent", USER_AGENT_BROWSER)
+                }
+            };
+            let resp = req.call().map_err(|e| match e {
+                ureq::Error::Status(403, _) => TestError::Permission("HTTP 403".to_string()),
+                ureq::Error::Status(code, _) => TestError::Other(format!("HTTP {code}")),
+                other => TestError::Other(other.to_string()),
+            })?;
+            let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
+            Ok(())
+        };
+
+        // Warmup
+        do_ping_req()?;
 
         let mut pings = Vec::with_capacity(4);
         for i in 0..4 {
@@ -356,12 +390,7 @@ impl SpeedTestRunner {
                 return Err(TestError::Cancelled);
             }
             let t0 = Instant::now();
-            let r = Self::apply_browser_headers(
-                agent.get("https://speed.cloudflare.com/__down?bytes=0"),
-            )
-            .call()
-            .map_err(|e| TestError::Other(e.to_string()))?;
-            let _ = std::io::copy(&mut r.into_reader(), &mut std::io::sink());
+            do_ping_req()?;
             pings.push(t0.elapsed().as_secs_f64() * 1000.0);
             let mut st = self.state.lock().unwrap();
             st.progress = 0.14 + (i as f64 + 1.0) * 0.04;
@@ -374,65 +403,75 @@ impl SpeedTestRunner {
         }
 
         // Download phase
-        let down_mb_target = down_bytes as f64 / 1_000_000.0;
+        let (down_url, target_down, use_range) = match server.provider {
+            ProviderKind::Cloudflare => (
+                format!("{}?bytes={down_bytes}", server.down_url),
+                down_bytes,
+                false,
+            ),
+            ProviderKind::LibreSpeed => {
+                let ck = (down_bytes / 1_000_000).clamp(1, 100);
+                let sep = if server.down_url.contains('?') { '&' } else { '?' };
+                (
+                    format!("{}{}ckSize={ck}", server.down_url, sep),
+                    down_bytes,
+                    false,
+                )
+            }
+            ProviderKind::StaticHttp => (server.down_url.clone(), down_bytes.min(100_000_000), true),
+        };
+
         {
             let mut st = self.state.lock().unwrap();
             st.phase = TestPhase::Download;
-            st.status = format!("Testing download throughput ({down_mb_target:.0} MB)...");
+            st.status = format!(
+                "Testing download throughput ({:.0} MB)...",
+                target_down as f64 / 1_000_000.0
+            );
         }
-        let t0 = Instant::now();
-        let down_url = format!("https://speed.cloudflare.com/__down?bytes={down_bytes}");
-        let resp = Self::apply_browser_headers(agent.get(&down_url))
+
+        let mut down_req = match server.provider {
+            ProviderKind::Cloudflare => Self::apply_browser_headers(agent.get(&down_url)),
+            _ => agent.get(&down_url).set("User-Agent", USER_AGENT_BROWSER),
+        };
+        if use_range {
+            down_req = down_req.set("Range", &format!("bytes=0-{}", target_down - 1));
+        }
+        let resp = down_req
             .call()
             .map_err(|e| TestError::Other(format!("Download failed: {e}")))?;
 
-        let mut reader = resp.into_reader();
-        let mut buf = vec![0u8; 65536];
-        let mut received: u64 = 0;
-        let mut sample_t = t0;
-        let mut sample_bytes: u64 = 0;
-
-        loop {
-            if self.is_cancelled() {
-                return Err(TestError::Cancelled);
-            }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| TestError::Other(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            received += n as u64;
-            let now = Instant::now();
-            (sample_t, sample_bytes) =
-                self.sample_live_rate(false, sample_t, sample_bytes, received, now);
-            let elapsed = now.duration_since(t0).as_secs_f64().max(0.001);
-            let live_mbps = (received as f64 * 8.0) / (elapsed * 1_000_000.0);
-            let frac = (received as f64 / down_bytes as f64).min(1.0);
-            let mut st = self.state.lock().unwrap();
-            st.down_val = format!("{live_mbps:.2}");
-            st.progress = 0.30 + frac * 0.35;
-        }
-        let down_elapsed = t0.elapsed().as_secs_f64().max(0.001);
-        let down_mbps = (received as f64 * 8.0) / (down_elapsed * 1_000_000.0);
-        let actual_down_mb = received as f64 / 1_000_000.0;
+        let (down_mbps, actual_down_mb) = self.stream_download(resp.into_reader(), target_down)?;
 
         // Upload phase
         if self.is_cancelled() {
             return Err(TestError::Cancelled);
         }
-        let up_mb_target = up_bytes as f64 / 1_000_000.0;
+        let target_up = if server.up_url.contains("postman-echo.com") {
+            up_bytes.min(15_000_000)
+        } else {
+            up_bytes
+        };
         {
             let mut st = self.state.lock().unwrap();
             st.phase = TestPhase::Upload;
-            st.status = format!("Testing upload throughput ({up_mb_target:.0} MB)...");
+            st.status = format!(
+                "Testing upload throughput ({:.0} MB)...",
+                target_up as f64 / 1_000_000.0
+            );
         }
 
         let t0_up = Instant::now();
-        let upload_reader = UploadStreamReader::new(up_bytes, self.clone(), t0_up, 0.65, 0.33);
-        let up_req = Self::apply_browser_headers(agent.post("https://speed.cloudflare.com/__up"))
+        let upload_reader = UploadStreamReader::new(target_up, self.clone(), t0_up, 0.65, 0.33);
+        let mut up_req = match server.provider {
+            ProviderKind::Cloudflare => Self::apply_browser_headers(agent.post(&server.up_url)),
+            _ => agent
+                .post(&server.up_url)
+                .set("User-Agent", USER_AGENT_BROWSER),
+        };
+        up_req = up_req
             .set("Content-Type", "application/octet-stream")
-            .set("Content-Length", &up_bytes.to_string());
+            .set("Content-Length", &target_up.to_string());
 
         let up_resp = up_req.send(upload_reader).map_err(|e| {
             if self.is_cancelled() {
@@ -441,131 +480,6 @@ impl SpeedTestRunner {
                 TestError::Other(format!("Upload failed: {e}"))
             }
         })?;
-        let _ = std::io::copy(&mut up_resp.into_reader(), &mut std::io::sink());
-        let up_elapsed = t0_up.elapsed().as_secs_f64().max(0.001);
-        let up_mbps = (up_bytes as f64 * 8.0) / (up_elapsed * 1_000_000.0);
-        let actual_up_mb = up_bytes as f64 / 1_000_000.0;
-
-        Ok(TestResult {
-            ping_ms,
-            down_mbps,
-            up_mbps,
-            actual_down_mb,
-            actual_up_mb,
-        })
-    }
-
-    pub fn run_fallback_test(
-        &self,
-        down_bytes: u64,
-        up_bytes: u64,
-    ) -> Result<TestResult, TestError> {
-        let agent = Self::build_agent(35);
-        let (colo_code, colo_disp) =
-            parse_colo_info(Some(&serde_json::Value::String("HETZNER".to_string())));
-        {
-            let mut st = self.state.lock().unwrap();
-            st.phase = TestPhase::Ping;
-            st.status = "Using fallback server (Hetzner) — Ping...".to_string();
-            st.colo_code = colo_code;
-            st.colo_display = colo_disp;
-            st.edge_server = "nbg1-speed.hetzner.com (Fallback)".to_string();
-        }
-
-        let mut pings = Vec::with_capacity(4);
-        for i in 0..4 {
-            if self.is_cancelled() {
-                return Err(TestError::Cancelled);
-            }
-            let t0 = Instant::now();
-            let r = agent
-                .head("https://nbg1-speed.hetzner.com/100MB.bin")
-                .call()
-                .map_err(|e| TestError::Other(e.to_string()))?;
-            let _ = std::io::copy(&mut r.into_reader(), &mut std::io::sink());
-            pings.push(t0.elapsed().as_secs_f64() * 1000.0);
-            let mut st = self.state.lock().unwrap();
-            st.progress = 0.15 + (i as f64 + 1.0) * 0.04;
-        }
-        pings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let ping_ms = pings[pings.len() / 2];
-
-        let target_down = down_bytes.min(100_000_000);
-        {
-            let mut st = self.state.lock().unwrap();
-            st.ping_val = format!("{ping_ms:.1}");
-            st.phase = TestPhase::Download;
-            st.status = format!(
-                "Using fallback server — Testing download ({:.0} MB)...",
-                target_down as f64 / 1_000_000.0
-            );
-        }
-
-        let t0 = Instant::now();
-        let resp = agent
-            .get("https://nbg1-speed.hetzner.com/100MB.bin")
-            .set("Range", &format!("bytes=0-{}", target_down - 1))
-            .call()
-            .map_err(|e| TestError::Other(e.to_string()))?;
-
-        let mut reader = resp.into_reader();
-        let mut buf = vec![0u8; 65536];
-        let mut received: u64 = 0;
-        let mut sample_t = t0;
-        let mut sample_bytes: u64 = 0;
-
-        loop {
-            if self.is_cancelled() {
-                return Err(TestError::Cancelled);
-            }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| TestError::Other(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            received += n as u64;
-            let now = Instant::now();
-            (sample_t, sample_bytes) =
-                self.sample_live_rate(false, sample_t, sample_bytes, received, now);
-            let elapsed = now.duration_since(t0).as_secs_f64().max(0.001);
-            let live_mbps = (received as f64 * 8.0) / (elapsed * 1_000_000.0);
-            let frac = (received as f64 / target_down as f64).min(1.0);
-            let mut st = self.state.lock().unwrap();
-            st.down_val = format!("{live_mbps:.2}");
-            st.progress = 0.32 + frac * 0.50;
-        }
-        let down_elapsed = t0.elapsed().as_secs_f64().max(0.001);
-        let down_mbps = (received as f64 * 8.0) / (down_elapsed * 1_000_000.0);
-        let actual_down_mb = received as f64 / 1_000_000.0;
-
-        let target_up = up_bytes.min(15_000_000);
-        if self.is_cancelled() {
-            return Err(TestError::Cancelled);
-        }
-        {
-            let mut st = self.state.lock().unwrap();
-            st.phase = TestPhase::Upload;
-            st.status = format!(
-                "Using fallback server — Testing upload ({:.0} MB)...",
-                target_up as f64 / 1_000_000.0
-            );
-        }
-
-        let t0_up = Instant::now();
-        let upload_reader = UploadStreamReader::new(target_up, self.clone(), t0_up, 0.82, 0.16);
-        let up_resp = agent
-            .post("https://postman-echo.com/post")
-            .set("Content-Type", "application/octet-stream")
-            .set("Content-Length", &target_up.to_string())
-            .send(upload_reader)
-            .map_err(|e| {
-                if self.is_cancelled() {
-                    TestError::Cancelled
-                } else {
-                    TestError::Other(e.to_string())
-                }
-            })?;
         let _ = std::io::copy(&mut up_resp.into_reader(), &mut std::io::sink());
         let up_elapsed = t0_up.elapsed().as_secs_f64().max(0.001);
         let up_mbps = (target_up as f64 * 8.0) / (up_elapsed * 1_000_000.0);
@@ -578,6 +492,48 @@ impl SpeedTestRunner {
             actual_down_mb,
             actual_up_mb,
         })
+    }
+
+    fn stream_download(
+        &self,
+        mut reader: impl Read,
+        target_down: u64,
+    ) -> Result<(f64, f64), TestError> {
+        let t0 = Instant::now();
+        let mut buf = vec![0u8; 65536];
+        let mut received: u64 = 0;
+        let mut sample_t = t0;
+        let mut sample_bytes: u64 = 0;
+
+        loop {
+            if self.is_cancelled() {
+                return Err(TestError::Cancelled);
+            }
+            if received >= target_down {
+                break;
+            }
+            let to_read = ((target_down - received) as usize).min(buf.len());
+            let n = reader
+                .read(&mut buf[..to_read])
+                .map_err(|e| TestError::Other(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            received += n as u64;
+            let now = Instant::now();
+            (sample_t, sample_bytes) =
+                self.sample_live_rate(false, sample_t, sample_bytes, received, now);
+            let elapsed = now.duration_since(t0).as_secs_f64().max(0.001);
+            let live_mbps = (received as f64 * 8.0) / (elapsed * 1_000_000.0);
+            let frac = (received as f64 / target_down.max(1) as f64).min(1.0);
+            let mut st = self.state.lock().unwrap();
+            st.down_val = format!("{live_mbps:.2}");
+            st.progress = 0.30 + frac * 0.35;
+        }
+        let down_elapsed = t0.elapsed().as_secs_f64().max(0.001);
+        let down_mbps = (received as f64 * 8.0) / (down_elapsed * 1_000_000.0);
+        let actual_down_mb = received as f64 / 1_000_000.0;
+        Ok((down_mbps, actual_down_mb))
     }
 }
 

@@ -355,6 +355,7 @@ metadata, and exits non-zero if a check fails.
 | `U` | Show the upgrade command when a newer release is available |
 | `T` | Toggle Trends box between Speed (`↓`/`↑`) and Latency & Jitter (`P`/`J`) |
 | `C` | Cycle color theme in main view; copy upgrade command in update popup |
+| `G` | Open Server / Country picker modal |
 | `R` | Remind me about this release on the next launch (update popup) |
 | `P` | Toggle Privacy Mode |
 | `D` | Delete the selected run from SQLite history |
@@ -385,6 +386,9 @@ metadata, and exits non-zero if a check fails.
 | `--theme NAME` | `default` | Color theme (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) |
 | `--no-color` / `--color` | auto | Force ANSI colors off or on |
 | `--no-unicode` / `--unicode` | auto | Force ASCII or Unicode boxes, bars, and glyphs |
+| `--server ID_OR_URL` | `cloudflare` | Test server ID, name, or HTTPS URL |
+| `--country CC` | — | Select a test server by 2-letter country code (e.g., `BE`, `DE`, `US`) |
+| `--list-servers` | `false` | List available test servers (filter with `--country`, supports `--json`) and exit |
 | `--install-desktop` | `false` | Install a Linux `.desktop` launcher (`~/.local/share/applications/blip.desktop`) and exit |
 | `--uninstall-desktop` | `false` | Remove the Linux `.desktop` launcher and exit |
 
@@ -413,7 +417,8 @@ Enable with `-p` / `--privacy`, or press `P` in the TUI. `blip` redacts sensitiv
 
 ## Data and storage
 
-- Everything is stored locally in SQLite at `~/.blip/history.db` (override with `--db`): test runs in `results`, and TUI preferences (`theme`, `privacy`, `size`, `trends_mode`) in `preferences`.
+- Everything is stored locally in SQLite at `~/.blip/history.db` (override with `--db`): test runs in `results`, and TUI preferences (`theme`, `privacy`, `size`, `trends_mode`, `server`) in `preferences`.
+- Cached LibreSpeed servers are stored at `~/.blip/servers.json` (24h TTL).
 - Use `--no-save` for one-off CLI tests, or press `D` in the TUI to delete a run.
 - New columns are added through idempotent migrations, so older databases upgrade in place.
 - `blip` contains no telemetry, analytics, or accounts. Network calls are limited to the speed test endpoints and an optional GitHub Releases update check (disable with `BLIP_NO_UPDATE_CHECK=1`).
@@ -433,7 +438,9 @@ Optional defaults live in `~/.blip/config.json` (override the path with `BLIP_CO
   "unicode": true,
   "db": "~/.blip/history.db",
   "update_interval": "24h",
-  "theme": "default"
+  "theme": "default",
+  "server": "cloudflare",
+  "country": "DE"
 }
 ```
 

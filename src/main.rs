@@ -4,6 +4,7 @@ mod constants;
 mod doctor;
 mod engine;
 mod history;
+mod servers;
 mod theme;
 mod tui;
 mod update;
@@ -11,12 +12,14 @@ mod update;
 use clap::Parser;
 
 use crate::cli::{
-    render_man_page, resolve_cli_format, run_cli_check_update, run_cli_history, run_cli_test,
-    run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat,
+    render_man_page, resolve_cli_format, run_cli_check_update, run_cli_history,
+    run_cli_list_servers, run_cli_test, run_install_desktop, run_uninstall_desktop, CliArgs,
+    OutputFormat,
 };
 use crate::config::{load_config, resolve_settings, CliOverrides, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
 use crate::doctor::run_doctor;
+use crate::servers::{default_servers_cache_path, load_server_catalog, resolve_server, ServerSpec};
 use crate::theme::THEME_ORDER;
 use crate::tui::{run_tui, ExplicitPrefs};
 use crate::update::UPDATE_INTERVAL_ENV;
@@ -75,6 +78,8 @@ fn main() {
             None
         },
         theme: args.theme.clone(),
+        server: args.server.clone(),
+        country: args.country.clone(),
     };
 
     let settings = resolve_settings(&overrides, &config);
@@ -113,7 +118,49 @@ fn main() {
         std::process::exit(code);
     }
 
+    if args.list_servers {
+        let catalog = load_server_catalog(&default_servers_cache_path(), !args.offline);
+        let code = run_cli_list_servers(
+            &catalog,
+            settings.country.as_deref(),
+            as_json,
+            settings.no_color,
+            &settings.theme,
+        );
+        std::process::exit(code);
+    }
+
+    let resolve_selected_server = || -> ServerSpec {
+        if settings.server.is_none() && settings.country.is_none() {
+            return ServerSpec::cloudflare();
+        }
+        let cache = default_servers_cache_path();
+        let catalog = load_server_catalog(&cache, false);
+        match resolve_server(
+            settings.server.as_deref(),
+            settings.country.as_deref(),
+            &catalog,
+        ) {
+            Ok(s) => s,
+            Err(_) => {
+                let refreshed = load_server_catalog(&cache, true);
+                match resolve_server(
+                    settings.server.as_deref(),
+                    settings.country.as_deref(),
+                    &refreshed,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("blip: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+    };
+
     if args.cli || args.simple || args.csv || args.json || args.format.is_some() {
+        let selected_server = resolve_selected_server();
         let format = resolve_cli_format(&args);
         let code = run_cli_test(
             preset_idx,
@@ -124,10 +171,12 @@ fn main() {
             settings.no_color,
             &settings.theme,
             !args.no_update_check,
+            &selected_server,
         );
         std::process::exit(code);
     }
 
+    let selected_server = resolve_selected_server();
     let env_theme = std::env::var(THEME_ENV)
         .unwrap_or_default()
         .trim()
@@ -138,6 +187,10 @@ fn main() {
         theme: overrides.theme.is_some()
             || THEME_ORDER.contains(&env_theme.as_str())
             || config.theme.is_some(),
+        server: overrides.server.is_some()
+            || overrides.country.is_some()
+            || config.server.is_some()
+            || config.country.is_some(),
     };
 
     match run_tui(
@@ -148,6 +201,7 @@ fn main() {
         settings.theme,
         !args.no_update_check,
         explicit,
+        selected_server,
     ) {
         Ok(code) => std::process::exit(code),
         Err(e) => {

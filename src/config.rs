@@ -7,7 +7,7 @@ use crate::theme::{normalize_theme_name, THEME_ORDER};
 
 pub const CONFIG_ENV: &str = "BLIP_CONFIG";
 pub const THEME_ENV: &str = "BLIP_THEME";
-pub const CONFIG_KEYS: [&str; 7] = [
+pub const CONFIG_KEYS: [&str; 9] = [
     "size",
     "privacy",
     "color",
@@ -15,6 +15,8 @@ pub const CONFIG_KEYS: [&str; 7] = [
     "db",
     "update_interval",
     "theme",
+    "server",
+    "country",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +28,8 @@ pub struct ConfigData {
     pub db: Option<String>,
     pub update_interval: Option<String>,
     pub theme: Option<String>,
+    pub server: Option<String>,
+    pub country: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +40,8 @@ pub struct ResolvedSettings {
     pub no_color: bool,
     pub unicode: bool,
     pub theme: String,
+    pub server: Option<String>,
+    pub country: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -46,6 +52,8 @@ pub struct CliOverrides {
     pub no_color: Option<bool>,
     pub unicode: Option<bool>,
     pub theme: Option<String>,
+    pub server: Option<String>,
+    pub country: Option<String>,
 }
 
 pub fn blip_dir() -> PathBuf {
@@ -150,6 +158,16 @@ pub fn load_config(path: Option<&Path>) -> (ConfigData, Vec<String>) {
                 Some(s) if !s.trim().is_empty() => settings.db = Some(s.trim().to_string()),
                 _ => issues.push("db must be a non-empty path string".to_string()),
             },
+            "server" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => settings.server = Some(s.trim().to_string()),
+                _ => issues.push("server must be a non-empty string".to_string()),
+            },
+            "country" => match value.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    settings.country = Some(s.trim().to_ascii_uppercase())
+                }
+                _ => issues.push("country must be a non-empty country code".to_string()),
+            },
             "update_interval" => {
                 if let Some(n) = value.as_i64() {
                     if n >= 0 {
@@ -233,6 +251,9 @@ pub fn resolve_settings(cli: &CliOverrides, config: &ConfigData) -> ResolvedSett
         .no_color
         .unwrap_or_else(|| !config.color.unwrap_or(true));
 
+    let server = cli.server.clone().or_else(|| config.server.clone());
+    let country = cli.country.clone().or_else(|| config.country.clone());
+
     ResolvedSettings {
         size,
         db,
@@ -240,6 +261,8 @@ pub fn resolve_settings(cli: &CliOverrides, config: &ConfigData) -> ResolvedSett
         no_color,
         unicode: use_unicode,
         theme,
+        server,
+        country,
     }
 }
 

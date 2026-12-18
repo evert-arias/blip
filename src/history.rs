@@ -20,6 +20,7 @@ pub struct HistoryRow {
     pub down_mb: f64,
     pub up_mb: f64,
     pub edge: String,
+    pub server: String,
 }
 
 #[derive(Clone)]
@@ -57,7 +58,8 @@ impl HistoryStore {
                 vpn TEXT DEFAULT '',
                 down_mb REAL DEFAULT 25.0,
                 up_mb REAL DEFAULT 10.0,
-                edge TEXT DEFAULT '--'
+                edge TEXT DEFAULT '--',
+                server TEXT DEFAULT 'cloudflare'
             );
             CREATE TABLE IF NOT EXISTS preferences (
                 key TEXT PRIMARY KEY,
@@ -101,6 +103,10 @@ impl HistoryStore {
                 "edge",
                 "ALTER TABLE results ADD COLUMN edge TEXT DEFAULT '--'",
             ),
+            (
+                "server",
+                "ALTER TABLE results ADD COLUMN server TEXT DEFAULT 'cloudflare'",
+            ),
         ];
 
         for (col, ddl) in migrations {
@@ -125,14 +131,15 @@ impl HistoryStore {
         down_mb: f64,
         up_mb: f64,
         edge: &str,
+        server: &str,
     ) -> rusqlite::Result<()> {
         let tested_at = Local::now().format("%Y-%m-%d %H:%M").to_string();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO results (
                 tested_at, ping_ms, download_mbps, upload_mbps,
-                isp, location, ip, iface, vpn, down_mb, up_mb, edge
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                isp, location, ip, iface, vpn, down_mb, up_mb, edge, server
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 tested_at,
                 (ping_ms * 10.0).round() / 10.0,
@@ -150,6 +157,11 @@ impl HistoryStore {
                 (down_mb * 10.0).round() / 10.0,
                 (up_mb * 10.0).round() / 10.0,
                 if edge.is_empty() { "--" } else { edge },
+                if server.is_empty() {
+                    "cloudflare"
+                } else {
+                    server
+                },
             ],
         )?;
         Ok(())
@@ -162,7 +174,8 @@ impl HistoryStore {
                     COALESCE(isp, 'Unknown'), COALESCE(location, 'Unknown'),
                     COALESCE(ip, ''), COALESCE(iface, 'Unknown'),
                     COALESCE(vpn, ''), COALESCE(down_mb, 25.0),
-                    COALESCE(up_mb, 10.0), COALESCE(edge, '--')
+                    COALESCE(up_mb, 10.0), COALESCE(edge, '--'),
+                    COALESCE(server, 'cloudflare')
              FROM results
              ORDER BY id DESC",
         )?;
@@ -181,6 +194,7 @@ impl HistoryStore {
                 down_mb: row.get(10)?,
                 up_mb: row.get(11)?,
                 edge: row.get(12)?,
+                server: row.get(13)?,
             })
         })?;
         rows.collect()

@@ -61,6 +61,7 @@ fn test_cli_subprocess_modes() {
     assert_eq!(hist["privacy_mode"], true);
     assert_eq!(hist["runs"][0]["ip"], "░░░.░░░.░░░.░░░");
     assert_eq!(hist["runs"][0]["vpn"], "░░░");
+    assert_eq!(hist["runs"][0]["server"], "░░░░░░░░");
 
     let out = std::process::Command::new(bin)
         .args(["--history", "--no-unicode", "--no-color", "--db"])
@@ -70,4 +71,24 @@ fn test_cli_subprocess_modes() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.is_ascii(), "expected pure ASCII output, got: {text}");
+
+    let out = std::process::Command::new(bin)
+        .args(["--list-servers", "--offline", "--country", "DE", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let srvs: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(srvs["count"].as_u64().unwrap() >= 1);
+
+    let out = std::process::Command::new(bin)
+        .arg("--install-desktop")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = std::process::Command::new(bin)
+        .args(["--server", "no-such-server-xyz", "--cli"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
 }

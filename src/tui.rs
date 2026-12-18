@@ -22,6 +22,9 @@ use crate::constants::{
 };
 use crate::engine::{SpeedTestRunner, TestError, TestPhase, TestResult};
 use crate::history::{HistoryRow, HistoryStore};
+use crate::servers::{
+    default_servers_cache_path, filter_servers, load_server_catalog, resolve_server, ServerSpec,
+};
 use crate::theme::{next_theme, normalize_theme_name, TuiColors};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
@@ -35,6 +38,7 @@ enum ModalKind {
     None,
     Detail,
     Update,
+    Servers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +52,7 @@ pub struct ExplicitPrefs {
     pub size: bool,
     pub privacy: bool,
     pub theme: bool,
+    pub server: bool,
 }
 
 pub struct BlipTuiApp {
@@ -71,6 +76,12 @@ pub struct BlipTuiApp {
     clipboard_msg: Option<(String, Instant)>,
     test_started_at: Option<Instant>,
     check_updates: bool,
+    server: ServerSpec,
+    servers_catalog: Vec<ServerSpec>,
+    servers_rx: Option<mpsc::Receiver<Vec<ServerSpec>>>,
+    server_filter: String,
+    server_selected_idx: usize,
+    server_scroll: usize,
 }
 
 impl BlipTuiApp {
@@ -83,10 +94,12 @@ impl BlipTuiApp {
         theme: String,
         check_updates: bool,
         explicit: ExplicitPrefs,
+        server: ServerSpec,
     ) -> rusqlite::Result<Self> {
         let store = HistoryStore::open(&db_path)?;
         let rows = store.fetch_all().unwrap_or_default();
         let runner = SpeedTestRunner::new();
+        let servers_catalog = load_server_catalog(&default_servers_cache_path(), false);
 
         let size_idx = if !explicit.size {
             store
@@ -117,6 +130,27 @@ impl BlipTuiApp {
             Some("latency") => TrendsMode::Latency,
             _ => TrendsMode::Speed,
         };
+        let server = if !explicit.server {
+            store
+                .get_pref("server")
+                .and_then(|id| resolve_server(Some(&id), None, &servers_catalog).ok())
+                .unwrap_or(server)
+        } else {
+            server
+        };
+        if !server.is_cloudflare() {
+            let mut st = runner.state.lock().unwrap();
+            st.edge_server = server.edge_label();
+            st.colo_code = server.country.clone();
+            st.colo_display = server.colo_label();
+        }
+
+        // Refresh LibreSpeed server catalog in background
+        let (srv_tx, srv_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let list = load_server_catalog(&default_servers_cache_path(), true);
+            let _ = srv_tx.send(list);
+        });
 
         // Spawn background metadata fetch
         let meta_runner = runner.clone();
@@ -157,7 +191,21 @@ impl BlipTuiApp {
             clipboard_msg: None,
             test_started_at: None,
             check_updates,
+            server,
+            servers_catalog,
+            servers_rx: Some(srv_rx),
+            server_filter: String::new(),
+            server_selected_idx: 0,
+            server_scroll: 0,
         })
+    }
+
+    fn server_display_parts(&self, server_id: &str) -> (String, String) {
+        if let Some(srv) = self.servers_catalog.iter().find(|s| s.id == server_id) {
+            (srv.name.clone(), srv.id.clone())
+        } else {
+            (server_id.to_string(), String::new())
+        }
     }
 
     fn start_test(&mut self) {
@@ -180,10 +228,15 @@ impl BlipTuiApp {
         }
         let preset = SIZE_PRESETS[self.size_idx];
         let worker_runner = self.runner.clone();
+        let server_clone = self.server.clone();
         let (tx, rx) = mpsc::channel();
         self.test_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = worker_runner.run_test(preset.down_bytes, preset.up_bytes);
+            let res = worker_runner.run_test_with_server(
+                &server_clone,
+                preset.down_bytes,
+                preset.up_bytes,
+            );
             let _ = tx.send(res);
         });
     }
@@ -209,6 +262,7 @@ impl BlipTuiApp {
                             r.actual_down_mb,
                             r.actual_up_mb,
                             &st_snap.colo_display,
+                            &self.server.id,
                         );
                         self.rows = self.store.fetch_all().unwrap_or_default();
                         self.selected_idx = 0;
@@ -242,6 +296,13 @@ impl BlipTuiApp {
             if let Ok(info) = rx.try_recv() {
                 self.update_info = Some(info);
                 self.update_rx = None;
+            }
+        }
+
+        if let Some(ref rx) = self.servers_rx {
+            if let Ok(list) = rx.try_recv() {
+                self.servers_catalog = list;
+                self.servers_rx = None;
             }
         }
 
@@ -333,6 +394,58 @@ impl BlipTuiApp {
             return false;
         }
 
+        if self.modal == ModalKind::Servers {
+            let filtered_len = filter_servers(&self.servers_catalog, &self.server_filter).len();
+            match code {
+                KeyCode::Esc => {
+                    self.modal = ModalKind::None;
+                }
+                KeyCode::Up => {
+                    if self.server_selected_idx > 0 {
+                        self.server_selected_idx -= 1;
+                    }
+                }
+                KeyCode::Down => {
+                    if self.server_selected_idx + 1 < filtered_len {
+                        self.server_selected_idx += 1;
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.server_filter.pop();
+                    self.server_selected_idx = 0;
+                    self.server_scroll = 0;
+                }
+                KeyCode::Enter => {
+                    let picked = filter_servers(&self.servers_catalog, &self.server_filter)
+                        .get(self.server_selected_idx)
+                        .map(|s| (*s).clone());
+                    if let Some(srv) = picked {
+                        self.server = srv;
+                        let _ = self.store.set_pref("server", &self.server.id);
+                        if let Ok(mut st) = self.runner.state.lock() {
+                            st.edge_server = self.server.edge_label();
+                            if !self.server.is_cloudflare() {
+                                st.colo_code = self.server.country.clone();
+                                st.colo_display = self.server.colo_label();
+                            }
+                            st.status = format!(
+                                "Server: {} ({})",
+                                self.server.name, self.server.country
+                            );
+                        }
+                        self.modal = ModalKind::None;
+                    }
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.server_filter.push(c);
+                    self.server_selected_idx = 0;
+                    self.server_scroll = 0;
+                }
+                _ => {}
+            }
+            return false;
+        }
+
         match code {
             KeyCode::Char('q' | 'Q') => return true,
             KeyCode::Esc => {
@@ -409,6 +522,18 @@ impl BlipTuiApp {
                     if let Ok(mut st) = self.runner.state.lock() {
                         st.status = format!("Trends view: {lbl}");
                     }
+                }
+            }
+            KeyCode::Char('g' | 'G') => {
+                if !self.testing {
+                    self.server_filter.clear();
+                    self.server_scroll = 0;
+                    self.server_selected_idx = self
+                        .servers_catalog
+                        .iter()
+                        .position(|s| s.id == self.server.id)
+                        .unwrap_or(0);
+                    self.modal = ModalKind::Servers;
                 }
             }
             KeyCode::Char('u' | 'U') => {
@@ -548,6 +673,7 @@ impl BlipTuiApp {
         match self.modal {
             ModalKind::Detail => self.render_detail_modal(f, area, &colors, border_type),
             ModalKind::Update => self.render_update_modal(f, area, &colors, border_type),
+            ModalKind::Servers => self.render_servers_modal(f, area, &colors, border_type),
             ModalKind::None => {}
         }
     }
@@ -1063,10 +1189,20 @@ impl BlipTuiApp {
         ];
         f.render_widget(Paragraph::new(left_lines).block(left_block), cols[0]);
 
-        let disp_node = if self.privacy {
-            "░░░ (░░░░░░░░░░)"
+        let node_str = if self.server.is_cloudflare() {
+            st.colo_display.clone()
         } else {
-            &st.colo_display
+            self.server.colo_label()
+        };
+        let disp_node = if self.privacy {
+            "░░░ (░░░░░░░░░░)".to_string()
+        } else {
+            node_str
+        };
+        let disp_server = if self.server.is_cloudflare() {
+            st.edge_server.clone()
+        } else {
+            self.server.edge_label()
         };
         let disp_ip = if self.privacy {
             "░░░.░░░.░░░.░░░"
@@ -1098,7 +1234,7 @@ impl BlipTuiApp {
             ]),
             Line::from(vec![
                 Span::styled("Server   : ", Style::default().fg(colors.muted)),
-                Span::styled(&st.edge_server, Style::default().fg(colors.white)),
+                Span::styled(disp_server, Style::default().fg(colors.white)),
             ]),
             Line::from(vec![
                 Span::styled("Protocol : ", Style::default().fg(colors.muted)),
@@ -1149,6 +1285,7 @@ impl BlipTuiApp {
                 let (ci, cv) = split_legacy_iface_vpn(&r.iface, &r.vpn);
                 ci == st.iface_summary
                     && cv == st.vpn_name
+                    && r.server == self.server.id
                     && (st.isp.is_empty() || r.isp == st.isp)
             })
             .collect();
@@ -1462,8 +1599,8 @@ impl BlipTuiApp {
             )
         } else {
             format!(
-                "  {:>3}  {:<16}  {:>8}  {:>12}  {:>12}  {:>7}  {:<12}",
-                "#", "Date & Time", "Ping", "Down", "Up", "Size", "Interface"
+                "  {:>3}  {:<16}  {:>8}  {:>12}  {:>12}  {:>7}  {:<22}  {:<12}",
+                "#", "Date & Time", "Ping", "Down", "Up", "Size", "Server", "Interface"
             )
         };
         if show_vpn {
@@ -1591,6 +1728,24 @@ impl BlipTuiApp {
                     format!("{:>3.0}/{:<3.0}  ", row.down_mb, row.up_mb),
                     style_cell(colors.muted, false),
                 ));
+                if self.privacy {
+                    cols_data.push((format!("{:<22}  ", "░░░░░░░░░░░░"), style_cell(colors.warn, false)));
+                } else {
+                    let (srv_name, _) = self.server_display_parts(&row.server);
+                    let name_fit = if srv_name.chars().count() > 22 {
+                        let ell = if use_unicode() { "…" } else { "." };
+                        let cut: String = srv_name.chars().take(21).collect();
+                        format!("{cut}{ell}")
+                    } else {
+                        srv_name
+                    };
+                    let name_col = if row.server == "cloudflare" {
+                        colors.muted
+                    } else {
+                        colors.accent
+                    };
+                    cols_data.push((format!("{name_fit:<22}  "), style_cell(name_col, false)));
+                }
             }
             cols_data.push((
                 format!("{iface_col:<12}  "),
@@ -1766,6 +1921,9 @@ impl BlipTuiApp {
                 },
             ));
             keys.push(("[C]", "Theme".to_string(), colors.accent));
+            if !self.testing {
+                keys.push(("[G]", "Server".to_string(), colors.accent));
+            }
         }
         keys.push(("[Q]", "Quit".to_string(), colors.accent));
 
@@ -1885,6 +2043,12 @@ impl BlipTuiApp {
             ]),
             kv("ISP", disp_isp.to_string(), colors.white),
             kv("Location", disp_loc.to_string(), colors.white),
+            if self.privacy {
+                kv("Server", "░░░░░░░░░░░░".to_string(), colors.warn)
+            } else {
+                let (srv_name, _) = self.server_display_parts(&row.server);
+                kv("Server", srv_name, colors.accent)
+            },
             kv("Edge Node", disp_edge, colors.accent),
             kv("Interface", disp_iface, colors.accent),
             kv("VPN", disp_vpn, colors.accent),
@@ -1979,6 +2143,158 @@ impl BlipTuiApp {
 
         f.render_widget(Paragraph::new(lines).block(block), rect);
     }
+
+    fn render_servers_modal(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        colors: &TuiColors,
+        border_type: BorderType,
+    ) {
+        let w = 74u16.min(area.width.saturating_sub(4));
+        let h = 20u16.min(area.height.saturating_sub(4));
+        let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+        f.render_widget(Clear, rect);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .padding(Padding::new(2, 2, 1, 1))
+            .border_style(Style::default().fg(colors.accent))
+            .title(Span::styled(
+                " SELECT SERVER / COUNTRY ",
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+
+        if inner.height < 4 {
+            return;
+        }
+
+        let filtered: Vec<ServerSpec> = filter_servers(&self.servers_catalog, &self.server_filter)
+            .into_iter()
+            .cloned()
+            .collect();
+        if self.server_selected_idx >= filtered.len() && !filtered.is_empty() {
+            self.server_selected_idx = filtered.len() - 1;
+        }
+
+        let filter_line = Line::from(vec![
+            Span::styled("Filter: ", Style::default().fg(colors.muted)),
+            Span::styled(
+                format!("{}_", self.server_filter),
+                Style::default()
+                    .fg(colors.white)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("   ({} available)", filtered.len()),
+                Style::default().fg(colors.muted),
+            ),
+        ]);
+        f.render_widget(
+            Paragraph::new(filter_line),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+
+        let list_h = inner.height.saturating_sub(3) as usize;
+        if self.server_selected_idx < self.server_scroll {
+            self.server_scroll = self.server_selected_idx;
+        } else if list_h > 0 && self.server_selected_idx >= self.server_scroll + list_h {
+            self.server_scroll = self.server_selected_idx + 1 - list_h;
+        }
+
+        if filtered.is_empty() && list_h > 0 {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "No servers match that filter",
+                    Style::default().fg(colors.muted),
+                )),
+                Rect::new(inner.x, inner.y + 2, inner.width, 1),
+            );
+        } else {
+            for (vis_idx, srv) in filtered
+                .iter()
+                .skip(self.server_scroll)
+                .take(list_h)
+                .enumerate()
+            {
+                let actual_idx = self.server_scroll + vis_idx;
+                let selected = actual_idx == self.server_selected_idx;
+                let active = srv.id == self.server.id;
+                let prefix = if selected {
+                    to_ascii("▸ ")
+                } else if active {
+                    to_ascii("● ")
+                } else {
+                    "  ".to_string()
+                };
+
+                let style_cell = |fg: ratatui::style::Color, bold: bool| -> Style {
+                    let mut s = if selected {
+                        let eff_fg = if self.no_color { colors.select_fg } else { fg };
+                        Style::default().fg(eff_fg).bg(colors.select_bg)
+                    } else {
+                        Style::default().fg(fg)
+                    };
+                    if bold {
+                        s = s.add_modifier(Modifier::BOLD);
+                    }
+                    s
+                };
+
+                let avail_w = (inner.width as usize).saturating_sub(20).max(12);
+                let name_col = if srv.name.chars().count() > avail_w {
+                    let ell = if use_unicode() { "…" } else { "." };
+                    let cut: String = srv.name.chars().take(avail_w.saturating_sub(1)).collect();
+                    format!("{cut}{ell}")
+                } else {
+                    srv.name.clone()
+                };
+                let spans_data = [
+                    (
+                        prefix,
+                        style_cell(if active { colors.down } else { colors.accent }, selected),
+                    ),
+                    (
+                        format!("{:<4}  ", srv.country),
+                        style_cell(colors.warn, true),
+                    ),
+                    (
+                        format!("{:<10}  ", srv.provider.label()),
+                        style_cell(colors.muted, false),
+                    ),
+                    (name_col, style_cell(colors.white, selected)),
+                ];
+                let used: usize = spans_data.iter().map(|(s, _)| s.chars().count()).sum();
+                let mut spans: Vec<Span<'static>> = spans_data
+                    .into_iter()
+                    .map(|(s, st)| Span::styled(s, st))
+                    .collect();
+                if selected && (inner.width as usize) > used {
+                    spans.push(Span::styled(
+                        " ".repeat((inner.width as usize) - used),
+                        Style::default().bg(colors.select_bg),
+                    ));
+                }
+                f.render_widget(
+                    Paragraph::new(Line::from(spans)),
+                    Rect::new(inner.x, inner.y + 1 + vis_idx as u16, inner.width, 1),
+                );
+            }
+        }
+
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                to_ascii("Type to filter  •  ↑/↓ Select  •  Enter Apply  •  Esc Close"),
+                Style::default().fg(colors.muted),
+            )),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1990,6 +2306,7 @@ pub fn run_tui(
     theme: String,
     check_updates: bool,
     explicit: ExplicitPrefs,
+    server: ServerSpec,
 ) -> io::Result<i32> {
     let mut app = BlipTuiApp::new(
         db_path,
@@ -1999,6 +2316,7 @@ pub fn run_tui(
         theme,
         check_updates,
         explicit,
+        server,
     )
     .map_err(|e| io::Error::other(e.to_string()))?;
 

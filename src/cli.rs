@@ -13,6 +13,7 @@ use crate::constants::{
 };
 use crate::engine::{SpeedTestRunner, TestError, TestPhase};
 use crate::history::HistoryStore;
+use crate::servers::{filter_servers, ServerSpec};
 use crate::theme::{get_theme, THEME_ORDER};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
@@ -182,6 +183,26 @@ pub struct CliArgs {
         help = "Remove the Linux .desktop application menu entry"
     )]
     pub uninstall_desktop: bool,
+
+    #[arg(
+        long = "server",
+        value_name = "ID_OR_URL",
+        help = "Test server ID, name, or HTTPS URL (default: cloudflare)"
+    )]
+    pub server: Option<String>,
+
+    #[arg(
+        long = "country",
+        value_name = "CC",
+        help = "Select a test server by 2-letter country code (e.g., BE, DE, US)"
+    )]
+    pub country: Option<String>,
+
+    #[arg(
+        long = "list-servers",
+        help = "List available test servers (filter with --country, supports --json)"
+    )]
+    pub list_servers: bool,
 }
 
 pub const MAN_PAGE_TEMPLATE: &str = include_str!("../man/blip.1");
@@ -384,6 +405,7 @@ pub fn run_cli_test(
     no_color: bool,
     theme: &str,
     check_updates: bool,
+    server: &ServerSpec,
 ) -> i32 {
     let is_pretty = format == OutputFormat::Pretty;
     let is_json = format == OutputFormat::Json;
@@ -427,6 +449,12 @@ pub fn run_cli_test(
     }
 
     runner.fetch_network_meta();
+    if !server.is_cloudflare() {
+        let mut st = runner.state.lock().unwrap();
+        st.edge_server = server.edge_label();
+        st.colo_code = server.country.clone();
+        st.colo_display = server.colo_label();
+    }
     let meta = format_profile_fields(&runner, privacy);
 
     if is_pretty {
@@ -465,8 +493,13 @@ pub fn run_cli_test(
 
     let (tx, rx) = mpsc::channel();
     let worker_runner = runner.clone();
+    let server_clone = server.clone();
     std::thread::spawn(move || {
-        let res = worker_runner.run_test(preset.down_bytes, preset.up_bytes);
+        let res = worker_runner.run_test_with_server(
+            &server_clone,
+            preset.down_bytes,
+            preset.up_bytes,
+        );
         let _ = tx.send(res);
     });
 
@@ -620,6 +653,7 @@ pub fn run_cli_test(
                 res.actual_down_mb,
                 res.actual_up_mb,
                 &st.colo_display,
+                &server.id,
             );
         }
     }
@@ -906,6 +940,7 @@ pub fn run_cli_history(
         iface: String,
         vpn: String,
         edge: String,
+        server: String,
         isp: String,
         location: String,
         ip: String,
@@ -936,6 +971,7 @@ pub fn run_cli_history(
                         "░░░".to_string()
                     },
                     edge: "░░░ (░░░░░░░░░░)".to_string(),
+                    server: "░░░░░░░░".to_string(),
                     isp: "░░░░░░░░░░░░".to_string(),
                     location: "░░░░░░░░░░░░".to_string(),
                     ip: "░░░.░░░.░░░.░░░".to_string(),
@@ -952,6 +988,7 @@ pub fn run_cli_history(
                     iface: clean_iface,
                     vpn: clean_vpn,
                     edge: format_edge_node(&r.edge, false),
+                    server: r.server.clone(),
                     isp: r.isp.clone(),
                     location: r.location.clone(),
                     ip: r.ip.clone(),
@@ -1057,19 +1094,32 @@ pub fn run_cli_history(
     0
 }
 
+pub const DESKTOP_ICON_SVG: &str = include_str!("../assets/blip.svg");
+
 pub fn desktop_entry_path(dir_override: Option<&Path>) -> PathBuf {
     if let Some(dir) = dir_override {
         return dir.join("blip.desktop");
     }
-    let data_home = std::env::var_os("XDG_DATA_HOME")
+    xdg_data_home().join("applications").join("blip.desktop")
+}
+
+fn xdg_data_home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".local/share")
-        });
-    data_home.join("applications").join("blip.desktop")
+        })
+}
+
+pub fn desktop_icon_path(dir_override: Option<&Path>) -> PathBuf {
+    let base = match dir_override {
+        Some(dir) => dir.parent().unwrap_or(dir).to_path_buf(),
+        None => xdg_data_home(),
+    };
+    base.join("icons/hicolor/scalable/apps/blip.svg")
 }
 
 pub fn render_desktop_entry(exec_path: &Path) -> String {
@@ -1087,7 +1137,7 @@ pub fn render_desktop_entry(exec_path: &Path) -> String {
          GenericName=Internet Speed Test\n\
          Comment=Terminal bandwidth & latency monitor\n\
          Exec={exec_line}\n\
-         Icon=utilities-terminal\n\
+         Icon=blip\n\
          Terminal=true\n\
          Categories=Network;Monitor;ConsoleOnly;\n\
          Keywords=speedtest;bandwidth;latency;network;\n"
@@ -1110,10 +1160,19 @@ pub fn install_desktop_entry(
     }
     std::fs::write(&dest, render_desktop_entry(&exec_path))
         .map_err(|e| format!("could not write {}: {e}", dest.display()))?;
+    let icon_dest = desktop_icon_path(dir_override);
+    if let Some(parent) = icon_dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&icon_dest, DESKTOP_ICON_SVG);
     Ok(dest)
 }
 
 pub fn uninstall_desktop_entry(dir_override: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let icon_dest = desktop_icon_path(dir_override);
+    if icon_dest.exists() {
+        let _ = std::fs::remove_file(&icon_dest);
+    }
     let dest = desktop_entry_path(dir_override);
     if !dest.exists() {
         return Ok(None);
@@ -1162,4 +1221,62 @@ pub fn run_uninstall_desktop() -> i32 {
             1
         }
     }
+}
+
+pub fn run_cli_list_servers(
+    catalog: &[ServerSpec],
+    country: Option<&str>,
+    as_json: bool,
+    no_color: bool,
+    theme: &str,
+) -> i32 {
+    let filtered: Vec<&ServerSpec> = if let Some(cc) = country {
+        let cc_upper = cc.trim().to_ascii_uppercase();
+        catalog
+            .iter()
+            .filter(|s| s.country.eq_ignore_ascii_case(&cc_upper))
+            .collect()
+    } else {
+        filter_servers(catalog, "")
+    };
+
+    if as_json {
+        let payload = serde_json::json!({
+            "version": VERSION,
+            "count": filtered.len(),
+            "servers": filtered,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        return 0;
+    }
+
+    let is_tty = std::io::stdout().is_terminal();
+    let use_color = is_tty && !no_color && std::env::var("NO_COLOR").is_err();
+    let out = CliPrinter::new(use_color, is_tty, theme);
+
+    if filtered.is_empty() {
+        println!(
+            "{}",
+            out.style("No matching servers found.", &["muted"])
+        );
+        return 0;
+    }
+
+    let header = format!(
+        "{:<18}  {:<6}  {:<11}  {:<28}  {}",
+        "ID", "CC", "Provider", "Name", "Host"
+    );
+    println!("{}", out.style(&header, &["muted", "bold"]));
+    println!("{}", out.style(&"─".repeat(86), &["muted"]));
+    for s in filtered {
+        println!(
+            "{}  {}  {}  {}  {}",
+            out.style(&format!("{:<18}", s.id.chars().take(18).collect::<String>()), &["accent", "bold"]),
+            out.style(&format!("{:<6}", s.country), &["warn"]),
+            out.style(&format!("{:<11}", s.provider.label()), &["muted"]),
+            out.style(&format!("{:<28}", s.name.chars().take(28).collect::<String>()), &["white"]),
+            out.style(&s.host, &["muted"]),
+        );
+    }
+    0
 }
