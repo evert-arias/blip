@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::blip_dir;
+use crate::config::{blip_dir, CustomServerEntry};
 use crate::constants::USER_AGENT_BROWSER;
 
 const LIBRESPEED_SERVERS_URL: &str = "https://librespeed.org/backend-servers/servers.php";
@@ -272,8 +272,59 @@ fn extract_country_code(raw: &str) -> Option<String> {
     None
 }
 
+const COUNTRY_NAMES: [(&str, &str); 32] = [
+    ("indonesia", "ID"),
+    ("belgium", "BE"),
+    ("germany", "DE"),
+    ("france", "FR"),
+    ("netherlands", "NL"),
+    ("united kingdom", "GB"),
+    ("uk", "GB"),
+    ("switzerland", "CH"),
+    ("finland", "FI"),
+    ("sweden", "SE"),
+    ("norway", "NO"),
+    ("denmark", "DK"),
+    ("poland", "PL"),
+    ("italy", "IT"),
+    ("spain", "ES"),
+    ("portugal", "PT"),
+    ("austria", "AT"),
+    ("ireland", "IE"),
+    ("united states", "US"),
+    ("usa", "US"),
+    ("canada", "CA"),
+    ("brazil", "BR"),
+    ("mexico", "MX"),
+    ("singapore", "SG"),
+    ("japan", "JP"),
+    ("south korea", "KR"),
+    ("india", "IN"),
+    ("australia", "AU"),
+    ("new zealand", "NZ"),
+    ("south africa", "ZA"),
+    ("united arab emirates", "AE"),
+    ("uae", "AE"),
+];
+
+pub fn normalize_country_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() == 2 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Some(trimmed.to_ascii_uppercase());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for (name, cc) in COUNTRY_NAMES {
+        if lower == name {
+            return Some(cc.to_string());
+        }
+    }
+    None
+}
+
 fn infer_country_from_name(name: &str) -> Option<String> {
-    // Many LibreSpeed entries end with ", CC" or "(CC)" or "City, Country"
     if let Some((_, tail)) = name.rsplit_once(',') {
         let trimmed = tail.trim().trim_end_matches(')');
         if trimmed.len() == 2 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -287,48 +338,35 @@ fn infer_country_from_name(name: &str) -> Option<String> {
         }
     }
     let lower = name.to_ascii_lowercase();
-    let mappings = [
-        ("belgium", "BE"),
+    for (kw, cc) in COUNTRY_NAMES {
+        if lower.contains(kw) {
+            return Some(cc.to_string());
+        }
+    }
+    let city_hints = [
         ("brussels", "BE"),
-        ("germany", "DE"),
         ("frankfurt", "DE"),
         ("nuremberg", "DE"),
         ("munich", "DE"),
-        ("france", "FR"),
         ("paris", "FR"),
-        ("netherlands", "NL"),
         ("amsterdam", "NL"),
-        ("united kingdom", "GB"),
         ("london", "GB"),
-        ("switzerland", "CH"),
         ("zurich", "CH"),
-        ("finland", "FI"),
         ("helsinki", "FI"),
-        ("sweden", "SE"),
         ("stockholm", "SE"),
-        ("poland", "PL"),
         ("warsaw", "PL"),
-        ("italy", "IT"),
         ("milan", "IT"),
-        ("spain", "ES"),
         ("madrid", "ES"),
-        ("united states", "US"),
         ("new york", "US"),
         ("chicago", "US"),
         ("dallas", "US"),
         ("los angeles", "US"),
-        ("canada", "CA"),
         ("toronto", "CA"),
-        ("brazil", "BR"),
-        ("singapore", "SG"),
-        ("japan", "JP"),
         ("tokyo", "JP"),
-        ("india", "IN"),
         ("mumbai", "IN"),
-        ("australia", "AU"),
         ("sydney", "AU"),
     ];
-    for (kw, cc) in mappings {
+    for (kw, cc) in city_hints {
         if lower.contains(kw) {
             return Some(cc.to_string());
         }
@@ -336,8 +374,125 @@ fn infer_country_from_name(name: &str) -> Option<String> {
     None
 }
 
+fn url_host(url: &str) -> String {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or("custom")
+        .to_string()
+}
+
+fn is_static_file_url(url: &str) -> bool {
+    let path = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url)
+        .split_once('/')
+        .map(|(_, p)| p)
+        .unwrap_or("");
+    let clean = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+    [".bin", ".dat", ".img", ".iso", ".zip"]
+        .iter()
+        .any(|ext| clean.ends_with(ext))
+}
+
+pub fn custom_entries_to_specs(entries: &[CustomServerEntry]) -> Vec<ServerSpec> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let primary_url = entry
+            .down_url
+            .as_deref()
+            .or(entry.url.as_deref())
+            .unwrap_or("");
+        let host = url_host(primary_url);
+        let id = entry
+            .id
+            .clone()
+            .unwrap_or_else(|| slugify(&entry.name))
+            .to_ascii_lowercase();
+        let country = normalize_country_input(&entry.country)
+            .unwrap_or_else(|| entry.country.trim().to_ascii_uppercase());
+        let location = entry.location.clone().unwrap_or_else(|| host.clone());
+
+        let provider = match entry.kind.as_deref() {
+            Some("http") | Some("statichttp") => ProviderKind::StaticHttp,
+            Some("librespeed") => ProviderKind::LibreSpeed,
+            _ if entry.down_url.is_some() => ProviderKind::StaticHttp,
+            _ if is_static_file_url(primary_url) => ProviderKind::StaticHttp,
+            _ => ProviderKind::LibreSpeed,
+        };
+
+        let (ping_url, down_url, up_url) = if provider == ProviderKind::LibreSpeed {
+            let base = entry
+                .url
+                .as_deref()
+                .or(entry.down_url.as_deref())
+                .unwrap_or("")
+                .trim_end_matches('/');
+            (
+                entry
+                    .ping_url
+                    .clone()
+                    .unwrap_or_else(|| format!("{base}/empty.php")),
+                entry
+                    .down_url
+                    .clone()
+                    .unwrap_or_else(|| format!("{base}/garbage.php")),
+                entry
+                    .up_url
+                    .clone()
+                    .unwrap_or_else(|| format!("{base}/empty.php")),
+            )
+        } else {
+            let dl = entry
+                .down_url
+                .as_deref()
+                .or(entry.url.as_deref())
+                .unwrap_or("")
+                .to_string();
+            (
+                entry.ping_url.clone().unwrap_or_else(|| dl.clone()),
+                dl,
+                entry
+                    .up_url
+                    .clone()
+                    .unwrap_or_else(|| "https://postman-echo.com/post".to_string()),
+            )
+        };
+
+        out.push(ServerSpec {
+            id,
+            name: entry.name.clone(),
+            country,
+            location,
+            provider,
+            host,
+            ping_url,
+            down_url,
+            up_url,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn load_server_catalog(cache_path: &Path, allow_network: bool) -> Vec<ServerSpec> {
-    let mut servers = builtin_servers();
+    load_server_catalog_with_custom(cache_path, allow_network, &[])
+}
+
+pub fn load_server_catalog_with_custom(
+    cache_path: &Path,
+    allow_network: bool,
+    custom: &[CustomServerEntry],
+) -> Vec<ServerSpec> {
+    let mut servers = custom_entries_to_specs(custom);
+    for builtin in builtin_servers() {
+        if !servers.iter().any(|existing| existing.id == builtin.id) {
+            servers.push(builtin);
+        }
+    }
 
     let cache_fresh = fs::metadata(cache_path)
         .and_then(|m| m.modified())
@@ -392,12 +547,16 @@ pub fn filter_servers<'a>(catalog: &'a [ServerSpec], query: &str) -> Vec<&'a Ser
     if q.is_empty() {
         return catalog.iter().collect();
     }
+    let norm_cc = normalize_country_input(&q);
     catalog
         .iter()
         .filter(|s| {
             s.id.to_ascii_lowercase().contains(&q)
                 || s.name.to_ascii_lowercase().contains(&q)
                 || s.country.to_ascii_lowercase().contains(&q)
+                || norm_cc
+                    .as_deref()
+                    .is_some_and(|cc| s.country.eq_ignore_ascii_case(cc))
                 || s.location.to_ascii_lowercase().contains(&q)
                 || s.host.to_ascii_lowercase().contains(&q)
         })
@@ -411,33 +570,48 @@ pub fn resolve_server(
 ) -> Result<ServerSpec, String> {
     if let Some(raw) = server_arg {
         let q = raw.trim();
-        if q.starts_with("https://") {
-            let host = q
-                .strip_prefix("https://")
-                .unwrap_or(q)
-                .split('/')
-                .next()
-                .unwrap_or("custom")
-                .to_string();
+        if q.starts_with("https://") || q.starts_with("http://") {
+            let host = url_host(q);
+            let country = country_arg
+                .and_then(normalize_country_input)
+                .or_else(|| country_arg.map(|c| c.trim().to_ascii_uppercase()))
+                .unwrap_or_else(|| "CUSTOM".to_string());
+            if is_static_file_url(q) {
+                return Ok(ServerSpec {
+                    id: host.clone(),
+                    name: format!("Custom ({host})"),
+                    country,
+                    location: host.clone(),
+                    provider: ProviderKind::StaticHttp,
+                    host,
+                    ping_url: q.to_string(),
+                    down_url: q.to_string(),
+                    up_url: "https://postman-echo.com/post".to_string(),
+                });
+            }
+            let base = q.trim_end_matches('/');
             return Ok(ServerSpec {
-                id: format!("custom-{}", slugify(&host)),
+                id: host.clone(),
                 name: format!("Custom ({host})"),
-                country: country_arg
-                    .map(|c| c.trim().to_ascii_uppercase())
-                    .unwrap_or_else(|| "CUSTOM".to_string()),
+                country,
                 location: host.clone(),
-                provider: ProviderKind::StaticHttp,
+                provider: ProviderKind::LibreSpeed,
                 host,
-                ping_url: q.to_string(),
-                down_url: q.to_string(),
-                up_url: "https://postman-echo.com/post".to_string(),
+                ping_url: format!("{base}/empty.php"),
+                down_url: format!("{base}/garbage.php"),
+                up_url: format!("{base}/empty.php"),
             });
         }
+
         let q_lower = q.to_ascii_lowercase();
-        if let Some(exact) = catalog
-            .iter()
-            .find(|s| s.id.to_ascii_lowercase() == q_lower)
-        {
+        let ls_id = format!("ls-{q_lower}");
+        if let Some(exact) = catalog.iter().find(|s| {
+            let sid = s.id.to_ascii_lowercase();
+            sid == q_lower
+                || sid == ls_id
+                || s.host.to_ascii_lowercase() == q_lower
+                || s.name.to_ascii_lowercase() == q_lower
+        }) {
             return Ok(exact.clone());
         }
         if let Some(partial) = catalog.iter().find(|s| {
@@ -452,15 +626,15 @@ pub fn resolve_server(
     }
 
     if let Some(cc) = country_arg {
-        let cc_upper = cc.trim().to_ascii_uppercase();
+        let target = normalize_country_input(cc).unwrap_or_else(|| cc.trim().to_ascii_uppercase());
         if let Some(matched) = catalog
             .iter()
-            .find(|s| s.country.eq_ignore_ascii_case(&cc_upper))
+            .find(|s| s.country.eq_ignore_ascii_case(&target))
         {
             return Ok(matched.clone());
         }
         return Err(format!(
-            "no server found for country '{cc_upper}' (run `blip --list-servers` to see available countries)"
+            "no server found for country '{cc}' (run `blip --list-servers` to see available countries)"
         ));
     }
 

@@ -7,7 +7,7 @@ use crate::theme::{normalize_theme_name, THEME_ORDER};
 
 pub const CONFIG_ENV: &str = "BLIP_CONFIG";
 pub const THEME_ENV: &str = "BLIP_THEME";
-pub const CONFIG_KEYS: [&str; 9] = [
+pub const CONFIG_KEYS: [&str; 10] = [
     "size",
     "privacy",
     "color",
@@ -17,7 +17,21 @@ pub const CONFIG_KEYS: [&str; 9] = [
     "theme",
     "server",
     "country",
+    "servers",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomServerEntry {
+    pub id: Option<String>,
+    pub name: String,
+    pub country: String,
+    pub location: Option<String>,
+    pub kind: Option<String>,
+    pub url: Option<String>,
+    pub ping_url: Option<String>,
+    pub down_url: Option<String>,
+    pub up_url: Option<String>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ConfigData {
@@ -30,6 +44,7 @@ pub struct ConfigData {
     pub theme: Option<String>,
     pub server: Option<String>,
     pub country: Option<String>,
+    pub servers: Vec<CustomServerEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,10 +178,19 @@ pub fn load_config(path: Option<&Path>) -> (ConfigData, Vec<String>) {
                 _ => issues.push("server must be a non-empty string".to_string()),
             },
             "country" => match value.as_str() {
-                Some(s) if !s.trim().is_empty() => {
-                    settings.country = Some(s.trim().to_ascii_uppercase())
+                Some(s) if !s.trim().is_empty() => settings.country = Some(s.trim().to_string()),
+                _ => issues.push("country must be a non-empty country code or name".to_string()),
+            },
+            "servers" => match value.as_array() {
+                Some(arr) => {
+                    for (idx, item) in arr.iter().enumerate() {
+                        match parse_custom_server_entry(item, idx) {
+                            Ok(entry) => settings.servers.push(entry),
+                            Err(msg) => issues.push(msg),
+                        }
+                    }
                 }
-                _ => issues.push("country must be a non-empty country code".to_string()),
+                None => issues.push("servers must be a JSON array".to_string()),
             },
             "update_interval" => {
                 if let Some(n) = value.as_i64() {
@@ -275,4 +299,73 @@ pub fn env_truthy(key: &str) -> bool {
             .as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+fn is_http_url(s: &str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+fn opt_non_empty_str(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_custom_server_entry(value: &Value, idx: usize) -> Result<CustomServerEntry, String> {
+    let Some(obj) = value.as_object() else {
+        return Err(format!("servers[{idx}] must be a JSON object"));
+    };
+    let name = opt_non_empty_str(obj, "name")
+        .ok_or_else(|| format!("servers[{idx}].name must be a non-empty string"))?;
+    let country = opt_non_empty_str(obj, "country").unwrap_or_else(|| "CUSTOM".to_string());
+    let id = opt_non_empty_str(obj, "id");
+    let location = opt_non_empty_str(obj, "location");
+    let kind = opt_non_empty_str(obj, "type").map(|t| t.to_ascii_lowercase());
+    if let Some(ref k) = kind {
+        if !matches!(k.as_str(), "http" | "statichttp" | "librespeed") {
+            return Err(format!(
+                "servers[{idx}].type must be 'librespeed' or 'http'"
+            ));
+        }
+    }
+
+    let url = opt_non_empty_str(obj, "url");
+    let ping_url = opt_non_empty_str(obj, "ping_url");
+    let down_url = opt_non_empty_str(obj, "down_url");
+    let up_url = opt_non_empty_str(obj, "up_url");
+
+    for (field, val) in [
+        ("url", &url),
+        ("ping_url", &ping_url),
+        ("down_url", &down_url),
+        ("up_url", &up_url),
+    ] {
+        if let Some(u) = val {
+            if !is_http_url(u) {
+                return Err(format!(
+                    "servers[{idx}].{field} must start with https:// or http://"
+                ));
+            }
+        }
+    }
+
+    if url.is_none() && down_url.is_none() {
+        return Err(format!(
+            "servers[{idx}] requires either 'url' or 'down_url'"
+        ));
+    }
+
+    Ok(CustomServerEntry {
+        id,
+        name,
+        country,
+        location,
+        kind,
+        url,
+        ping_url,
+        down_url,
+        up_url,
+    })
 }

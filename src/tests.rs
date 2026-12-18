@@ -421,3 +421,57 @@ fn test_server_catalog_and_resolution() {
     assert_eq!(cli.country.as_deref(), Some("BE"));
     assert_eq!(cli.server.as_deref(), Some("ls-42"));
 }
+
+#[test]
+fn test_generic_country_urls_and_custom_config_servers() {
+    use crate::config::load_config;
+    use crate::servers::{
+        load_server_catalog_with_custom, normalize_country_input, resolve_server, ProviderKind,
+    };
+
+    assert_eq!(normalize_country_input("Germany").as_deref(), Some("DE"));
+    assert_eq!(normalize_country_input("India").as_deref(), Some("IN"));
+    assert_eq!(normalize_country_input("Indonesia").as_deref(), Some("ID"));
+    assert_eq!(normalize_country_input("be").as_deref(), Some("BE"));
+    assert_eq!(normalize_country_input("Atlantis"), None);
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{
+            "server": "Office LibreSpeed",
+            "country": "Germany",
+            "servers": [
+                { "name": "Office LibreSpeed", "country": "Germany", "url": "https://speed.office.local/" },
+                { "name": "NAS File", "country": "US", "type": "http", "down_url": "https://nas.local/100MB.bin" },
+                { "name": "Bad Entry", "url": "ftp://invalid" }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let (cfg, issues) = load_config(Some(&cfg_path));
+    assert_eq!(cfg.servers.len(), 2);
+    assert_eq!(issues.len(), 1);
+
+    let cache = dir.path().join("servers.json");
+    let catalog = load_server_catalog_with_custom(&cache, false, &cfg.servers);
+    assert_eq!(catalog[0].name, "Office LibreSpeed");
+    assert_eq!(catalog[0].country, "DE");
+    assert_eq!(catalog[0].provider, ProviderKind::LibreSpeed);
+    assert_eq!(catalog[1].name, "NAS File");
+    assert_eq!(catalog[1].provider, ProviderKind::StaticHttp);
+
+    // Resolve by country name prefers user's custom server first
+    let by_name = resolve_server(None, Some("Germany"), &catalog).unwrap();
+    assert_eq!(by_name.name, "Office LibreSpeed");
+
+    // Resolve by bare host & LibreSpeed base URL
+    let by_host = resolve_server(Some("nbg1-speed.hetzner.com"), None, &catalog).unwrap();
+    assert_eq!(by_host.id, "hetzner-nbg1");
+
+    let ls_url = resolve_server(Some("https://speed.example.org/"), None, &catalog).unwrap();
+    assert_eq!(ls_url.provider, ProviderKind::LibreSpeed);
+    assert_eq!(ls_url.down_url, "https://speed.example.org/garbage.php");
+    assert_eq!(ls_url.id, "speed.example.org");
+}

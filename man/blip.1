@@ -131,13 +131,13 @@ Force ANSI colors off or on, overriding terminal auto-detection and
 .BR \-\-no\-unicode " / " \-\-unicode
 Force ASCII or Unicode box-drawing, bars, sparklines, and glyphs.
 .TP
-.BI \-\-server " ID_OR_URL"
-Select a test server by ID, name, or HTTPS URL (default:
+.BI \-\-server " VALUE"
+Select a test server by name, hostname, ID, or URL (default:
 .BR cloudflare ).
 .TP
-.BI \-\-country " CC"
-Select a test server by 2-letter country code (e.g.,
-.BR BE ", " DE ", " US ).
+.BI \-\-country " COUNTRY"
+Select a test server by country code or name (e.g.,
+.BR BE ", " DE ", " Germany ).
 .TP
 .B \-\-list\-servers
 List available test servers (filterable with
@@ -221,9 +221,10 @@ Supported keys:
 .BR db " (path string),"
 .BR update_interval " (seconds or e.g. \(dq24h\(dq),"
 .BR theme " (theme name),"
-.BR server " (server ID, name, or HTTPS URL),"
+.BR server " (server name, host, ID, or URL),"
+.BR country " (country code or name),"
 and
-.BR country " (2-letter country code)."
+.BR servers " (array of custom server objects)."
 Unknown or invalid keys are reported on standard error and ignored.
 .SH ENVIRONMENT
 .TP

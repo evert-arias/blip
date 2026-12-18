@@ -13,7 +13,7 @@ use crate::constants::{
 };
 use crate::engine::{SpeedTestRunner, TestError, TestPhase};
 use crate::history::HistoryStore;
-use crate::servers::{filter_servers, ServerSpec};
+use crate::servers::{filter_servers, normalize_country_input, ServerSpec};
 use crate::theme::{get_theme, THEME_ORDER};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
@@ -193,8 +193,8 @@ pub struct CliArgs {
 
     #[arg(
         long = "country",
-        value_name = "CC",
-        help = "Select a test server by 2-letter country code (e.g., BE, DE, US)"
+        value_name = "COUNTRY",
+        help = "Select a test server by country code or name (e.g., BE, DE, Germany)"
     )]
     pub country: Option<String>,
 
@@ -1231,10 +1231,10 @@ pub fn run_cli_list_servers(
     theme: &str,
 ) -> i32 {
     let filtered: Vec<&ServerSpec> = if let Some(cc) = country {
-        let cc_upper = cc.trim().to_ascii_uppercase();
+        let target = normalize_country_input(cc).unwrap_or_else(|| cc.trim().to_ascii_uppercase());
         catalog
             .iter()
-            .filter(|s| s.country.eq_ignore_ascii_case(&cc_upper))
+            .filter(|s| s.country.eq_ignore_ascii_case(&target))
             .collect()
     } else {
         filter_servers(catalog, "")

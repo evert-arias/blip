@@ -386,8 +386,8 @@ metadata, and exits non-zero if a check fails.
 | `--theme NAME` | `default` | Color theme (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) |
 | `--no-color` / `--color` | auto | Force ANSI colors off or on |
 | `--no-unicode` / `--unicode` | auto | Force ASCII or Unicode boxes, bars, and glyphs |
-| `--server ID_OR_URL` | `cloudflare` | Test server ID, name, or HTTPS URL |
-| `--country CC` | — | Select a test server by 2-letter country code (e.g., `BE`, `DE`, `US`) |
+| `--server VALUE` | `cloudflare` | Test server name, hostname, ID, or URL (`https://...`) |
+| `--country COUNTRY` | — | Select a test server by country code or name (e.g., `BE`, `DE`, `Germany`) |
 | `--list-servers` | `false` | List available test servers (filter with `--country`, supports `--json`) and exit |
 | `--install-desktop` | `false` | Install a Linux `.desktop` launcher (`~/.local/share/applications/blip.desktop`) and exit |
 | `--uninstall-desktop` | `false` | Remove the Linux `.desktop` launcher and exit |
@@ -399,6 +399,57 @@ metadata, and exits non-zero if a check fails.
 | `25 MB` | 25 MB | 10 MB |
 | `50 MB` *(default)* | 50 MB | 20 MB |
 | `100 MB` | 100 MB | 25 MB |
+
+---
+
+## Servers & Country Selection
+
+By default, `blip` tests against `speed.cloudflare.com` (Anycast). You can also test against built-in regional servers, the LibreSpeed public directory (`~/.blip/servers.json`), or your own self-hosted endpoints:
+
+```bash
+# List available servers (filter by country code or name)
+blip --list-servers
+blip --list-servers --country Germany
+blip --list-servers --country BE --json
+
+# Select by country, name, hostname, or URL
+blip --country Germany
+blip --country BE
+blip --server nuremberg
+blip --server nbg1-speed.hetzner.com
+blip --server https://speed.example.org/          # LibreSpeed base URL
+blip --server https://mirror.example.org/100MB.bin # Static file (Range GET)
+```
+
+In the TUI, press `G` to open the **Server / Country Picker** modal (type to filter, `Enter` to select; saved in `~/.blip/history.db`).
+
+### Defining your own servers in `~/.blip/config.json`
+
+Add a `"servers"` array to `~/.blip/config.json` using generic fields (no `blip`-specific IDs required):
+
+```json
+{
+  "server": "Office LibreSpeed",
+  "servers": [
+    {
+      "name": "Office LibreSpeed",
+      "country": "Germany",
+      "url": "https://speed.mycompany.com/"
+    },
+    {
+      "name": "Home NAS",
+      "country": "US",
+      "type": "http",
+      "ping_url": "https://nas.local/ping",
+      "down_url": "https://nas.local/100MB.bin",
+      "up_url": "https://nas.local/upload"
+    }
+  ]
+}
+```
+
+- **LibreSpeed servers:** supply `name`, `country` (ISO code or name), and `url` (`empty.php` / `garbage.php` paths are derived automatically).
+- **Generic HTTP servers:** supply `name`, `country`, `down_url` (and optional `ping_url`, `up_url`, `type`: `"http"`).
 
 ---
 
@@ -459,7 +510,7 @@ Start with `blip --doctor`; it checks the runtime, TLS roots, DNS, endpoint reac
 | Symptom | Fix |
 | :--- | :--- |
 | `blip: command not found` | Add `~/.local/bin` or `~/.cargo/bin` to `PATH`, then restart your shell. |
-| `Terminal window too small` | Resize to at least **82×27** characters, or zoom out the terminal font. |
+| `Terminal window too small` | Resize to at least **80×24** characters, or zoom out the terminal font. |
 | Boxes or bars render as `?` or mojibake | Use `blip --no-unicode` / `install.sh --no-unicode`, or set `BLIP_NO_UNICODE=1`. |
 | macOS blocks the binary | Remove the quarantine flag: `xattr -d com.apple.quarantine "$(command -v blip)"`. |
 | `unsupported ... architecture` or musl Linux | Build [from source](#from-source): `cargo install --git https://github.com/picogeeks/blip`. |

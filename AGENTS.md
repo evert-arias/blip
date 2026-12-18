@@ -132,7 +132,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
 - Passive CLI notices read cache only (`network = false`) and write to `stderr` so `--json` stays clean.
 
 ### Configuration (`~/.blip/config.json`)
-- Optional defaults: `size`, `privacy`, `color`, `unicode`, `db`, `update_interval`, `theme`. `BLIP_CONFIG` overrides the path.
+- Optional defaults: `size`, `privacy`, `color`, `unicode`, `db`, `update_interval`, `theme`, `server`, `country`, `servers`. `BLIP_CONFIG` overrides the path.
 - Precedence: **CLI flag > environment variable > config file > built-in default** (`resolve_settings()`).
 - `load_config()` must never panic/error out: unknown or invalid keys are returned as issues, printed on `stderr` by `main()`, and skipped. The same issues feed `--doctor`.
 - Tests must never read the live config; pass an explicit temp path.

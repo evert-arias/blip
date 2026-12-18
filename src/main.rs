@@ -19,7 +19,9 @@ use crate::cli::{
 use crate::config::{load_config, resolve_settings, CliOverrides, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
 use crate::doctor::run_doctor;
-use crate::servers::{default_servers_cache_path, load_server_catalog, resolve_server, ServerSpec};
+use crate::servers::{
+    default_servers_cache_path, load_server_catalog_with_custom, resolve_server, ServerSpec,
+};
 use crate::theme::THEME_ORDER;
 use crate::tui::{run_tui, ExplicitPrefs};
 use crate::update::UPDATE_INTERVAL_ENV;
@@ -119,7 +121,11 @@ fn main() {
     }
 
     if args.list_servers {
-        let catalog = load_server_catalog(&default_servers_cache_path(), !args.offline);
+        let catalog = load_server_catalog_with_custom(
+            &default_servers_cache_path(),
+            !args.offline,
+            &config.servers,
+        );
         let code = run_cli_list_servers(
             &catalog,
             settings.country.as_deref(),
@@ -135,7 +141,7 @@ fn main() {
             return ServerSpec::cloudflare();
         }
         let cache = default_servers_cache_path();
-        let catalog = load_server_catalog(&cache, false);
+        let catalog = load_server_catalog_with_custom(&cache, false, &config.servers);
         match resolve_server(
             settings.server.as_deref(),
             settings.country.as_deref(),
@@ -143,7 +149,7 @@ fn main() {
         ) {
             Ok(s) => s,
             Err(_) => {
-                let refreshed = load_server_catalog(&cache, true);
+                let refreshed = load_server_catalog_with_custom(&cache, true, &config.servers);
                 match resolve_server(
                     settings.server.as_deref(),
                     settings.country.as_deref(),
@@ -202,6 +208,7 @@ fn main() {
         !args.no_update_check,
         explicit,
         selected_server,
+        config.servers,
     ) {
         Ok(code) => std::process::exit(code),
         Err(e) => {

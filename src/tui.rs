@@ -15,6 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use ratatui::{Frame, Terminal};
 
+use crate::config::CustomServerEntry;
 use crate::constants::{
     build_logo_lines, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars, render_sparkline,
     render_sparkline_live, render_thick_bar, size_preset_for_mb, split_legacy_iface_vpn, to_ascii,
@@ -23,7 +24,8 @@ use crate::constants::{
 use crate::engine::{SpeedTestRunner, TestError, TestPhase, TestResult};
 use crate::history::{HistoryRow, HistoryStore};
 use crate::servers::{
-    default_servers_cache_path, filter_servers, load_server_catalog, resolve_server, ServerSpec,
+    default_servers_cache_path, filter_servers, load_server_catalog_with_custom, resolve_server,
+    ServerSpec,
 };
 use crate::theme::{next_theme, normalize_theme_name, TuiColors};
 use crate::update::{
@@ -95,11 +97,16 @@ impl BlipTuiApp {
         check_updates: bool,
         explicit: ExplicitPrefs,
         server: ServerSpec,
+        custom_servers: Vec<CustomServerEntry>,
     ) -> rusqlite::Result<Self> {
         let store = HistoryStore::open(&db_path)?;
         let rows = store.fetch_all().unwrap_or_default();
         let runner = SpeedTestRunner::new();
-        let servers_catalog = load_server_catalog(&default_servers_cache_path(), false);
+        let servers_catalog = load_server_catalog_with_custom(
+            &default_servers_cache_path(),
+            false,
+            &custom_servers,
+        );
 
         let size_idx = if !explicit.size {
             store
@@ -147,8 +154,13 @@ impl BlipTuiApp {
 
         // Refresh LibreSpeed server catalog in background
         let (srv_tx, srv_rx) = mpsc::channel();
+        let custom_bg = custom_servers;
         std::thread::spawn(move || {
-            let list = load_server_catalog(&default_servers_cache_path(), true);
+            let list = load_server_catalog_with_custom(
+                &default_servers_cache_path(),
+                true,
+                &custom_bg,
+            );
             let _ = srv_tx.send(list);
         });
 
@@ -2392,6 +2404,7 @@ pub fn run_tui(
     check_updates: bool,
     explicit: ExplicitPrefs,
     server: ServerSpec,
+    custom_servers: Vec<CustomServerEntry>,
 ) -> io::Result<i32> {
     let mut app = BlipTuiApp::new(
         db_path,
@@ -2402,6 +2415,7 @@ pub fn run_tui(
         check_updates,
         explicit,
         server,
+        custom_servers,
     )
     .map_err(|e| io::Error::other(e.to_string()))?;
 
