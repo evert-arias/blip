@@ -41,7 +41,7 @@ use a documentation-reserved IP (`203.0.113.42`, RFC 5737) and fake ISP/location
 
 ## Tape notes
 
-- **Terminal size matters.** `blip` refuses to draw below `82x27`. With `FontSize 15`,
+- **Terminal size matters.** `blip` refuses to draw below `80x24`. With `FontSize 15`,
   `Width 1240`, `Height 720` yields ~`38x119`, comfortably above the floor. If you change
   the font or dimensions, confirm with `stty size` inside a test tape first.
 - **`PlaybackSpeed 2`** keeps the GIFs under ~1 MB. Drop it to `1` for real-time pacing,

@@ -65,12 +65,12 @@
 ## 3. Layout Architecture & Terminal Resizing
 All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode mode and `BorderType::Plain` in ASCII mode.
 
-1. **Terminal Dimension Guard (`min_w = 82`, `min_h = 27`):**
-   - If `width < 82` or `height < 27`, render a centered readout:
-     - `Terminal window too small` (`warn | BOLD`)
-     - `Current : {width}x{height}` (`white | BOLD`)
-     - `Minimum : 82x27` (`muted`)
-   - If `height < 4`, fall back to a single centered line: `Terminal too small: {width}x{height} (min 82x27)`.
+1. **Terminal Dimension Guard (`min_w = 80`, `min_h = 24`):**
+   - If `width < 80` or `height < 24`, render a `btop`-style centered rounded box respecting the active theme:
+     - `Terminal size too small:` (`warn | BOLD`)
+     - `Width = {w}  Height = {h}` (undersized dimension in `warn | BOLD`, valid dimension in `down | BOLD`)
+     - `Needed for current config:` / `Width = 80    Height = 24` (`white | BOLD`)
+   - Compact fallback for tiny terminals (`width < 42 || height < 9` or `height < 3`).
 2. **Header (6 rows):**
    - Left: 5-row logo + row 6 signature.
    - Center: Optional `🔒 PRIVACY MODE ACTIVE` banner or `v{VERSION} • 🎨 {theme}`, subtitle, `Interface`, `VPN`, `Payload`.
@@ -176,5 +176,5 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - Unit tests must never hit the network or touch `~/.blip/history.db`, `~/.blip/config.json`, or `~/.blip/update.json`. Always use `tempfile::TempDir` for isolated paths and `--offline` for `run_doctor()`.
 - **Cancellation Guardrail:**
   - Cancellation via `cancel_flag` must abort between chunks/reads, never save a partial run, and exit `--cli` with code `130`.
-- **Row-Budget Check (`82x27` Minimum):**
-  - Ensure that at `height = 27` (`thick_rows = 1`), the vertical layout (`1` top pad + `6` header + `6` profile + `4` cards + `3` progress/status + `1` footer = `21` rows) leaves `>= 6` rows for the `TEST HISTORY` box.
+- **Row-Budget Check (`80x24` Minimum):**
+  - At `height = 24` (`top_pad = 0`, `thick_rows = 1`, `show_preview = false`), the vertical layout (`6` header + `6` profile + `4` cards + `2` progress/status + `1` footer = `19` rows) leaves `5` rows for `TEST HISTORY` (`2` visible history rows).

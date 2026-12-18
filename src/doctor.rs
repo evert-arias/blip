@@ -49,10 +49,10 @@ fn check_terminal() -> (&'static str, String) {
     }
     match crossterm::terminal::size() {
         Ok((cols, rows)) => {
-            if cols < 82 || rows < 27 {
+            if cols < 80 || rows < 24 {
                 (
                     "warn",
-                    format!("TERM={term} · {cols}x{rows} (TUI needs at least 82x27)"),
+                    format!("TERM={term} · {cols}x{rows} (TUI needs at least 80x24)"),
                 )
             } else {
                 ("ok", format!("TERM={term} · {cols}x{rows}"))

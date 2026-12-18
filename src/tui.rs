@@ -603,45 +603,123 @@ impl BlipTuiApp {
             BorderType::Plain
         };
 
-        // Terminal dimension guard: 82x27
-        if area.width < 82 || area.height < 27 {
-            if area.height < 4 {
+        // Terminal dimension guard: 80x24
+        if area.width < 80 || area.height < 24 {
+            let w_col = if area.width < 80 {
+                colors.warn
+            } else {
+                colors.down
+            };
+            let h_col = if area.height < 24 {
+                colors.warn
+            } else {
+                colors.down
+            };
+            if area.height < 3 {
                 let msg = format!(
-                    "Terminal too small: {}x{} (min 82x27)",
+                    "Terminal too small: {}x{} (min 80x24)",
                     area.width, area.height
                 );
-                let p = Paragraph::new(msg)
-                    .style(Style::default().fg(colors.warn))
-                    .alignment(Alignment::Center);
-                f.render_widget(p, area);
-            } else {
+                f.render_widget(
+                    Paragraph::new(msg)
+                        .style(Style::default().fg(colors.warn))
+                        .alignment(Alignment::Center),
+                    area,
+                );
+            } else if area.width < 42 || area.height < 9 {
                 let lines = vec![
                     Line::from(Span::styled(
-                        "Terminal window too small",
+                        "Terminal size too small",
                         Style::default()
                             .fg(colors.warn)
                             .add_modifier(Modifier::BOLD),
                     )),
+                    Line::from(vec![
+                        Span::styled("Width = ", Style::default().fg(colors.muted)),
+                        Span::styled(
+                            area.width.to_string(),
+                            Style::default().fg(w_col).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("  Height = ", Style::default().fg(colors.muted)),
+                        Span::styled(
+                            area.height.to_string(),
+                            Style::default().fg(h_col).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
                     Line::from(Span::styled(
-                        format!("Current : {}x{}", area.width, area.height),
+                        "Needed: Width = 80  Height = 24",
+                        Style::default().fg(colors.white),
+                    )),
+                ];
+                let y = area.height.saturating_sub(3) / 2;
+                f.render_widget(
+                    Paragraph::new(lines).alignment(Alignment::Center),
+                    Rect::new(0, y, area.width, 3),
+                );
+            } else {
+                let box_w = 42u16.min(area.width.saturating_sub(2));
+                let box_h = 9u16.min(area.height.saturating_sub(2));
+                let rect = Rect::new(
+                    (area.width - box_w) / 2,
+                    (area.height - box_h) / 2,
+                    box_w,
+                    box_h,
+                );
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .padding(Padding::new(2, 2, 1, 1))
+                    .border_style(Style::default().fg(colors.accent))
+                    .title(Span::styled(
+                        " blip ",
+                        Style::default()
+                            .fg(colors.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                let lines = vec![
+                    Line::from(Span::styled(
+                        "Terminal size too small:",
+                        Style::default()
+                            .fg(colors.warn)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(vec![
+                        Span::styled("Width = ", Style::default().fg(colors.muted)),
+                        Span::styled(
+                            format!("{:<4}", area.width),
+                            Style::default().fg(w_col).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("  Height = ", Style::default().fg(colors.muted)),
+                        Span::styled(
+                            area.height.to_string(),
+                            Style::default().fg(h_col).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "Needed for current config:",
+                        Style::default().fg(colors.muted),
+                    )),
+                    Line::from(Span::styled(
+                        "Width = 80    Height = 24",
                         Style::default()
                             .fg(colors.white)
                             .add_modifier(Modifier::BOLD),
                     )),
-                    Line::from(Span::styled(
-                        "Minimum : 82x27",
-                        Style::default().fg(colors.muted),
-                    )),
                 ];
-                let y = area.height.saturating_sub(3) / 2;
-                let rect = Rect::new(0, y, area.width, 3);
-                f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
+                f.render_widget(
+                    Paragraph::new(lines)
+                        .alignment(Alignment::Center)
+                        .block(block),
+                    rect,
+                );
             }
             return;
         }
 
         let st = self.runner.snapshot();
-        let margin = 2u16;
+        let margin = if area.width < 84 { 1u16 } else { 2u16 };
+        let top_pad = if area.height < 26 { 0u16 } else { 1u16 };
         let inner = Rect::new(
             area.x + margin,
             area.y,
@@ -653,10 +731,10 @@ impl BlipTuiApp {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1),          // top padding
-                Constraint::Length(6),          // header (y=1..6)
-                Constraint::Length(6),          // profile split (y=7..12)
-                Constraint::Length(4),          // metric cards (y=13..16)
+                Constraint::Length(top_pad),    // top padding
+                Constraint::Length(6),          // header
+                Constraint::Length(6),          // profile split
+                Constraint::Length(4),          // metric cards
                 Constraint::Length(bar_height), // progress + status
                 Constraint::Min(5),             // history browser
                 Constraint::Length(1),          // footer keybinds
@@ -1622,7 +1700,10 @@ impl BlipTuiApp {
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
 
-        let list_h = inner.height.saturating_sub(2) as usize;
+        let show_preview = inner.height >= 5;
+        let list_h = inner
+            .height
+            .saturating_sub(if show_preview { 2 } else { 1 }) as usize;
         if self.selected_idx < self.scroll_offset {
             self.scroll_offset = self.selected_idx;
         } else if list_h > 0 && self.selected_idx >= self.scroll_offset + list_h {
@@ -1797,7 +1878,8 @@ impl BlipTuiApp {
         }
 
         // Bottom preview bar inside history box
-        if let Some(sel) = self.rows.get(self.selected_idx) {
+        if show_preview {
+            if let Some(sel) = self.rows.get(self.selected_idx) {
             let (ci, cv) = split_legacy_iface_vpn(&sel.iface, &sel.vpn);
             let sep = Span::styled(to_ascii(" • "), Style::default().fg(colors.muted));
             let mut preview_spans = vec![Span::styled(
@@ -1849,6 +1931,7 @@ impl BlipTuiApp {
                 Paragraph::new(Line::from(preview_spans)),
                 Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
             );
+            }
         }
     }
 
