@@ -117,7 +117,7 @@ The installer detects your OS and CPU, downloads the matching binary, verifies i
 ```bash
 # Custom install directory and a pinned release
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh \
-  | BLIP_INSTALL_DIR="$HOME/bin" BLIP_VERSION=v0.7.3 bash
+  | BLIP_INSTALL_DIR="$HOME/bin" BLIP_VERSION=v0.7.5 bash
 
 # Preview the detected platform and URLs
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash -s -- --dry-run
