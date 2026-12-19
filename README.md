@@ -517,6 +517,24 @@ Add a `"servers"` array to `~/.blip/config.json` using generic fields (no `blip`
 - **LibreSpeed servers:** supply `name`, `country` (ISO code or name), and `url` (`empty.php` / `garbage.php` paths are derived automatically).
 - **Generic HTTP servers:** supply `name`, `country`, `down_url` (and optional `ping_url`, `up_url`, `type`: `"http"`).
 
+### Cron & consistent comparisons
+
+Cloudflare (`speed.cloudflare.com`) uses **Anycast routing**, so BGP decides which edge datacenter (`colo`) handles each run — clients cannot force a specific Cloudflare IATA code.
+
+- **Pin a fixed server for hourly cron runs:** pick a non-Anycast LibreSpeed, Hetzner, or self-hosted server via `--server <id>` (or set `"server"` in `~/.blip/config.json`):
+  ```bash
+  blip --cli --server nuremberg --json
+  ```
+- **Detect Anycast shifts with `--expect-edge <IATA>`:** when using Cloudflare Anycast, pass `--expect-edge BOM` (for example). If a run hits a different edge node, `blip` prints a warning to `stderr` (keeping `--json` clean on `stdout`) and sets `"edge_matched": false` in the JSON output:
+  ```bash
+  blip --cli --expect-edge BOM --json
+  ```
+- **Filter history by server or edge:** compare apples-to-apples by filtering `--history` (and its stats) to a specific server ID or edge node IATA (case-insensitive):
+  ```bash
+  blip --history --server nuremberg
+  blip --history --server BOM --json
+  ```
+
 ---
 
 ## Privacy Mode

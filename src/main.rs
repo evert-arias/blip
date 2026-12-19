@@ -116,6 +116,7 @@ fn main() {
             as_json,
             settings.no_color,
             &settings.theme,
+            args.server.as_deref(),
         );
         std::process::exit(code);
     }
@@ -178,6 +179,7 @@ fn main() {
             &settings.theme,
             !args.no_update_check,
             &selected_server,
+            args.expect_edge.as_deref(),
         );
         std::process::exit(code);
     }
