@@ -11,22 +11,20 @@ made with ♥ by picogeeks
 
 **A lightweight internet speed test utility (TUI & command), written in Rust.**
 
-[![CI](https://github.com/picogeeks/blip/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/picogeeks/blip/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/picogeeks/blip?color=00afff&label=release)](https://github.com/picogeeks/blip/releases/latest) [![MIT license](https://img.shields.io/badge/license-MIT-00d787)](https://github.com/picogeeks/blip/blob/main/LICENSE) ![macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-00afff) ![Rust](https://img.shields.io/badge/rust-2021-af87ff)
+[![CI](https://github.com/picogeeks/blip/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/picogeeks/blip/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/picogeeks/blip?color=00afff&label=release)](https://github.com/picogeeks/blip/releases/latest) [![crates.io](https://img.shields.io/crates/v/blip-speedtest?color=00d787&label=crates.io)](https://crates.io/crates/blip-speedtest) [![PyPI](https://img.shields.io/pypi/v/blip-speedtest?color=af87ff&label=PyPI)](https://pypi.org/project/blip-speedtest/) [![npm](https://img.shields.io/npm/v/%40picogeeks%2Fblip-speedtest?color=ffaf00&label=npm)](https://www.npmjs.com/package/@picogeeks/blip-speedtest) [![MIT license](https://img.shields.io/badge/license-MIT-00d787)](https://github.com/picogeeks/blip/blob/main/LICENSE) ![macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-00afff) ![Rust](https://img.shields.io/badge/rust-2021-af87ff)
 
 ![blip interactive TUI demo](assets/demo-tui.gif)
 
 ## Quick Start
 
-Install the native binary (macOS / Linux):
+Install on macOS or Linux via Homebrew or the standalone installer (see [all package managers](#package-managers) for Cargo, npm, and PyPI):
+
+```bash
+brew install picogeeks/tap/blip-speedtest
+```
 
 ```bash
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash
-```
-
-Or build and install from source with Cargo:
-
-```bash
-cargo install --path .
 ```
 
 Launch the interactive TUI, or run a one-shot CLI test:
@@ -61,6 +59,7 @@ blip --cli
   - [TUI keybindings](#tui-keybindings)
   - [CLI flags](#cli-flags)
   - [Payload presets](#payload-presets)
+- [Servers & Country Selection](#servers--country-selection)
 - [Privacy Mode](#privacy-mode)
 - [Data and storage](#data-and-storage)
 - [Configuration](#configuration)
@@ -110,12 +109,15 @@ blip --cli
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash
 ```
 
-The installer detects your OS and CPU, downloads the matching binary, verifies its SHA-256 checksum, clears the macOS quarantine attribute, installs the `blip(1)` manual page (`man blip`), and on Linux adds a `.desktop` application menu entry (`~/.local/share/applications/blip.desktop`) by default. Install somewhere else, pin a release, skip the desktop entry, or preview without changing anything:
+The installer detects your OS and CPU, downloads the matching binary, verifies its SHA-256 checksum, clears the macOS quarantine attribute, installs the `blip(1)` manual page (`man blip`), and on Linux adds a `.desktop` application menu entry (`~/.local/share/applications/blip.desktop`) by default.
+
+<details>
+<summary>Advanced installer options (custom dir, pinned version, dry run, ASCII mode)</summary>
 
 ```bash
 # Custom install directory and a pinned release
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh \
-  | BLIP_INSTALL_DIR="$HOME/bin" BLIP_VERSION=v0.6.0 bash
+  | BLIP_INSTALL_DIR="$HOME/bin" BLIP_VERSION=v0.7.3 bash
 
 # Preview the detected platform and URLs
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash -s -- --dry-run
@@ -129,6 +131,8 @@ curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh
 
 The installer chooses the block logo by default and only falls back to ASCII when you pass `--no-unicode` / set `BLIP_NO_UNICODE=1`, or when the terminal reports `TERM=dumb`.
 
+</details>
+
 | Platform | Architectures | Requirements |
 | :--- | :--- | :--- |
 | **macOS** | `arm64` (Apple Silicon), `x86_64` (Intel) | macOS (native binary) |
@@ -140,18 +144,72 @@ The installer chooses the block logo by default and only falls back to ASCII whe
 
 ### Package managers
 
-| Method | Command | Status |
-| :--- | :--- | :--- |
-| **Cargo** (crates.io) | `cargo install blip-speedtest` | Configured (publish on next release) |
-| **Cargo** (from git) | `cargo install --git https://github.com/picogeeks/blip` | Available |
-| **PyPI** (`maturin` native wheel) | `pipx install blip-speedtest` | Available |
-| **npm** (prebuilt binaries) | `npm install -g @picogeeks/blip-speedtest` *(or `npx @picogeeks/blip-speedtest`)* | Configured (publish on next release) |
-| **Homebrew** | `brew install picogeeks/tap/blip-speedtest` | Configured (formula generated on release) |
-| **AUR** | `yay -S blip-speedtest-bin` | Planned |
+#### Homebrew *(macOS & Linux)*
 
-> **Release transition (`v0.6.0+`):** Releases through `v0.5.4` were Python-based (archived on the `archive/python` branch). Starting with **`v0.6.0`**, `blip` is a native Rust binary on both GitHub Releases and PyPI (packaged via [`maturin`](https://www.maturin.rs/) as a `bin` wheel). Prebuilt wheels cover macOS (`arm64`, `x86_64`) and Linux (`x86_64`, `aarch64` `manylinux`); other platforms fall back to the source distribution (`sdist`), which requires a Rust toolchain to compile. Existing `~/.blip/history.db` and `~/.blip/config.json` files upgrade seamlessly.
+Installs the prebuilt native binary and `man blip` automatically:
+
+```bash
+brew install picogeeks/tap/blip-speedtest
+```
+
+#### Cargo *(crates.io & git)*
+
+```bash
+cargo install blip-speedtest
+```
+
+Or install the latest commit directly from GitHub:
+
+```bash
+cargo install --git https://github.com/picogeeks/blip
+```
+
+#### npm *(prebuilt binaries)*
+
+No `postinstall` script — installs the matching native binary for macOS or Linux (glibc) via optional dependencies:
+
+```bash
+npm install -g @picogeeks/blip-speedtest
+```
+
+Or run without installing globally:
+
+```bash
+npx @picogeeks/blip-speedtest
+```
+
+#### PyPI *(`pipx` / `pip`)*
+
+Packaged via [`maturin`](https://www.maturin.rs/) as a native binary wheel:
+
+```bash
+pipx install blip-speedtest
+```
+
+Or install with `pip`:
+
+```bash
+python3 -m pip install --user blip-speedtest
+```
+
+#### AUR *(planned)*
+
+```bash
+yay -S blip-speedtest-bin
+```
+
+<details>
+<summary>Release transition (<code>v0.6.0+</code>) &amp; manual page (<code>man blip</code>)</summary>
+
+> **Release transition (`v0.6.0+`):** Releases through `v0.5.4` were Python-based (archived on the `archive/python` branch). Starting with **`v0.6.0`**, `blip` is a native Rust binary on GitHub Releases, PyPI (via [`maturin`](https://www.maturin.rs/) `bin` wheels), crates.io, npm, and Homebrew. Prebuilt PyPI wheels cover macOS (`arm64`, `x86_64`) and Linux (`x86_64`, `aarch64` `manylinux`); other platforms fall back to the source distribution (`sdist`), which requires a Rust toolchain to compile. Existing `~/.blip/history.db` and `~/.blip/config.json` files upgrade seamlessly.
 >
-> **Manual page (`Cargo` / `PyPI`):** `install.sh` installs `blip(1)` automatically. If you installed via Cargo or PyPI, you can install it with `mkdir -p ~/.local/share/man/man1 && blip --man > ~/.local/share/man/man1/blip.1` (and then run `man blip`).
+> **Manual page (`Cargo` / `PyPI` / `npm`):** `install.sh` and Homebrew install `blip(1)` automatically. If you installed via Cargo, PyPI, or npm, install it with:
+> ```bash
+> mkdir -p ~/.local/share/man/man1 && blip --man > ~/.local/share/man/man1/blip.1
+> ```
+> Then run `man blip`.
+
+</details>
 
 ### From source
 
@@ -184,7 +242,7 @@ blip
 
 The dashboard shows your connection profile and edge route, three live metric cards (latency, download, upload), a progress bar, and a scrollable test history. Press `R` to start a test, `↑`/`↓` to browse runs, and `Enter` to open a run's full details.
 
-The TUI needs a terminal of at least **82×27** characters. Smaller windows show a compact resize prompt instead of the dashboard.
+The TUI needs a terminal of at least **80×24** characters. Smaller windows show a compact resize prompt instead of the dashboard.
 
 ### CLI Mode
 
@@ -227,6 +285,9 @@ blip --csv --no-save
 blip --json --no-save
 ```
 
+<details>
+<summary>Example JSON output</summary>
+
 ```json
 {
   "ok": true,
@@ -253,6 +314,8 @@ blip --json --no-save
   }
 }
 ```
+
+</details>
 
 `blip --cli` exits with `0` on success, `1` on failure (`{"ok": false, "error": "..."}` in `--json` mode), and `130` when cancelled.
 
@@ -351,7 +414,7 @@ metadata, and exits non-zero if a check fails.
 
 | Key | Action |
 | :--- | :--- |
-| `R` | Start a new speed test |
+| `R` | Start a new speed test; remind about this release on next launch in the update popup |
 | `S` | Cycle payload preset (`25 MB` → `50 MB` → `100 MB`) |
 | `↑` / `↓` | Browse test history rows |
 | `Enter` | Open run details modal (`Esc`, `Enter`, `Q`, or `C` to close; `←`/`→` or `↑`/`↓` to step runs) |
@@ -360,7 +423,6 @@ metadata, and exits non-zero if a check fails.
 | `T` | Toggle Trends box between Speed (`↓`/`↑`) and Latency & Jitter (`P`/`J`) |
 | `C` | Cycle color theme in main view; copy upgrade command in update popup |
 | `G` | Open Server / Country picker modal |
-| `R` | Remind me about this release on the next launch (update popup) |
 | `P` | Toggle Privacy Mode |
 | `D` | Delete the selected run from SQLite history |
 | `Q` | Quit `blip` |
