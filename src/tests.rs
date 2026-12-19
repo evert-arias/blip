@@ -621,3 +621,68 @@ fn test_history_store_migrates_legacy_db_without_delay_columns() {
     assert_eq!(all_rows[0].down_latency_ms, Some(34.3));
     assert_eq!(all_rows[0].up_latency_ms, Some(49.7));
 }
+
+#[test]
+fn test_check_expected_edge_and_history_server_filter() {
+    use crate::cli::{check_expected_edge, filter_history_by_server};
+    use crate::history::HistoryRow;
+
+    assert_eq!(check_expected_edge(None, "BOM"), (None, None));
+    assert_eq!(check_expected_edge(Some("   "), "BOM"), (None, None));
+    assert_eq!(
+        check_expected_edge(Some("bom"), "BOM"),
+        (Some("BOM".to_string()), Some(true))
+    );
+    assert_eq!(
+        check_expected_edge(Some("BOM"), "DEL"),
+        (Some("BOM".to_string()), Some(false))
+    );
+    assert_eq!(
+        check_expected_edge(Some("BOM"), "--"),
+        (Some("BOM".to_string()), Some(false))
+    );
+
+    let make_row = |id: i64, server: &str, edge: &str| HistoryRow {
+        id,
+        tested_at: "2026-12-20 03:00".to_string(),
+        ping_ms: 20.0,
+        download_mbps: 100.0,
+        upload_mbps: 50.0,
+        isp: "ISP".to_string(),
+        location: "City".to_string(),
+        ip: "1.2.3.4".to_string(),
+        iface: "Wi-Fi (en0)".to_string(),
+        vpn: String::new(),
+        down_mb: 50.0,
+        up_mb: 20.0,
+        edge: edge.to_string(),
+        server: server.to_string(),
+        jitter_ms: None,
+        packet_loss_pct: None,
+        ping_min_ms: None,
+        ping_max_ms: None,
+        loss_source: None,
+        down_latency_ms: None,
+        up_latency_ms: None,
+    };
+
+    let rows = vec![
+        make_row(1, "cloudflare", "BOM (Mumbai, IN)"),
+        make_row(2, "cloudflare", "DEL (New Delhi, IN)"),
+        make_row(3, "hetzner-nbg1", "DE (Nuremberg, DE)"),
+    ];
+
+    assert_eq!(filter_history_by_server(&rows, None).len(), 3);
+    assert_eq!(filter_history_by_server(&rows, Some("  ")).len(), 3);
+
+    let by_server = filter_history_by_server(&rows, Some("hetzner"));
+    assert_eq!(by_server.len(), 1);
+    assert_eq!(by_server[0].id, 3);
+
+    let by_edge = filter_history_by_server(&rows, Some("bom"));
+    assert_eq!(by_edge.len(), 1);
+    assert_eq!(by_edge[0].id, 1);
+
+    let by_cf = filter_history_by_server(&rows, Some("CLOUDFLARE"));
+    assert_eq!(by_cf.len(), 2);
+}

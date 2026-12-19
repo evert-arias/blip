@@ -1,4 +1,4 @@
-.TH BLIP 1 "2026-12-16" "blip @VERSION@" "User Commands"
+.TH BLIP 1 "2026-12-20" "blip @VERSION@" "User Commands"
 .SH NAME
 blip \- fast, self-contained terminal bandwidth & latency monitor
 .SH SYNOPSIS
@@ -23,7 +23,11 @@ to inspect saved runs, or
 .B \-\-doctor
 to diagnose runtime and network health.
 .PP
-Speed tests measure latency, download throughput, and upload throughput against
+Speed tests measure idle latency (median, min, max, and jitter), packet loss
+(OS
+.B ping
+ICMP with automatic HTTP probe fallback), loaded latency (bufferbloat during
+download and upload), download throughput, and upload throughput against
 .B speed.cloudflare.com
 and automatically fall back to alternative endpoints if Cloudflare returns an
 HTTP 403 or WAF block.
@@ -82,6 +86,8 @@ saved test runs from SQLite to standard output (default:
 pass
 .B 0
 for all runs).
+Filterable by server ID or edge node IATA with
+.BR \-\-server .
 .TP
 .BR \-s ", " \-\-size " " \fIMB\fR
 Select the download payload preset in megabytes:
@@ -134,6 +140,22 @@ Force ASCII or Unicode box-drawing, bars, sparklines, and glyphs.
 .BI \-\-server " VALUE"
 Select a test server by name, hostname, ID, or URL (default:
 .BR cloudflare ).
+When combined with
+.BR \-\-history ,
+filters saved runs and summary stats by server ID or edge node IATA
+(case-insensitive).
+.TP
+.BI \-\-expect\-edge " IATA"
+Warn on standard error and set
+.B edge_matched
+to
+.B false
+in JSON output if the returned edge node IATA code differs from
+.I IATA
+(for example,
+.BR BOM ).
+Useful for detecting Anycast route shifts in cron runs without breaking JSON on
+standard output.
 .TP
 .BI \-\-country " COUNTRY"
 Select a test server by country code or name (e.g.,
@@ -293,6 +315,12 @@ Run a simple speed test for scripts:
 .TP
 View the last 10 saved runs:
 .B blip \-\-history 10
+.TP
+Check for Cloudflare Anycast edge drift in cron (JSON output):
+.B blip \-\-cli \-\-expect\-edge BOM \-\-json
+.TP
+Filter saved history to a specific server or edge node:
+.B blip \-\-history \-\-server BOM
 .TP
 Install or view this manual page directly:
 .B blip \-\-man > ~/.local/share/man/man1/blip.1 && man blip

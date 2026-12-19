@@ -203,6 +203,13 @@ pub struct CliArgs {
         help = "List available test servers (filter with --country, supports --json)"
     )]
     pub list_servers: bool,
+
+    #[arg(
+        long = "expect-edge",
+        value_name = "IATA",
+        help = "Warn on stderr and set edge_matched in JSON if edge node IATA differs (e.g., BOM)"
+    )]
+    pub expect_edge: Option<String>,
 }
 
 pub const MAN_PAGE_TEMPLATE: &str = include_str!("../man/blip.1");
@@ -395,6 +402,42 @@ pub fn format_csv_result(
     format!("{header}\n{row}")
 }
 
+pub fn check_expected_edge(
+    expected: Option<&str>,
+    actual_colo: &str,
+) -> (Option<String>, Option<bool>) {
+    let Some(exp_raw) = expected else {
+        return (None, None);
+    };
+    let exp = exp_raw.trim().to_uppercase();
+    if exp.is_empty() {
+        return (None, None);
+    }
+    let act = actual_colo.trim().to_uppercase();
+    if act.is_empty() || act == "--" || act == "UNKNOWN" {
+        return (Some(exp), Some(false));
+    }
+    (Some(exp.clone()), Some(act == exp))
+}
+
+pub fn filter_history_by_server<'a>(
+    rows: &'a [crate::history::HistoryRow],
+    server_filter: Option<&str>,
+) -> Vec<&'a crate::history::HistoryRow> {
+    let Some(raw) = server_filter else {
+        return rows.iter().collect();
+    };
+    let needle = raw.trim().to_lowercase();
+    if needle.is_empty() {
+        return rows.iter().collect();
+    }
+    rows.iter()
+        .filter(|r| {
+            r.server.to_lowercase().contains(&needle) || r.edge.to_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_cli_test(
     size_preset_idx: usize,
@@ -406,6 +449,7 @@ pub fn run_cli_test(
     theme: &str,
     check_updates: bool,
     server: &ServerSpec,
+    expect_edge: Option<&str>,
 ) -> i32 {
     let is_pretty = format == OutputFormat::Pretty;
     let is_json = format == OutputFormat::Json;
@@ -669,6 +713,19 @@ pub fn run_cli_test(
     }
 
     let final_meta = format_profile_fields(&runner, privacy);
+    let actual_colo = runner.snapshot().colo_code;
+    let (expected_edge, edge_matched) = check_expected_edge(expect_edge, &actual_colo);
+    if edge_matched == Some(false) {
+        let exp = expected_edge.as_deref().unwrap_or("");
+        let got = if privacy {
+            "░░░"
+        } else if actual_colo.trim().is_empty() {
+            "unknown"
+        } else {
+            actual_colo.trim()
+        };
+        eprintln!("blip: warning: expected edge {exp}, got {got}");
+    }
     let tested_at = Local::now().format("%Y-%m-%d %H:%M").to_string();
 
     let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
@@ -694,6 +751,8 @@ pub fn run_cli_test(
                 "upload_mbps": (res.up_mbps * 100.0).round() / 100.0,
                 "down_mb": (res.actual_down_mb * 10.0).round() / 10.0,
                 "up_mb": (res.actual_up_mb * 10.0).round() / 10.0,
+                "expected_edge": expected_edge,
+                "edge_matched": edge_matched,
                 "profile": final_meta,
             });
             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
@@ -938,14 +997,16 @@ pub fn run_cli_history(
     as_json: bool,
     no_color: bool,
     theme: &str,
+    server_filter: Option<&str>,
 ) -> i32 {
     let is_tty = std::io::stdout().is_terminal();
     let use_color = is_tty && !no_color && std::env::var("NO_COLOR").is_err() && !as_json;
     let out = CliPrinter::new(use_color, is_tty, theme);
 
-    let all_rows = HistoryStore::open(db_path)
+    let raw_rows = HistoryStore::open(db_path)
         .and_then(|s| s.fetch_all())
         .unwrap_or_default();
+    let all_rows = filter_history_by_server(&raw_rows, server_filter);
     let shown_rows = if limit > 0 {
         &all_rows[..all_rows.len().min(limit)]
     } else {
@@ -1063,6 +1124,7 @@ pub fn run_cli_history(
             "version": VERSION,
             "db_path": db_path.to_string_lossy(),
             "privacy_mode": privacy,
+            "server_filter": server_filter,
             "total_runs": all_rows.len(),
             "shown_runs": formatted.len(),
             "stats": {
