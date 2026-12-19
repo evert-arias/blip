@@ -1,0 +1,52 @@
+name: External Request
+description: Log a bug report or feature request originally posted on Reddit, Discord, X, or another platform
+title: "[External]: "
+labels: ["needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to track requests posted outside GitHub so everything lives in one place.
+        After submitting, add the matching source label (e.g. `source:reddit`) and type label (`bug` or `enhancement`).
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Source platform
+      options:
+        - Reddit
+        - Discord
+        - X / Twitter
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: request_type
+    attributes:
+      label: Request type
+      options:
+        - Bug
+        - Feature / Improvement
+    validations:
+      required: true
+  - type: input
+    id: source_url
+    attributes:
+      label: Original post / comment URL
+      placeholder: "https://www.reddit.com/r/..."
+  - type: input
+    id: requestor
+    attributes:
+      label: Requestor handle
+      placeholder: "u/username"
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What is the bug or requested improvement?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Environment / additional context
+      description: OS, architecture, terminal, blip version, or reproduction steps if known.

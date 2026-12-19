@@ -2,7 +2,21 @@
 
 > Releases up to `v0.5.4` were Python-based (archived on `archive/python`). Starting with `v0.6.0`, releases ship standalone Rust binaries on GitHub Releases and `maturin` binary wheels on PyPI (`blip-speedtest`). All package registries standardize on **`blip-speedtest`** (while the installed CLI binary remains **`blip`**).
 
-1. **Bump the version** in all three manifests:
+## Branching & Issue Workflow
+
+`blip` uses **GitHub Flow** (short-lived branches off `main`) with tag-based pre-releases (`vX.Y.Z-rc.N`):
+
+- **Issue intake:** Track bugs and feature requests from all platforms in GitHub Issues. Use `.github/ISSUE_TEMPLATE/external_request.yml` for requests coming from Reddit, Discord, X, etc., and tag them with `source:*` labels (`source:github`, `source:reddit`), `bug` / `enhancement`, and `needs-verification` when waiting on a tester.
+- **Single-issue branch:** `<type>/<issue-number>-<short-slug>` off up-to-date `main`:
+  - `fix/42-slow-link-timeout`
+  - `feat/45-json-jitter-field`
+  - `chore/48-bump-0.7.6`
+  - `docs/49-branching-guide`
+- **Bundling multiple small issues on one branch:** Name the branch after the release or theme (e.g., `release/v0.7.6` or `fix/tui-polish`), keep **one commit per issue** (`fix: ... (#42)`), and list each issue on its own `Closes #<num>` line in the PR description so GitHub auto-closes all of them on merge.
+
+## Pre-Release (`RC` → `Stable`)
+
+1. **Bump the version once** in all three manifests (e.g., `0.7.5` → `0.7.6`):
    - `Cargo.toml` (`version = "X.Y.Z"`)
    - `pyproject.toml` (`version = "X.Y.Z"`)
    - `npm/blip/package.json` (`"version": "X.Y.Z"`, plus `optionalDependencies` or let CI stage them)
@@ -17,17 +31,31 @@
    bash -n packaging/npm/stage_packages.sh
    bash -n packaging/homebrew/render_formula.sh
    ```
-3. **Commit and tag:**
+3. **Tag a release candidate (`-rc.1`):**
+   *(You can optionally use `-alpha.N` earlier on a feature branch if needed for risky changes.)*
    ```bash
    git add -A
-   git commit -m "chore: release vX.Y.Z"
-   git tag vX.Y.Z
-   git push origin main vX.Y.Z
+   git commit -m "chore: prepare vX.Y.Z"
+   git tag vX.Y.Z-rc.1
+   git push origin main vX.Y.Z-rc.1
    ```
-4. **GitHub Actions (`release.yml`):**
+   - `release.yml` validates the base version (`X.Y.Z`), embeds the exact git tag (`X.Y.Z-rc.1`) into the binary via `BLIP_BUILD_VERSION`, publishes a GitHub **Pre-release**, and **skips** PyPI, crates.io, npm, and Homebrew.
+   - `blip`'s auto-updater queries `/releases/latest` (which ignores pre-releases), and RC testers are automatically notified once stable `vX.Y.Z` ships.
+4. **Share the RC with requestors:**
+   ```sh
+   BLIP_VERSION=vX.Y.Z-rc.1 curl -fsSL https://github.com/picogeeks/blip/releases/download/vX.Y.Z-rc.1/install.sh | bash
+   ```
+   If fixes are needed after testing, push them, tag `vX.Y.Z-rc.2`, and re-test.
+5. **Promote to stable (`vX.Y.Z`):**
+   ```bash
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+6. **GitHub Actions (`release.yml`):**
    - Verifies the tag matches `Cargo.toml`, `pyproject.toml`, and `npm/blip/package.json`.
+   - Exports `BLIP_BUILD_VERSION` (tag without leading `v`) so `blip --version`, the TUI header, `--doctor`, `--json`, and the update checker all match the exact git tag.
    - Builds `blip-macos-arm64`, `blip-macos-x86_64`, `blip-linux-x86_64`, and `blip-linux-aarch64`.
-   - Generates `SHA256SUMS` and `blip-speedtest.rb` (Homebrew formula), attaches `install.sh`, and publishes the GitHub Release (marking `-rc` / `-beta` tags as prereleases).
+   - Generates `SHA256SUMS` and `blip-speedtest.rb` (Homebrew formula), attaches `install.sh`, and publishes the GitHub Release (marking `-rc` / `-alpha` / `-beta` tags as prereleases).
    - On stable tags (no `-` suffix):
      - **PyPI (`publish-pypi`):** Builds `maturin` binary wheels for all four targets plus an `sdist`, and publishes `blip-speedtest` via Trusted Publishing (`pypi` GitHub environment).
      - **crates.io (`publish-crates`):** Runs `cargo publish --locked` when `CARGO_REGISTRY_TOKEN` is set.

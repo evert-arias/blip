@@ -1,7 +1,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = match option_env!("BLIP_BUILD_VERSION") {
+    Some(v) => {
+        if v.is_empty() {
+            env!("CARGO_PKG_VERSION")
+        } else {
+            v
+        }
+    }
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 pub const UNICODE_LOGO_DOTS: [&str; 4] = ["·", "▪", "■", "▪"];
 pub const ASCII_LOGO_DOTS: [&str; 4] = ["*", "o", "O", "o"];

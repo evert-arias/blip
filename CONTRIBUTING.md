@@ -9,7 +9,7 @@ Thanks for your interest in contributing to `blip`!
 
 ## Local workflow
 
-1. Fork the repository and create a branch from `main`.
+1. Fork the repository and create a branch from `main` (e.g. `fix/42-short-slug`, `feat/45-short-slug`, or `release/v0.7.6` when bundling multiple small issues).
 2. Run the test suite, linter, and release smoke checks:
    ```bash
    cargo test
@@ -27,6 +27,7 @@ Thanks for your interest in contributing to `blip`!
 
 ## Opening a pull request
 
-- Keep PRs small and focused on one change.
+- Keep PRs small and focused on one change (if bundling several small issues, keep one commit per issue and list each `Closes #<number>` line in the PR description).
+- Link the issue using `Closes #<number>` in the PR description.
 - Include a brief description of the change and how you tested it.
 - Do not commit real `~/.blip/history.db` files or personal network metadata.

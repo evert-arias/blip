@@ -38,6 +38,7 @@ jobs:
             echo "Tag $GITHUB_REF_NAME ($TAG_BASE) does not match Cargo.toml ($PKG_VER) / pyproject.toml ($PY_VER) / npm ($NPM_VER)" >&2
             exit 1
           fi
+          echo "BLIP_BUILD_VERSION=${TAG_VER}" >> "$GITHUB_ENV"
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
       - name: Stage asset
@@ -83,6 +84,7 @@ jobs:
             echo "Tag $GITHUB_REF_NAME ($TAG_BASE) does not match Cargo.toml ($PKG_VER) / pyproject.toml ($PY_VER) / npm ($NPM_VER)" >&2
             exit 1
           fi
+          echo "BLIP_BUILD_VERSION=${TAG_VER}" >> "$GITHUB_ENV"
       - name: Build release binaries
         run: |
           cargo build --release --target aarch64-apple-darwin
