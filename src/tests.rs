@@ -480,3 +480,144 @@ fn test_generic_country_urls_and_custom_config_servers() {
     assert_eq!(ls_url.down_url, "https://speed.example.org/garbage.php");
     assert_eq!(ls_url.id, "speed.example.org");
 }
+
+#[test]
+fn test_compute_latency_stats() {
+    use crate::engine::compute_latency_stats;
+
+    assert!(compute_latency_stats(&[], 5).is_none());
+
+    let (med, min, max, jit, loss) = compute_latency_stats(&[10.0], 0).unwrap();
+    assert!((med - 10.0).abs() < 1e-6);
+    assert!((min - 10.0).abs() < 1e-6);
+    assert!((max - 10.0).abs() < 1e-6);
+    assert!((jit - 0.0).abs() < 1e-6);
+    assert!((loss - 0.0).abs() < 1e-6);
+
+    // Consecutive diffs: |20-10|=10, |15-20|=5, |25-15|=10 -> avg = 25/3
+    let (med, min, max, jit, loss) =
+        compute_latency_stats(&[10.0, 20.0, 15.0, 25.0], 1).unwrap();
+    assert!((med - 20.0).abs() < 1e-6);
+    assert!((min - 10.0).abs() < 1e-6);
+    assert!((max - 25.0).abs() < 1e-6);
+    assert!((jit - (25.0 / 3.0)).abs() < 1e-6);
+    assert!((loss - 20.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_extract_ping_host_and_parse_icmp_loss() {
+    use crate::engine::{extract_ping_host, parse_icmp_packet_loss};
+
+    assert_eq!(
+        extract_ping_host("speed.cloudflare.com").as_deref(),
+        Some("speed.cloudflare.com")
+    );
+    assert_eq!(
+        extract_ping_host("https://nbg1-speed.hetzner.com:443/100MB.bin").as_deref(),
+        Some("nbg1-speed.hetzner.com")
+    );
+    assert_eq!(
+        extract_ping_host("http://[::1]:8080/ping").as_deref(),
+        Some("::1")
+    );
+    assert_eq!(extract_ping_host("   "), None);
+
+    // macOS / FreeBSD format
+    let mac_out = "10 packets transmitted, 9 packets received, 10.0% packet loss\n";
+    assert_eq!(parse_icmp_packet_loss(mac_out), Some(10.0));
+
+    // Linux iputils format
+    let linux_out = "10 packets transmitted, 10 received, 0% packet loss, time 1805ms\n";
+    assert_eq!(parse_icmp_packet_loss(linux_out), Some(0.0));
+
+    // Total loss
+    let total_loss = "10 packets transmitted, 0 received, 100% packet loss, time 2000ms\n";
+    assert_eq!(parse_icmp_packet_loss(total_loss), Some(100.0));
+
+    // Unparseable / empty
+    assert_eq!(parse_icmp_packet_loss("ping: cannot resolve host"), None);
+}
+
+#[test]
+fn test_history_store_migrates_legacy_db_without_delay_columns() {
+    use crate::history::{DelayMetrics, HistoryStore};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy.db");
+
+    // Simulate pre-0.8.0 results table without the 7 new delay/loss columns.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tested_at TEXT NOT NULL,
+                ping_ms REAL NOT NULL,
+                download_mbps REAL NOT NULL,
+                upload_mbps REAL NOT NULL,
+                isp TEXT DEFAULT 'Unknown',
+                location TEXT DEFAULT 'Unknown',
+                ip TEXT DEFAULT '',
+                iface TEXT DEFAULT 'Unknown',
+                vpn TEXT DEFAULT '',
+                down_mb REAL DEFAULT 25.0,
+                up_mb REAL DEFAULT 10.0,
+                edge TEXT DEFAULT '--',
+                server TEXT DEFAULT 'cloudflare'
+            );
+            INSERT INTO results (tested_at, ping_ms, download_mbps, upload_mbps, isp)
+            VALUES ('2026-12-01 10:00', 18.5, 250.0, 50.0, 'Legacy ISP');",
+        )
+        .unwrap();
+    }
+
+    let store = HistoryStore::open(&db_path).unwrap();
+    let legacy_rows = store.fetch_all().unwrap();
+    assert_eq!(legacy_rows.len(), 1);
+    assert_eq!(legacy_rows[0].isp, "Legacy ISP");
+    assert_eq!(legacy_rows[0].jitter_ms, None);
+    assert_eq!(legacy_rows[0].packet_loss_pct, None);
+    assert_eq!(legacy_rows[0].ping_min_ms, None);
+    assert_eq!(legacy_rows[0].ping_max_ms, None);
+    assert_eq!(legacy_rows[0].loss_source, None);
+    assert_eq!(legacy_rows[0].down_latency_ms, None);
+    assert_eq!(legacy_rows[0].up_latency_ms, None);
+
+    // Save a new row with full delay/loss/loaded metrics.
+    let metrics = DelayMetrics {
+        jitter_ms: Some(1.44),
+        packet_loss_pct: Some(0.0),
+        ping_min_ms: Some(16.12),
+        ping_max_ms: Some(22.88),
+        loss_source: Some("icmp".to_string()),
+        down_latency_ms: Some(34.26),
+        up_latency_ms: Some(49.71),
+    };
+    store
+        .save_with_metrics(
+            18.2,
+            300.0,
+            60.0,
+            "Test ISP",
+            "City",
+            "1.2.3.4",
+            "Wi-Fi (en0)",
+            "",
+            50.0,
+            20.0,
+            "SIN (Singapore, SG)",
+            "cloudflare",
+            &metrics,
+        )
+        .unwrap();
+
+    let all_rows = store.fetch_all().unwrap();
+    assert_eq!(all_rows.len(), 2);
+    assert_eq!(all_rows[0].jitter_ms, Some(1.4));
+    assert_eq!(all_rows[0].packet_loss_pct, Some(0.0));
+    assert_eq!(all_rows[0].ping_min_ms, Some(16.1));
+    assert_eq!(all_rows[0].ping_max_ms, Some(22.9));
+    assert_eq!(all_rows[0].loss_source.as_deref(), Some("icmp"));
+    assert_eq!(all_rows[0].down_latency_ms, Some(34.3));
+    assert_eq!(all_rows[0].up_latency_ms, Some(49.7));
+}

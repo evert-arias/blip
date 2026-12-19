@@ -537,7 +537,7 @@ Enable with `-p` / `--privacy`, or press `P` in the TUI. `blip` redacts sensitiv
 - Everything is stored locally in SQLite at `~/.blip/history.db` (override with `--db`): test runs in `results`, and TUI preferences (`theme`, `privacy`, `size`, `trends_mode`, `server`) in `preferences`.
 - Cached LibreSpeed servers are stored at `~/.blip/servers.json` (24h TTL).
 - Use `--no-save` for one-off CLI tests, or press `D` in the TUI to delete a run.
-- New columns are added through idempotent migrations, so older databases upgrade in place.
+- New columns (including delay, jitter, loaded latency, and packet loss) are added through idempotent nullable migrations, so older databases upgrade in place with no data loss (previous runs display `—` / `null`).
 - `blip` contains no telemetry, analytics, or accounts. Network calls are limited to the speed test endpoints and an optional GitHub Releases update check (disable with `BLIP_NO_UPDATE_CHECK=1`).
 - Removing `~/.blip` deletes all saved history; the app recreates it on the next run.
 
@@ -588,10 +588,11 @@ Start with `blip --doctor`; it checks the runtime, TLS roots, DNS, endpoint reac
 ## How it works
 
 1. **Metadata** — `GET /meta` on `speed.cloudflare.com` returns ISP/ASN, location, public IP, and the edge `colo`.
-2. **Latency** — one warmup request followed by four timed requests; the median round-trip time is reported.
-3. **Download** — streams `GET /__down?bytes=N` in 64 KB chunks with live throughput updates.
-4. **Upload** — streams `POST /__up` in up to 128 KB chunks with live throughput updates.
-5. **Fallback** — if Cloudflare returns an HTTP 403 or WAF block, metadata moves to `ipinfo.io`, download to `nbg1-speed.hetzner.com`, and upload to `postman-echo.com`.
+2. **Latency & Jitter** — one warmup request followed by 10 timed HTTP probes to the selected server; reports median, min, max RTT, and intra-run jitter (mean absolute difference between consecutive successful probes).
+3. **Packet Loss** — runs a short OS `ping` (ICMP, no root required) against the test host for true wire-level packet loss (`ICMP`). If ICMP is blocked, rate-limited, or `ping` is unavailable, it automatically falls back to HTTP probe loss (`HTTP`). Because TCP retransmits dropped packets underneath HTTP, small drops on a link usually appear as higher delay/jitter when using the HTTP fallback.
+4. **Download & Loaded Latency** — streams `GET /__down?bytes=N` in 64 KB chunks with live throughput updates while a lightweight background probe measures download loaded latency (bufferbloat).
+5. **Upload & Loaded Latency** — streams `POST /__up` in up to 128 KB chunks with live throughput updates while a background probe measures upload loaded latency (bufferbloat).
+6. **Fallback** — if Cloudflare returns an HTTP 403 or WAF block, metadata moves to `ipinfo.io`, download to `nbg1-speed.hetzner.com`, and upload to `postman-echo.com`.
 
 Interfaces and VPNs are detected separately: physical links (`en*`, `eth*`, `wl*`, `wwan*`) are reported as media type plus device, while tunnel interfaces (`utun`, `tun`, `tap`, `wg`, `tailscale`, `ppp`, `ipsec`, `zt`, `nordlynx`, `proton`, `mullvad`) are reported as the active VPN.
 

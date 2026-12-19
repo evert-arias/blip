@@ -5,6 +5,21 @@ use std::sync::{Arc, Mutex};
 use chrono::Local;
 use rusqlite::{params, Connection};
 
+#[derive(Debug, Clone, Default)]
+pub struct DelayMetrics {
+    pub jitter_ms: Option<f64>,
+    pub packet_loss_pct: Option<f64>,
+    pub ping_min_ms: Option<f64>,
+    pub ping_max_ms: Option<f64>,
+    pub loss_source: Option<String>,
+    pub down_latency_ms: Option<f64>,
+    pub up_latency_ms: Option<f64>,
+}
+
+fn round1_opt(v: Option<f64>) -> Option<f64> {
+    v.map(|x| (x * 10.0).round() / 10.0)
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryRow {
     pub id: i64,
@@ -21,6 +36,13 @@ pub struct HistoryRow {
     pub up_mb: f64,
     pub edge: String,
     pub server: String,
+    pub jitter_ms: Option<f64>,
+    pub packet_loss_pct: Option<f64>,
+    pub ping_min_ms: Option<f64>,
+    pub ping_max_ms: Option<f64>,
+    pub loss_source: Option<String>,
+    pub down_latency_ms: Option<f64>,
+    pub up_latency_ms: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -59,7 +81,14 @@ impl HistoryStore {
                 down_mb REAL DEFAULT 25.0,
                 up_mb REAL DEFAULT 10.0,
                 edge TEXT DEFAULT '--',
-                server TEXT DEFAULT 'cloudflare'
+                server TEXT DEFAULT 'cloudflare',
+                jitter_ms REAL,
+                packet_loss_pct REAL,
+                ping_min_ms REAL,
+                ping_max_ms REAL,
+                loss_source TEXT,
+                down_latency_ms REAL,
+                up_latency_ms REAL
             );
             CREATE TABLE IF NOT EXISTS preferences (
                 key TEXT PRIMARY KEY,
@@ -107,6 +136,31 @@ impl HistoryStore {
                 "server",
                 "ALTER TABLE results ADD COLUMN server TEXT DEFAULT 'cloudflare'",
             ),
+            ("jitter_ms", "ALTER TABLE results ADD COLUMN jitter_ms REAL"),
+            (
+                "packet_loss_pct",
+                "ALTER TABLE results ADD COLUMN packet_loss_pct REAL",
+            ),
+            (
+                "ping_min_ms",
+                "ALTER TABLE results ADD COLUMN ping_min_ms REAL",
+            ),
+            (
+                "ping_max_ms",
+                "ALTER TABLE results ADD COLUMN ping_max_ms REAL",
+            ),
+            (
+                "loss_source",
+                "ALTER TABLE results ADD COLUMN loss_source TEXT",
+            ),
+            (
+                "down_latency_ms",
+                "ALTER TABLE results ADD COLUMN down_latency_ms REAL",
+            ),
+            (
+                "up_latency_ms",
+                "ALTER TABLE results ADD COLUMN up_latency_ms REAL",
+            ),
         ];
 
         for (col, ddl) in migrations {
@@ -117,6 +171,7 @@ impl HistoryStore {
         Ok(())
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn save(
         &self,
@@ -133,13 +188,49 @@ impl HistoryStore {
         edge: &str,
         server: &str,
     ) -> rusqlite::Result<()> {
+        self.save_with_metrics(
+            ping_ms,
+            down_mbps,
+            up_mbps,
+            isp,
+            location,
+            ip,
+            iface,
+            vpn,
+            down_mb,
+            up_mb,
+            edge,
+            server,
+            &DelayMetrics::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_with_metrics(
+        &self,
+        ping_ms: f64,
+        down_mbps: f64,
+        up_mbps: f64,
+        isp: &str,
+        location: &str,
+        ip: &str,
+        iface: &str,
+        vpn: &str,
+        down_mb: f64,
+        up_mb: f64,
+        edge: &str,
+        server: &str,
+        metrics: &DelayMetrics,
+    ) -> rusqlite::Result<()> {
         let tested_at = Local::now().format("%Y-%m-%d %H:%M").to_string();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO results (
                 tested_at, ping_ms, download_mbps, upload_mbps,
-                isp, location, ip, iface, vpn, down_mb, up_mb, edge, server
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                isp, location, ip, iface, vpn, down_mb, up_mb, edge, server,
+                jitter_ms, packet_loss_pct, ping_min_ms, ping_max_ms,
+                loss_source, down_latency_ms, up_latency_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 tested_at,
                 (ping_ms * 10.0).round() / 10.0,
@@ -162,6 +253,13 @@ impl HistoryStore {
                 } else {
                     server
                 },
+                round1_opt(metrics.jitter_ms),
+                round1_opt(metrics.packet_loss_pct),
+                round1_opt(metrics.ping_min_ms),
+                round1_opt(metrics.ping_max_ms),
+                metrics.loss_source.as_deref(),
+                round1_opt(metrics.down_latency_ms),
+                round1_opt(metrics.up_latency_ms),
             ],
         )?;
         Ok(())
@@ -175,7 +273,9 @@ impl HistoryStore {
                     COALESCE(ip, ''), COALESCE(iface, 'Unknown'),
                     COALESCE(vpn, ''), COALESCE(down_mb, 25.0),
                     COALESCE(up_mb, 10.0), COALESCE(edge, '--'),
-                    COALESCE(server, 'cloudflare')
+                    COALESCE(server, 'cloudflare'),
+                    jitter_ms, packet_loss_pct, ping_min_ms, ping_max_ms,
+                    loss_source, down_latency_ms, up_latency_ms
              FROM results
              ORDER BY id DESC",
         )?;
@@ -195,6 +295,13 @@ impl HistoryStore {
                 up_mb: row.get(11)?,
                 edge: row.get(12)?,
                 server: row.get(13)?,
+                jitter_ms: row.get(14)?,
+                packet_loss_pct: row.get(15)?,
+                ping_min_ms: row.get(16)?,
+                ping_max_ms: row.get(17)?,
+                loss_source: row.get(18)?,
+                down_latency_ms: row.get(19)?,
+                up_latency_ms: row.get(20)?,
             })
         })?;
         rows.collect()

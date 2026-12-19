@@ -22,7 +22,7 @@ use crate::constants::{
     use_unicode, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestPhase, TestResult};
-use crate::history::{HistoryRow, HistoryStore};
+use crate::history::{DelayMetrics, HistoryRow, HistoryStore};
 use crate::servers::{
     default_servers_cache_path, filter_servers, load_server_catalog_with_custom, resolve_server,
     ServerSpec,
@@ -233,6 +233,11 @@ impl BlipTuiApp {
             st.progress = 0.05;
             st.status = "Starting speed test...".to_string();
             st.ping_val = "--".to_string();
+            st.jitter_val = "--".to_string();
+            st.loss_val = "--".to_string();
+            st.loss_source.clear();
+            st.down_latency_val = "--".to_string();
+            st.up_latency_val = "--".to_string();
             st.down_val = "--".to_string();
             st.up_val = "--".to_string();
             st.live_down_samples.clear();
@@ -262,7 +267,16 @@ impl BlipTuiApp {
                 match res {
                     Ok(r) => {
                         let st_snap = self.runner.snapshot();
-                        let _ = self.store.save(
+                        let metrics = DelayMetrics {
+                            jitter_ms: r.jitter_ms,
+                            packet_loss_pct: r.packet_loss_pct,
+                            ping_min_ms: r.ping_min_ms,
+                            ping_max_ms: r.ping_max_ms,
+                            loss_source: r.loss_source.clone(),
+                            down_latency_ms: r.down_latency_ms,
+                            up_latency_ms: r.up_latency_ms,
+                        };
+                        let _ = self.store.save_with_metrics(
                             r.ping_ms,
                             r.down_mbps,
                             r.up_mbps,
@@ -275,6 +289,7 @@ impl BlipTuiApp {
                             r.actual_up_mb,
                             &st_snap.colo_display,
                             &self.server.id,
+                            &metrics,
                         );
                         self.rows = self.store.fetch_all().unwrap_or_default();
                         self.selected_idx = 0;
@@ -1119,7 +1134,9 @@ impl BlipTuiApp {
                     let pings: Vec<f64> = chron.iter().map(|r| r.ping_ms).collect();
                     let jitters: Vec<f64> = (0..pings.len())
                         .map(|i| {
-                            if i == 0 {
+                            if let Some(j) = chron[i].jitter_ms {
+                                j
+                            } else if i == 0 {
                                 0.0
                             } else {
                                 (pings[i] - pings[i - 1]).abs()
@@ -1424,11 +1441,69 @@ impl BlipTuiApp {
         ];
 
         for (idx, (title, val, unit, col, active, avg, is_latency)) in cards.iter().enumerate() {
-            let title_txt = if *active {
+            let is_placeholder = val.as_str() == "---" || val.as_str() == "--";
+            let val_style = if is_placeholder {
+                Style::default().fg(colors.muted)
+            } else {
+                Style::default().fg(*col).add_modifier(Modifier::BOLD)
+            };
+
+            let inner_w = (cols[idx * 2].width as usize).saturating_sub(2);
+            let title_base = if *active {
                 to_ascii(&format!(" ▸ {title} "))
             } else {
                 format!(" {title} ")
             };
+            let compact_title = title.replace(" MB)", "M)");
+            let title_compact = if *active {
+                to_ascii(&format!(" ▸ {compact_title} "))
+            } else {
+                format!(" {compact_title} ")
+            };
+
+            let badge: Option<(String, ratatui::style::Color)> =
+                if has_hist && !is_placeholder && *avg > 0.0 {
+                    val.parse::<f64>().ok().map(|cur| {
+                        if *is_latency {
+                            let full = format!(" avg {avg:.1}ms ");
+                            let compact = format!(" avg {avg:.1} ");
+                            let txt = if inner_w > title_base.chars().count() + full.len() {
+                                full
+                            } else {
+                                compact
+                            };
+                            (txt, colors.muted)
+                        } else {
+                            let diff_pct = ((cur - *avg) / *avg) * 100.0;
+                            let delta_col = if diff_pct >= 0.0 {
+                                colors.down
+                            } else {
+                                colors.muted
+                            };
+                            let full = format!(" {diff_pct:+.0}% avg ");
+                            let compact = format!(" {diff_pct:+.0}% ");
+                            let txt = if inner_w > title_base.chars().count() + full.len() {
+                                full
+                            } else {
+                                compact
+                            };
+                            (txt, delta_col)
+                        }
+                    })
+                } else {
+                    None
+                };
+
+            let title_txt = if let Some((ref badge_txt, _)) = badge {
+                if inner_w > title_base.chars().count() + badge_txt.len() {
+                    title_base
+                } else {
+                    title_compact
+                }
+            } else {
+                title_base
+            };
+
             let border_style = if *active {
                 Style::default().fg(*col).add_modifier(Modifier::BOLD)
             } else {
@@ -1438,18 +1513,21 @@ impl BlipTuiApp {
             if *active {
                 title_style = title_style.add_modifier(Modifier::BOLD);
             }
-            let block = Block::default()
+            let mut block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(border_type)
                 .border_style(border_style)
-                .title(Span::styled(title_txt, title_style));
+                .title_top(Line::from(Span::styled(title_txt.clone(), title_style)));
 
-            let is_placeholder = val.as_str() == "---";
-            let val_style = if is_placeholder {
-                Style::default().fg(colors.muted)
-            } else {
-                Style::default().fg(*col).add_modifier(Modifier::BOLD)
-            };
+            if let Some((badge_txt, badge_col)) = badge {
+                if inner_w >= title_txt.chars().count() + badge_txt.len() {
+                    block = block.title_top(
+                        Line::from(Span::styled(badge_txt, Style::default().fg(badge_col)))
+                            .right_aligned(),
+                    );
+                }
+            }
+
             let val_line = Line::from(vec![
                 Span::styled((*val).as_str(), val_style),
                 Span::styled(format!(" {unit}"), Style::default().fg(colors.muted)),
@@ -1468,10 +1546,44 @@ impl BlipTuiApp {
             };
 
             let sub_line = if *active && *is_latency {
+                let mut parts = Vec::new();
+                if st.jitter_val != "--" {
+                    parts.push(format!("jit {}ms", st.jitter_val));
+                }
+                if st.loss_val != "--" {
+                    parts.push(format!("loss {}%", st.loss_val));
+                }
+                let txt = if parts.is_empty() {
+                    "measuring...".to_string()
+                } else {
+                    parts.join(" · ")
+                };
                 Line::from(Span::styled(
-                    "measuring...",
+                    to_ascii(&txt),
                     Style::default().fg(colors.muted),
                 ))
+            } else if *is_latency && (st.jitter_val != "--" || st.loss_val != "--") {
+                let jit_txt = if st.jitter_val != "--" {
+                    format!("jit {}ms", st.jitter_val)
+                } else {
+                    "jit --".to_string()
+                };
+                let loss_num = st.loss_val.parse::<f64>().unwrap_or(0.0);
+                let loss_col = if loss_num > 0.0 {
+                    colors.warn
+                } else {
+                    colors.muted
+                };
+                let loss_txt = if st.loss_val != "--" {
+                    format!("loss {}%", st.loss_val)
+                } else {
+                    "loss --".to_string()
+                };
+                Line::from(vec![
+                    Span::styled(jit_txt, Style::default().fg(colors.muted)),
+                    Span::styled(to_ascii(" · "), Style::default().fg(colors.muted)),
+                    Span::styled(loss_txt, Style::default().fg(loss_col)),
+                ])
             } else if let Some(samples) = live_samples {
                 let max_cells = (cols[idx * 2].width as usize).saturating_sub(6).clamp(6, 18);
                 let per_cell = if use_unicode() { 2 } else { 1 };
@@ -1487,6 +1599,26 @@ impl BlipTuiApp {
                     format!("{spark:<max_cells$}"),
                     Style::default().fg(*col),
                 ))
+            } else if !*is_latency
+                && ((idx == 1 && st.down_latency_val != "--")
+                    || (idx == 2 && st.up_latency_val != "--"))
+            {
+                let lat = if idx == 1 {
+                    &st.down_latency_val
+                } else {
+                    &st.up_latency_val
+                };
+                let idle_ms = st.ping_val.parse::<f64>().ok();
+                let loaded_ms = lat.parse::<f64>().ok();
+                let is_bloat = match (idle_ms, loaded_ms) {
+                    (Some(i), Some(l)) => l > i + 50.0,
+                    _ => false,
+                };
+                let lat_col = if is_bloat { colors.warn } else { colors.muted };
+                Line::from(vec![
+                    Span::styled("load ping ", Style::default().fg(colors.muted)),
+                    Span::styled(format!("{lat} ms"), Style::default().fg(lat_col)),
+                ])
             } else if has_hist && !is_placeholder && *avg > 0.0 {
                 if let Ok(cur) = val.parse::<f64>() {
                     if *is_latency {
@@ -2060,7 +2192,7 @@ impl BlipTuiApp {
             return;
         };
         let w = 66u16.min(area.width.saturating_sub(4));
-        let h = 16u16.min(area.height.saturating_sub(4));
+        let h = 19u16.min(area.height.saturating_sub(4));
         let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
         f.render_widget(Clear, rect);
 
@@ -2111,17 +2243,45 @@ impl BlipTuiApp {
             ])
         };
 
+        let lat_detail = match (row.ping_min_ms, row.ping_max_ms) {
+            (Some(min), Some(max)) => format!("{:.1} ms (min {min:.1} / max {max:.1})", row.ping_ms),
+            _ => format!("{:.1} ms", row.ping_ms),
+        };
+        let jit_detail = row
+            .jitter_ms
+            .map(|j| format!("{j:.1} ms"))
+            .unwrap_or_else(|| "—".to_string());
+        let loss_detail = match (row.packet_loss_pct, row.loss_source.as_deref()) {
+            (Some(l), Some(s)) => format!("{l:.1}% ({})", s.to_uppercase()),
+            (Some(l), None) => format!("{l:.1}%"),
+            _ => "—".to_string(),
+        };
+        let loss_col = if row.packet_loss_pct.unwrap_or(0.0) > 0.0 {
+            colors.warn
+        } else {
+            colors.white
+        };
+        let loaded_detail = match (row.down_latency_ms, row.up_latency_ms) {
+            (Some(d), Some(u)) => to_ascii(&format!("↓ {d:.1} ms  ↑ {u:.1} ms")),
+            (Some(d), None) => to_ascii(&format!("↓ {d:.1} ms  ↑ —")),
+            (None, Some(u)) => to_ascii(&format!("↓ —  ↑ {u:.1} ms")),
+            (None, None) => "—".to_string(),
+        };
+
         let lines = vec![
             kv("Tested At", row.tested_at.clone(), colors.white),
             Line::from(vec![
                 Span::styled("Latency    ", Style::default().fg(colors.muted)),
                 Span::styled(
-                    format!("{:.1} ms", row.ping_ms),
+                    lat_detail,
                     Style::default()
                         .fg(colors.warn)
                         .add_modifier(Modifier::BOLD),
                 ),
             ]),
+            kv("Jitter", jit_detail, colors.accent),
+            kv("Loss", loss_detail, loss_col),
+            kv("Loaded", loaded_detail, colors.accent),
             Line::from(vec![
                 Span::styled("Download   ", Style::default().fg(colors.muted)),
                 Span::styled(

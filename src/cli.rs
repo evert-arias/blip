@@ -12,7 +12,7 @@ use crate::constants::{
     SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestPhase};
-use crate::history::HistoryStore;
+use crate::history::{DelayMetrics, HistoryStore};
 use crate::servers::{filter_servers, normalize_country_input, ServerSpec};
 use crate::theme::{get_theme, THEME_ORDER};
 use crate::update::{
@@ -641,7 +641,16 @@ pub fn run_cli_test(
     if save_history {
         let st = runner.snapshot();
         if let Ok(store) = HistoryStore::open(db_path) {
-            let _ = store.save(
+            let metrics = DelayMetrics {
+                jitter_ms: res.jitter_ms,
+                packet_loss_pct: res.packet_loss_pct,
+                ping_min_ms: res.ping_min_ms,
+                ping_max_ms: res.ping_max_ms,
+                loss_source: res.loss_source.clone(),
+                down_latency_ms: res.down_latency_ms,
+                up_latency_ms: res.up_latency_ms,
+            };
+            let _ = store.save_with_metrics(
                 res.ping_ms,
                 res.down_mbps,
                 res.up_mbps,
@@ -654,12 +663,15 @@ pub fn run_cli_test(
                 res.actual_up_mb,
                 &st.colo_display,
                 &server.id,
+                &metrics,
             );
         }
     }
 
     let final_meta = format_profile_fields(&runner, privacy);
     let tested_at = Local::now().format("%Y-%m-%d %H:%M").to_string();
+
+    let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
 
     match format {
         OutputFormat::Json => {
@@ -671,6 +683,13 @@ pub fn run_cli_test(
                 "saved": save_history,
                 "db_path": if save_history { Some(db_path.to_string_lossy().to_string()) } else { None },
                 "ping_ms": (res.ping_ms * 10.0).round() / 10.0,
+                "ping_min_ms": round1(res.ping_min_ms),
+                "ping_max_ms": round1(res.ping_max_ms),
+                "jitter_ms": round1(res.jitter_ms),
+                "packet_loss_pct": round1(res.packet_loss_pct),
+                "loss_source": res.loss_source,
+                "down_latency_ms": round1(res.down_latency_ms),
+                "up_latency_ms": round1(res.up_latency_ms),
                 "download_mbps": (res.down_mbps * 100.0).round() / 100.0,
                 "upload_mbps": (res.up_mbps * 100.0).round() / 100.0,
                 "down_mb": (res.actual_down_mb * 10.0).round() / 10.0,
@@ -715,8 +734,28 @@ pub fn run_cli_test(
     let bot_border = format!("╰{}╯", "─".repeat(box_w - 2));
     println!("{}", out.style(&top_border, &["accent"]));
 
+    let latency_summary = match (res.ping_min_ms, res.ping_max_ms, res.jitter_ms) {
+        (Some(min), Some(max), Some(jit)) => {
+            format!("{:.1} ms (min {min:.1} / max {max:.1} / jit {jit:.1})", res.ping_ms)
+        }
+        _ => format!("{:.1} ms", res.ping_ms),
+    };
+    let loss_summary = match (res.packet_loss_pct, res.loss_source.as_deref()) {
+        (Some(loss), Some(src)) => format!("{loss:.1}% ({})", src.to_uppercase()),
+        (Some(loss), None) => format!("{loss:.1}%"),
+        _ => "—".to_string(),
+    };
+    let loaded_summary = match (res.down_latency_ms, res.up_latency_ms) {
+        (Some(d), Some(u)) => to_ascii(&format!("↓ {d:.1} ms  ↑ {u:.1} ms")),
+        (Some(d), None) => to_ascii(&format!("↓ {d:.1} ms  ↑ —")),
+        (None, Some(u)) => to_ascii(&format!("↓ —  ↑ {u:.1} ms")),
+        (None, None) => "—".to_string(),
+    };
+
     let summary_lines = [
-        ("Latency", format!("{:.1} ms", res.ping_ms), "warn"),
+        ("Latency", latency_summary, "warn"),
+        ("Loss", loss_summary, "warn"),
+        ("Loaded", loaded_summary, "accent"),
         (
             "Download",
             format!("{:.2} Mbps ({:.0} MB)", res.down_mbps, res.actual_down_mb),
@@ -933,6 +972,13 @@ pub fn run_cli_history(
         id: i64,
         tested_at: String,
         ping_ms: f64,
+        ping_min_ms: Option<f64>,
+        ping_max_ms: Option<f64>,
+        jitter_ms: Option<f64>,
+        packet_loss_pct: Option<f64>,
+        loss_source: Option<String>,
+        down_latency_ms: Option<f64>,
+        up_latency_ms: Option<f64>,
         download_mbps: f64,
         upload_mbps: f64,
         down_mb: f64,
@@ -960,6 +1006,13 @@ pub fn run_cli_history(
                     id: r.id,
                     tested_at: r.tested_at.clone(),
                     ping_ms: (r.ping_ms * 10.0).round() / 10.0,
+                    ping_min_ms: r.ping_min_ms.map(|v| (v * 10.0).round() / 10.0),
+                    ping_max_ms: r.ping_max_ms.map(|v| (v * 10.0).round() / 10.0),
+                    jitter_ms: r.jitter_ms.map(|v| (v * 10.0).round() / 10.0),
+                    packet_loss_pct: r.packet_loss_pct.map(|v| (v * 10.0).round() / 10.0),
+                    loss_source: r.loss_source.clone(),
+                    down_latency_ms: r.down_latency_ms.map(|v| (v * 10.0).round() / 10.0),
+                    up_latency_ms: r.up_latency_ms.map(|v| (v * 10.0).round() / 10.0),
                     download_mbps: (r.download_mbps * 100.0).round() / 100.0,
                     upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
                     down_mb: (r.down_mb * 10.0).round() / 10.0,
@@ -981,6 +1034,13 @@ pub fn run_cli_history(
                     id: r.id,
                     tested_at: r.tested_at.clone(),
                     ping_ms: (r.ping_ms * 10.0).round() / 10.0,
+                    ping_min_ms: r.ping_min_ms.map(|v| (v * 10.0).round() / 10.0),
+                    ping_max_ms: r.ping_max_ms.map(|v| (v * 10.0).round() / 10.0),
+                    jitter_ms: r.jitter_ms.map(|v| (v * 10.0).round() / 10.0),
+                    packet_loss_pct: r.packet_loss_pct.map(|v| (v * 10.0).round() / 10.0),
+                    loss_source: r.loss_source.clone(),
+                    down_latency_ms: r.down_latency_ms.map(|v| (v * 10.0).round() / 10.0),
+                    up_latency_ms: r.up_latency_ms.map(|v| (v * 10.0).round() / 10.0),
                     download_mbps: (r.download_mbps * 100.0).round() / 100.0,
                     upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
                     down_mb: (r.down_mb * 10.0).round() / 10.0,
