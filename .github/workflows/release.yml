@@ -133,8 +133,41 @@ jobs:
           name: wheels-sdist
           path: dist-wheels/*.tar.gz
 
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify tag matches Cargo.toml, pyproject.toml, and npm package.json versions
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          TAG_BASE="${TAG_VER%%-*}"
+          PKG_VER="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+          PY_VER="$(awk -F '"' '/^version = / { print $2; exit }' pyproject.toml)"
+          NPM_VER="$(awk -F '"' '/"version":/ { print $4; exit }' npm/blip/package.json)"
+          if [ "$TAG_BASE" != "$PKG_VER" ] || [ "$TAG_BASE" != "$PY_VER" ] || [ "$TAG_BASE" != "$NPM_VER" ]; then
+            echo "Tag $GITHUB_REF_NAME ($TAG_BASE) does not match Cargo.toml ($PKG_VER) / pyproject.toml ($PY_VER) / npm ($NPM_VER)" >&2
+            exit 1
+          fi
+          echo "BLIP_BUILD_VERSION=${TAG_VER}" >> "$GITHUB_ENV"
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Stage asset
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/x86_64-pc-windows-msvc/release/blip.exe dist/blip-windows-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blip-windows
+          path: dist/blip-windows-x86_64.exe
+
   publish:
-    needs: [build-linux, build-macos]
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -148,6 +181,7 @@ jobs:
           cd dist
           sha256sum blip-* > SHA256SUMS
           cp ../install.sh .
+          cp ../install.ps1 .
           ../packaging/homebrew/render_formula.sh "${{ github.ref_name }}" SHA256SUMS blip-speedtest.rb
       - uses: actions/upload-artifact@v4
         with:
@@ -165,7 +199,7 @@ jobs:
             gh release delete "${{ github.ref_name }}" --yes
           fi
           gh release create "${{ github.ref_name }}" \
-            dist/blip-* dist/SHA256SUMS dist/install.sh \
+            dist/blip-* dist/SHA256SUMS dist/install.sh dist/install.ps1 \
             --title "${{ github.ref_name }}" \
             --generate-notes \
             $PRERELEASE_FLAG

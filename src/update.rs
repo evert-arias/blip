@@ -457,12 +457,16 @@ pub fn release_notes_enabled() -> bool {
 }
 
 pub fn copy_to_clipboard(text: &str) -> bool {
-    let cmds: &[(&str, &[&str])] = &[
-        ("pbcopy", &[]),
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
+    let cmds: &[(&str, &[&str])] = if cfg!(target_os = "windows") {
+        &[("clip", &[])]
+    } else {
+        &[
+            ("pbcopy", &[]),
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    };
     for (bin, args) in cmds {
         if let Ok(mut child) = Command::new(bin)
             .args(*args)
@@ -485,6 +489,14 @@ pub fn copy_to_clipboard(text: &str) -> bool {
 }
 
 pub fn open_url(url: &str) -> bool {
+    if cfg!(target_os = "windows") {
+        return Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+    }
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {

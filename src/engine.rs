@@ -869,6 +869,21 @@ pub fn detect_local_interface() -> (String, String, String, String) {
                 }
             }
         }
+    } else if cfg!(target_os = "windows") {
+        if let Ok(out) = Command::new("netsh")
+            .args(["interface", "show", "interface"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let (win_iface, win_vpn) = parse_windows_netsh_interfaces(&text);
+            if !win_iface.is_empty() {
+                physical_fallback = win_iface.clone();
+                default_iface = win_iface;
+            }
+            if let Some(vpn) = win_vpn {
+                active_tunnels.push(vpn);
+            }
+        }
     }
 
     let mut vpn_name = String::new();
@@ -880,7 +895,9 @@ pub fn detect_local_interface() -> (String, String, String, String) {
         vpn_name = active_tunnels[0].clone();
     }
 
-    let (iface_summary, iface_type) = if !phys_iface.is_empty() {
+    let (iface_summary, iface_type) = if cfg!(target_os = "windows") && !phys_iface.is_empty() {
+        classify_windows_iface(&phys_iface)
+    } else if !phys_iface.is_empty() {
         classify_physical_iface(&phys_iface)
     } else if !vpn_name.is_empty() {
         ("Tunnel Route".to_string(), "Tunnel".to_string())
@@ -889,6 +906,95 @@ pub fn detect_local_interface() -> (String, String, String, String) {
     };
 
     (iface_summary, iface_type, vpn_name, lan_ip)
+}
+
+fn is_windows_vpn_name(name: &str) -> bool {
+    let low = name.to_lowercase();
+    [
+        "wireguard",
+        "wintun",
+        "tap",
+        "tun",
+        "tailscale",
+        "vpn",
+        "proton",
+        "nord",
+        "mullvad",
+        "zerotier",
+        "warp",
+        "cloudflare",
+        "openvpn",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+/// Parse connected physical adapter and optional active VPN adapter from
+/// `netsh interface show interface` output on Windows.
+pub fn parse_windows_netsh_interfaces(output: &str) -> (String, Option<String>) {
+    let mut wifi = String::new();
+    let mut eth = String::new();
+    let mut other = String::new();
+    let mut vpn: Option<String> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Admin State")
+            || trimmed.starts_with("---")
+        {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let state = cols[1].to_lowercase();
+        if state != "connected" {
+            continue;
+        }
+        // Interface name can contain spaces (e.g., "Wi-Fi", "Ethernet 2", "Local Area Connection").
+        let name = cols[3..].join(" ");
+        if is_windows_vpn_name(&name) {
+            if vpn.is_none() {
+                vpn = Some(name);
+            }
+            continue;
+        }
+        let low = name.to_lowercase();
+        if (low.contains("wi-fi") || low.contains("wifi") || low.contains("wireless"))
+            && wifi.is_empty()
+        {
+            wifi = name;
+        } else if (low.contains("ethernet") || low.contains("lan")) && eth.is_empty() {
+            eth = name;
+        } else if other.is_empty() {
+            other = name;
+        }
+    }
+
+    let phys = if !eth.is_empty() {
+        eth
+    } else if !wifi.is_empty() {
+        wifi
+    } else {
+        other
+    };
+    (phys, vpn)
+}
+
+/// Classify a Windows network adapter name into `(display_summary, media_type)`.
+pub fn classify_windows_iface(name: &str) -> (String, String) {
+    let low = name.to_lowercase();
+    if low.contains("wi-fi") || low.contains("wifi") || low.contains("wireless") {
+        (format!("Wi-Fi ({name})"), "Wi-Fi".to_string())
+    } else if low.contains("ethernet") || low.contains("lan") {
+        (format!("Ethernet ({name})"), "Ethernet".to_string())
+    } else if low.contains("cellular") || low.contains("mobile") || low.contains("lte") {
+        (format!("Cellular ({name})"), "Cellular".to_string())
+    } else {
+        (name.to_string(), "Network".to_string())
+    }
 }
 
 /// Compute (median_ms, min_ms, max_ms, jitter_ms, loss_pct) from ordered successful RTTs
@@ -944,14 +1050,28 @@ pub fn extract_ping_host(host_or_url: &str) -> Option<String> {
     Some(host.to_string())
 }
 
-/// Parse packet loss percentage from standard macOS, Linux, or FreeBSD `ping` output.
+/// Parse packet loss percentage from standard macOS, Linux, FreeBSD, or Windows `ping` output.
 pub fn parse_icmp_packet_loss(output: &str) -> Option<f64> {
     for line in output.lines() {
         let low = line.to_lowercase();
+        // Unix (macOS / Linux / FreeBSD): "... 10.0% packet loss" or "... 0% packet loss"
         if let Some(idx) = low.find("% packet loss") {
             let prefix = &low[..idx];
             let token = prefix
                 .split(|c: char| c.is_whitespace() || c == ',')
+                .next_back()?
+                .trim();
+            if let Ok(val) = token.parse::<f64>() {
+                if val.is_finite() && (0.0..=100.0).contains(&val) {
+                    return Some(val);
+                }
+            }
+        }
+        // Windows: "Packets: Sent = 10, Received = 9, Lost = 1 (10% loss),"
+        if let Some(idx) = low.find("% loss)") {
+            let prefix = &low[..idx];
+            let token = prefix
+                .split(|c: char| c.is_whitespace() || c == '(')
                 .next_back()?
                 .trim();
             if let Ok(val) = token.parse::<f64>() {
@@ -966,15 +1086,22 @@ pub fn parse_icmp_packet_loss(output: &str) -> Option<f64> {
 
 fn measure_icmp_loss(host: &str, count: u32) -> Option<f64> {
     let count_str = count.to_string();
-    let wait_val = if cfg!(target_os = "macos") || cfg!(target_os = "freebsd") {
-        "1000"
+    let out = if cfg!(target_os = "windows") {
+        Command::new("ping")
+            .args(["-n", &count_str, "-w", "1000", host])
+            .output()
+            .ok()?
     } else {
-        "1"
+        let wait_val = if cfg!(target_os = "macos") || cfg!(target_os = "freebsd") {
+            "1000"
+        } else {
+            "1"
+        };
+        Command::new("ping")
+            .args(["-n", "-c", &count_str, "-i", "0.2", "-W", wait_val, host])
+            .output()
+            .ok()?
     };
-    let out = Command::new("ping")
-        .args(["-n", "-c", &count_str, "-i", "0.2", "-W", wait_val, host])
-        .output()
-        .ok()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     parse_icmp_packet_loss(&stdout).or_else(|| parse_icmp_packet_loss(&stderr))

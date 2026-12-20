@@ -137,6 +137,20 @@ The installer chooses the block logo by default and only falls back to ASCII whe
 | :--- | :--- | :--- |
 | **macOS** | `arm64` (Apple Silicon), `x86_64` (Intel) | macOS (native binary) |
 | **Linux** | `aarch64` (`arm64`), `x86_64` | glibc (native binary) |
+| **Windows** | `x86_64` | Windows 10/11 (PowerShell installer / native binary) |
+
+#### Windows (PowerShell)
+
+```powershell
+irm https://github.com/picogeeks/blip/releases/latest/download/install.ps1 | iex
+```
+
+To pin a specific release (e.g., an RC):
+
+```powershell
+$env:BLIP_VERSION = "v0.9.0-rc.1"
+irm "https://github.com/picogeeks/blip/releases/download/$env:BLIP_VERSION/install.ps1" | iex
+```
 
 > **macOS note:** binaries are ad-hoc signed but not notarized. The installer removes the quarantine attribute automatically. If you downloaded a binary manually and macOS blocks it, run `xattr -d com.apple.quarantine /path/to/blip`.
 >

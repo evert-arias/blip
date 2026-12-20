@@ -17,7 +17,7 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -31,12 +31,21 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Build release binary
         run: cargo build --release
-      - name: Smoke test CLI
+      - name: Smoke test CLI (Unix)
+        if: runner.os != 'Windows'
         run: |
           ./target/release/blip --version
           ./target/release/blip --doctor --offline --no-color
           ./target/release/blip --history --json --db /tmp/blip-ci.db
+      - name: Smoke test CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\release\blip.exe --version
+          .\target\release\blip.exe --doctor --offline --no-color
+          .\target\release\blip.exe --history --json --db "$env:TEMP\blip-ci.db"
       - name: Check install.sh
+        if: runner.os != 'Windows'
         run: |
           bash -n install.sh
           ./install.sh --dry-run

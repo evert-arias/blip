@@ -686,3 +686,43 @@ fn test_check_expected_edge_and_history_server_filter() {
     let by_cf = filter_history_by_server(&rows, Some("CLOUDFLARE"));
     assert_eq!(by_cf.len(), 2);
 }
+
+#[test]
+fn test_windows_ping_loss_and_netsh_interfaces() {
+    use crate::engine::{
+        classify_windows_iface, parse_icmp_packet_loss, parse_windows_netsh_interfaces,
+    };
+
+    let win_ok = "    Packets: Sent = 10, Received = 10, Lost = 0 (0% loss),\n";
+    assert_eq!(parse_icmp_packet_loss(win_ok), Some(0.0));
+
+    let win_partial = "    Packets: Sent = 10, Received = 8, Lost = 2 (20% loss),\n";
+    assert_eq!(parse_icmp_packet_loss(win_partial), Some(20.0));
+
+    let win_all = "    Packets: Sent = 10, Received = 0, Lost = 10 (100% loss),\n";
+    assert_eq!(parse_icmp_packet_loss(win_all), Some(100.0));
+
+    let netsh = "\
+Admin State    State          Type             Interface Name
+-------------------------------------------------------------------------
+Enabled        Connected      Dedicated        Wi-Fi
+Enabled        Disconnected   Dedicated        Ethernet
+Enabled        Connected      Dedicated        WireGuard Tunnel
+";
+    let (phys, vpn) = parse_windows_netsh_interfaces(netsh);
+    assert_eq!(phys, "Wi-Fi");
+    assert_eq!(vpn.as_deref(), Some("WireGuard Tunnel"));
+
+    assert_eq!(
+        classify_windows_iface("Wi-Fi"),
+        ("Wi-Fi (Wi-Fi)".to_string(), "Wi-Fi".to_string())
+    );
+    assert_eq!(
+        classify_windows_iface("Ethernet 2"),
+        ("Ethernet (Ethernet 2)".to_string(), "Ethernet".to_string())
+    );
+    assert_eq!(
+        classify_windows_iface("Custom Adapter"),
+        ("Custom Adapter".to_string(), "Network".to_string())
+    );
+}
