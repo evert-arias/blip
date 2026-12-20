@@ -17,14 +17,18 @@ made with ♥ by picogeeks
 
 ## Quick Start
 
-Install on macOS or Linux via Homebrew or the standalone installer (see [all package managers](#package-managers) for Cargo, npm, and PyPI):
+Install with the standalone installer (see [all package managers](#package-managers) for Homebrew, Cargo, npm, and PyPI):
 
-```bash
-brew install picogeeks/tap/blip-speedtest
-```
+**macOS & Linux**
 
 ```bash
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/picogeeks/blip/releases/latest/download/install.ps1 | iex
 ```
 
 Launch the interactive TUI, or run a one-shot CLI test:
