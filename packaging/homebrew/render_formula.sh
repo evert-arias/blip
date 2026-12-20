@@ -30,6 +30,7 @@ SHA_MAC_ARM64="$(lookup_sha blip-macos-arm64)"
 SHA_MAC_X64="$(lookup_sha blip-macos-x86_64)"
 SHA_LINUX_X64="$(lookup_sha blip-linux-x86_64)"
 SHA_LINUX_ARM64="$(lookup_sha blip-linux-aarch64)"
+SHA_MANPAGE="$(lookup_sha blip.1)"
 
 mkdir -p "$(dirname "$OUT_FILE")"
 
@@ -60,10 +61,18 @@ class BlipSpeedtest < Formula
     end
   end
 
+  resource "manpage" do
+    url "https://github.com/picogeeks/blip/releases/download/v${VERSION}/blip.1"
+    sha256 "${SHA_MANPAGE}"
+  end
+
   def install
     binary = Dir["blip-*"].first
     bin.install binary => "blip"
-    (man1/"blip.1").write Utils.safe_popen_read(bin/"blip", "--man")
+    chmod 0755, bin/"blip"
+    resource("manpage").stage do
+      man1.install "blip.1"
+    end
   end
 
   test do

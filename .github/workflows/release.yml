@@ -179,7 +179,8 @@ jobs:
       - name: Generate SHA256SUMS and Homebrew formula
         run: |
           cd dist
-          sha256sum blip-* > SHA256SUMS
+          sed "s/@VERSION@/${GITHUB_REF_NAME#v}/g" ../man/blip.1 > blip.1
+          sha256sum blip-* blip.1 > SHA256SUMS
           cp ../install.sh .
           cp ../install.ps1 .
           ../packaging/homebrew/render_formula.sh "${{ github.ref_name }}" SHA256SUMS blip-speedtest.rb
@@ -199,7 +200,7 @@ jobs:
             gh release delete "${{ github.ref_name }}" --yes
           fi
           gh release create "${{ github.ref_name }}" \
-            dist/blip-* dist/SHA256SUMS dist/install.sh dist/install.ps1 \
+            dist/blip-* dist/blip.1 dist/SHA256SUMS dist/install.sh dist/install.ps1 \
             --title "${{ github.ref_name }}" \
             --generate-notes \
             $PRERELEASE_FLAG
