@@ -54,8 +54,8 @@
 6. **GitHub Actions (`release.yml`):**
    - Verifies the tag matches `Cargo.toml`, `pyproject.toml`, and `npm/blip/package.json`.
    - Exports `BLIP_BUILD_VERSION` (tag without leading `v`) so `blip --version`, the TUI header, `--doctor`, `--json`, and the update checker all match the exact git tag.
-   - Builds `blip-macos-arm64`, `blip-macos-x86_64`, `blip-linux-x86_64`, and `blip-linux-aarch64`.
-   - Generates `SHA256SUMS` and `blip-speedtest.rb` (Homebrew formula), attaches `install.sh`, and publishes the GitHub Release (marking `-rc` / `-alpha` / `-beta` tags as prereleases).
+   - Builds `blip-macos-arm64`, `blip-macos-x86_64`, `blip-linux-x86_64`, `blip-linux-aarch64`, and `blip-windows-x86_64.exe`.
+   - Generates `SHA256SUMS` and `blip-speedtest.rb` (Homebrew formula), attaches `install.sh` and `install.ps1`, and publishes the GitHub Release (marking `-rc` / `-alpha` / `-beta` tags as prereleases).
    - On stable tags (no `-` suffix):
      - **PyPI (`publish-pypi`):** Builds `maturin` binary wheels for all four targets plus an `sdist`, and publishes `blip-speedtest` via Trusted Publishing (`pypi` GitHub environment).
      - **crates.io (`publish-crates`):** Runs `cargo publish --locked` when `CARGO_REGISTRY_TOKEN` is set.

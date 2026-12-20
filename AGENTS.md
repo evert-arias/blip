@@ -16,7 +16,7 @@
   - `src/theme.rs` — 8 built-in 256-color palettes + `no_color` fallback
   - `src/config.rs` — `~/.blip/config.json` (`BLIP_CONFIG`) loader and `CLI > env > config > default` precedence
   - `src/history.rs` — Thread-safe SQLite `HistoryStore` with idempotent migrations
-  - `src/engine.rs` — `SpeedTestRunner`, Cloudflare/fallback speed test pipeline, macOS/Linux interface & VPN detection
+  - `src/engine.rs` — `SpeedTestRunner`, Cloudflare/fallback speed test pipeline, macOS/Linux/Windows interface & VPN detection
   - `src/update.rs` — GitHub Releases update checker, `~/.blip/update.json` cache, install channel detection, clipboard/browser helpers
   - `src/doctor.rs` — `--doctor` runtime, terminal, TLS, DNS, endpoint, SQLite, config, and update cache diagnostics
   - `src/cli.rs` — Headless `--cli` (`--simple`, `--csv`, `--json`, `--format`), `--history`, and `--check-update` output
@@ -26,7 +26,7 @@
   - All network I/O (`fetch_network_meta`, `run_test`, `check_for_update`) must run in background `std::thread::spawn` threads and communicate via `Arc<Mutex<...>>` or `std::sync::mpsc` channels.
   - Guard all shared UI/telemetry state in `SpeedTestRunner` with `Arc<Mutex<RunnerState>>` and cancellation with `Arc<AtomicBool>`.
   - Guard all SQLite operations in `HistoryStore` with `Arc<Mutex<Connection>>`.
-- **Supported Platforms:** All features must work across **macOS and Linux** on both **`x86_64` and `aarch64` (`arm64`)** architectures.
+- **Supported Platforms:** All features must work across **macOS and Linux** (`x86_64` and `aarch64` / `arm64`) and **Windows** (`x86_64`).
 - **TUI & CLI Mode Awareness:** `blip` supports both an interactive TUI and non-TUI CLI modes (`--cli`, `--simple`, `--csv`, `--json`, `--format`, `--history`, `--doctor`, `--check-update`). When adding or modifying a TUI feature, evaluate whether a corresponding CLI option should also be added or updated (keeping `--json`, `--privacy`, `--no-color`, `--no-unicode`, and `--db` consistent where applicable).
 
 ---

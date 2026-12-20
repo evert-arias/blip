@@ -11,7 +11,7 @@ made with ♥ by picogeeks
 
 **A lightweight internet speed test utility (TUI & command), written in Rust.**
 
-[![CI](https://github.com/picogeeks/blip/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/picogeeks/blip/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/picogeeks/blip?color=00afff&label=release)](https://github.com/picogeeks/blip/releases/latest) [![crates.io](https://img.shields.io/crates/v/blip-speedtest?color=00d787&label=crates.io)](https://crates.io/crates/blip-speedtest) [![PyPI](https://img.shields.io/pypi/v/blip-speedtest?color=af87ff&label=PyPI)](https://pypi.org/project/blip-speedtest/) [![npm](https://img.shields.io/npm/v/%40picogeeks%2Fblip-speedtest?color=ffaf00&label=npm)](https://www.npmjs.com/package/@picogeeks/blip-speedtest) [![MIT license](https://img.shields.io/badge/license-MIT-00d787)](https://github.com/picogeeks/blip/blob/main/LICENSE) ![macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-00afff) ![Rust](https://img.shields.io/badge/rust-2021-af87ff)
+[![CI](https://github.com/picogeeks/blip/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/picogeeks/blip/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/picogeeks/blip?color=00afff&label=release)](https://github.com/picogeeks/blip/releases/latest) [![crates.io](https://img.shields.io/crates/v/blip-speedtest?color=00d787&label=crates.io)](https://crates.io/crates/blip-speedtest) [![PyPI](https://img.shields.io/pypi/v/blip-speedtest?color=af87ff&label=PyPI)](https://pypi.org/project/blip-speedtest/) [![npm](https://img.shields.io/npm/v/%40picogeeks%2Fblip-speedtest?color=ffaf00&label=npm)](https://www.npmjs.com/package/@picogeeks/blip-speedtest) [![MIT license](https://img.shields.io/badge/license-MIT-00d787)](https://github.com/picogeeks/blip/blob/main/LICENSE) ![macOS, Linux, and Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-00afff) ![Rust](https://img.shields.io/badge/rust-2021-af87ff)
 
 ![blip interactive TUI demo](assets/demo-tui.gif)
 
@@ -137,6 +137,22 @@ The installer chooses the block logo by default and only falls back to ASCII whe
 | :--- | :--- | :--- |
 | **macOS** | `arm64` (Apple Silicon), `x86_64` (Intel) | macOS (native binary) |
 | **Linux** | `aarch64` (`arm64`), `x86_64` | glibc (native binary) |
+| **Windows** | `x86_64` | Windows 10/11 (PowerShell installer / native binary) |
+
+#### Windows (PowerShell)
+
+```powershell
+irm https://github.com/picogeeks/blip/releases/latest/download/install.ps1 | iex
+```
+
+To pin a specific release (e.g., an RC):
+
+```powershell
+$env:BLIP_VERSION = "v0.9.0-rc.1"
+irm "https://github.com/picogeeks/blip/releases/download/$env:BLIP_VERSION/install.ps1" | iex
+```
+
+> **Windows 10 note:** Windows 11 renders full Unicode out of the box across Windows Terminal, PowerShell, and `cmd.exe`. On older Windows 10 consoles without Windows Terminal, pass `--no-unicode` (or set `BLIP_NO_UNICODE=1`) if icons or sparklines appear as boxes.
 
 > **macOS note:** binaries are ad-hoc signed but not notarized. The installer removes the quarantine attribute automatically. If you downloaded a binary manually and macOS blocks it, run `xattr -d com.apple.quarantine /path/to/blip`.
 >
