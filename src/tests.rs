@@ -726,3 +726,13 @@ Enabled        Connected      Dedicated        WireGuard Tunnel
         ("Custom Adapter".to_string(), "Network".to_string())
     );
 }
+
+#[test]
+fn test_to_ascii_translates_theme_and_star() {
+    use crate::constants::{set_unicode, to_ascii};
+
+    set_unicode(false);
+    let out = to_ascii("🎨 ★ 🔒 ♥");
+    set_unicode(true);
+    assert_eq!(out, "[THEME] * [LOCK] <3");
+}

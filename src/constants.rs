@@ -102,8 +102,10 @@ pub fn to_ascii(text: &str) -> String {
             '←' => out.push('<'),
             '→' | '▸' => out.push('>'),
             '✖' => out.push('x'),
+            '★' => out.push('*'),
             '♥' => out.push_str("<3"),
             '🔒' => out.push_str("[LOCK]"),
+            '🎨' => out.push_str("[THEME]"),
             _ => out.push(ch),
         }
     }
