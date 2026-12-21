@@ -78,7 +78,7 @@ fs.writeFileSync(dst, JSON.stringify(pkg, null, 2) + "\n");
 
 stage_platform "blip-darwin-arm64" "@picogeeks/blip-speedtest-darwin-arm64" "darwin" "arm64" ""      "blip-macos-arm64"
 stage_platform "blip-darwin-x64"   "@picogeeks/blip-speedtest-darwin-x64"   "darwin" "x64"   ""      "blip-macos-x86_64"
-stage_platform "blip-linux-x64"    "@picogeeks/blip-speedtest-linux-x64"    "linux"  "x64"   "glibc" "blip-linux-x86_64"
-stage_platform "blip-linux-arm64"  "@picogeeks/blip-speedtest-linux-arm64"  "linux"  "arm64" "glibc" "blip-linux-aarch64"
+stage_platform "blip-linux-x64"    "@picogeeks/blip-speedtest-linux-x64"    "linux"  "x64"   ""      "blip-linux-x86_64"
+stage_platform "blip-linux-arm64"  "@picogeeks/blip-speedtest-linux-arm64"  "linux"  "arm64" ""      "blip-linux-aarch64"
 
 echo "Staged npm packages for @picogeeks/blip-speedtest@${VERSION} in ${OUT_DIR}"

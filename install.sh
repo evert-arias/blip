@@ -380,9 +380,6 @@ if [ "$OS_NAME" = "macos" ]; then
         esac
     fi
 else
-    if [ -f /etc/alpine-release ] || { command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; }; then
-        die "musl-based Linux detected. Prebuilt binaries target glibc. Build from source with: cargo install --git https://github.com/${REPO}"
-    fi
     case "$MACHINE" in
         x86_64|amd64)
             ARCH="x86_64"
