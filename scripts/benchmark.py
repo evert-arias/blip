@@ -158,6 +158,7 @@ def parse_blip(stdout: str, blip_args: list[str] | None = None) -> dict[str, Any
         "jitter_ms": data.get("jitter_ms"),
         "down_latency_ms": data.get("down_latency_ms"),
         "up_latency_ms": data.get("up_latency_ms"),
+        "timings": data.get("timings"),
         "streams": streams,
         "version": data.get("version"),
         "server": profile.get("server"),
@@ -566,6 +567,7 @@ def generate_html_report(jsonl_path: Path, html_path: Path = DEFAULT_REPORT_HTML
   th {{ color: var(--muted); font-weight: 600; }}
   tr.clickable {{ cursor: pointer; }}
   tr.clickable:hover, tr.selected {{ background: #1f2937; }}
+  td.trunc {{ max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
 </style>
 </head>
 <body>
@@ -587,7 +589,7 @@ def generate_html_report(jsonl_path: Path, html_path: Path = DEFAULT_REPORT_HTML
   </div>
   <div class="card" style="margin-bottom:20px">
     <div class="lbl" style="margin-bottom:8px">Selected Session Breakdown (Speed + System Load)</div>
-    <table><thead><tr><th>Tool</th><th>Streams</th><th>Down (Mbps)</th><th>Δ Down</th><th>Down MB</th><th>Up (Mbps)</th><th>Δ Up</th><th>Up MB</th><th>Ping</th><th>Time</th><th>CPU %</th><th>Peak RAM</th><th>Server</th></tr></thead><tbody id="detailBody"></tbody></table>
+    <table><thead><tr><th>Tool</th><th>Streams</th><th>Down (Mbps / MB)</th><th>Up (Mbps / MB)</th><th>Ping (ms)</th><th>Time (s)</th><th>CPU %</th><th>Peak RAM (MB)</th><th>Server</th></tr></thead><tbody id="detailBody"></tbody></table>
   </div>
   <div class="card">
     <div class="lbl" style="margin-bottom:8px">Recorded Sessions (click a row to inspect)</div>
@@ -671,20 +673,43 @@ function render() {{
     <div class="bar-row"><div class="bar-head"><span>${{x.tool}}</span><span>${{fmt(x.up_mbps,' Mbps')}}</span></div>
     <div class="track"><div class="fill-up" style="width:${{((x.up_mbps||0)/maxUl*100).toFixed(1)}}%"></div></div></div>`).join('');
 
-  document.getElementById('detailBody').innerHTML = (rec.summary||[]).map(x => `
-    <tr><td><b>${{x.tool}}</b></td><td>${{x.streams ?? '--'}}</td><td>${{fmt(x.down_mbps)}}</td><td><span class="badge ${{badgeClass(x.down_delta)}}">${{x.down_delta}}</span></td><td>${{x.down_mb ?? '--'}}</td>
-    <td>${{fmt(x.up_mbps)}}</td><td><span class="badge ${{badgeClass(x.up_delta)}}">${{x.up_delta}}</span></td><td>${{x.up_mb ?? '--'}}</td>
-    <td>${{fmt(x.ping_ms,' ms')}}</td><td>${{fmt(x.elapsed_s,' s')}}</td><td>${{x.cpu_pct != null ? fmt(x.cpu_pct,'%') : '--'}}</td><td>${{x.peak_rss_mb != null ? fmt(x.peak_rss_mb,' MB') : '--'}}</td><td>${{x.server||''}}</td></tr>`).join('');
+  const rows = rec.summary || [];
+  function rankBadge(val, key, lowerBetter=true) {{
+    if (val == null || isNaN(Number(val))) return '--';
+    const nums = rows.map(r => r[key]).filter(v => v != null && !isNaN(Number(v))).map(Number);
+    const display = key === 'cpu_pct' ? fmt(val, '%') : fmt(val);
+    if (nums.length < 2) return display;
+    const min = Math.min(...nums), max = Math.max(...nums);
+    if (min === max) return display;
+    const n = Number(val);
+    const isBest = lowerBetter ? n === min : n === max;
+    const isWorst = lowerBetter ? n === max : n === min;
+    if (isBest) return `<span class="badge ok">${{display}}</span>`;
+    if (isWorst) return `<span class="badge bad">${{display}}</span>`;
+    return display;
+  }}
+
+  document.getElementById('detailBody').innerHTML = rows.map(x => `
+    <tr><td><b>${{x.tool}}</b></td><td>${{x.streams ?? '--'}}</td><td>${{fmt(x.down_mbps)}} / ${{x.down_mb != null ? fmt(x.down_mb) : '--'}} <span class="badge ${{badgeClass(x.down_delta)}}">${{x.down_delta}}</span></td>
+    <td>${{fmt(x.up_mbps)}} / ${{x.up_mb != null ? fmt(x.up_mb) : '--'}} <span class="badge ${{badgeClass(x.up_delta)}}">${{x.up_delta}}</span></td>
+    <td>${{rankBadge(x.ping_ms, 'ping_ms', true)}}</td><td>${{rankBadge(x.elapsed_s, 'elapsed_s', true)}}</td><td>${{rankBadge(x.cpu_pct, 'cpu_pct', true)}}</td><td>${{rankBadge(x.peak_rss_mb, 'peak_rss_mb', true)}}</td><td class="trunc" title="${{(x.server||'').replace(/"/g,'&quot;')}}">${{x.server||''}}</td></tr>`).join('');
 
   document.getElementById('histBody').innerHTML = list.slice().reverse().map(({{r, i}}) => {{
     const m = Object.fromEntries((r.summary||[]).map(x => [x.tool, x]));
     const rb = m.blip || {{}}, rr = m[r.ref_tool] || {{}};
-    return `<tr class="clickable ${{i===selectedIdx?'selected':''}}" onclick="selectedIdx=${{i}};render()">
+    return `<tr class="clickable ${{i===selectedIdx?'selected':''}}" data-idx="${{i}}">
       <td>${{fmtTs(r.timestamp, false)}}</td><td>${{r.blip_version}} (${{r.git_sha}})</td>
       <td>${{connLabel(r)}}</td><td>${{r.tag||'--'}}</td><td>${{fmt(rb.down_mbps)}}</td><td>${{fmt(rb.up_mbps)}}</td>
       <td>${{fmt(rr.down_mbps)}}</td><td>${{fmt(rr.up_mbps)}}</td></tr>`;
   }}).join('');
 }}
+document.getElementById('histBody').addEventListener('click', (e) => {{
+  const row = e.target.closest('tr[data-idx]');
+  if (!row) return;
+  selectedIdx = Number(row.dataset.idx);
+  render();
+  window.scrollTo({{ top: 0, behavior: 'smooth' }});
+}});
 connSel.onchange = render;
 tagSel.onchange = render;
 render();

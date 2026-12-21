@@ -113,6 +113,14 @@ impl Default for RunnerState {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PhaseTimings {
+    pub ping_http_ms: u64,
+    pub icmp_ms: u64,
+    pub down_ms: u64,
+    pub up_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct TestResult {
     pub ping_ms: f64,
@@ -127,6 +135,9 @@ pub struct TestResult {
     pub loss_source: Option<String>,
     pub down_latency_ms: Option<f64>,
     pub up_latency_ms: Option<f64>,
+    pub down_streams: Option<usize>,
+    pub up_streams: Option<usize>,
+    pub timings: PhaseTimings,
 }
 
 #[derive(Debug)]
@@ -396,7 +407,7 @@ impl SpeedTestRunner {
         server: &ServerSpec,
         opts: TestOptions,
     ) -> Result<TestResult, TestError> {
-        let agent = Self::build_agent(35);
+        let agent = Self::build_agent(8);
         {
             let mut st = self.state.lock().unwrap();
             st.phase = TestPhase::Ping;
@@ -442,6 +453,7 @@ impl SpeedTestRunner {
         }
 
         const HTTP_PING_PROBES: usize = 10;
+        let ping_http_t0 = Instant::now();
         let mut pings: Vec<f64> = Vec::with_capacity(HTTP_PING_PROBES);
         let mut failed_probes: usize = 0;
         let mut last_ping_err: Option<TestError> = None;
@@ -490,8 +502,10 @@ impl SpeedTestRunner {
             return Err(last_ping_err
                 .unwrap_or_else(|| TestError::Other("All latency probes failed".to_string())));
         };
+        let ping_http_ms = ping_http_t0.elapsed().as_millis() as u64;
 
         // Prefer OS `ping` ICMP packet loss (true wire-level loss), falling back to HTTP probe loss.
+        let icmp_t0 = Instant::now();
         let (packet_loss_pct, loss_source) = if self.is_cancelled() {
             return Err(TestError::Cancelled);
         } else if let Some(host) = extract_ping_host(&server.host)
@@ -510,6 +524,7 @@ impl SpeedTestRunner {
         } else {
             (http_loss_pct, "http".to_string())
         };
+        let icmp_ms = icmp_t0.elapsed().as_millis() as u64;
 
         {
             let mut st = self.state.lock().unwrap();
@@ -528,10 +543,12 @@ impl SpeedTestRunner {
             st.status = format!("Testing download throughput ({duration_secs}s)...");
         }
 
+        let down_t0 = Instant::now();
         let down_probe = LoadedLatencyProbe::start(server, self.clone(), true);
         let down_res = self.run_download_phase(server, opts);
         let down_latency_ms = down_probe.stop_and_median();
-        let (down_mbps, actual_down_mb) = down_res?;
+        let down_ms = down_t0.elapsed().as_millis() as u64;
+        let (down_mbps, actual_down_mb, down_streams) = down_res?;
         if let Some(ms) = down_latency_ms {
             let mut st = self.state.lock().unwrap();
             st.down_latency_val = format!("{ms:.1}");
@@ -547,10 +564,12 @@ impl SpeedTestRunner {
             st.status = format!("Testing upload throughput ({duration_secs}s)...");
         }
 
+        let up_t0 = Instant::now();
         let up_probe = LoadedLatencyProbe::start(server, self.clone(), false);
         let up_res = self.run_upload_phase(server, opts);
         let up_latency_ms = up_probe.stop_and_median();
-        let (up_mbps, actual_up_mb) = up_res?;
+        let up_ms = up_t0.elapsed().as_millis() as u64;
+        let (up_mbps, actual_up_mb, up_streams) = up_res?;
         if let Some(ms) = up_latency_ms {
             let mut st = self.state.lock().unwrap();
             st.up_latency_val = format!("{ms:.1}");
@@ -569,6 +588,14 @@ impl SpeedTestRunner {
             loss_source: Some(loss_source),
             down_latency_ms,
             up_latency_ms,
+            down_streams: Some(down_streams),
+            up_streams: Some(up_streams),
+            timings: PhaseTimings {
+                ping_http_ms,
+                icmp_ms,
+                down_ms,
+                up_ms,
+            },
         })
     }
 
@@ -576,7 +603,7 @@ impl SpeedTestRunner {
         &self,
         server: &ServerSpec,
         opts: TestOptions,
-    ) -> Result<(f64, f64), TestError> {
+    ) -> Result<(f64, f64, usize), TestError> {
         let duration = Duration::from_secs(opts.duration_secs.clamp(2, 60));
         let max_bytes = opts.max_down_bytes.max(1_000_000);
         let initial_streams = opts.streams.unwrap_or(2).clamp(1, 16);
@@ -703,7 +730,7 @@ impl SpeedTestRunner {
                 return Err(TestError::Cancelled);
             }
             if active_workers.load(Ordering::Relaxed) == 0
-                || wait_t0.elapsed() >= Duration::from_secs(15)
+                || wait_t0.elapsed() >= Duration::from_secs(8)
             {
                 break;
             }
@@ -765,6 +792,7 @@ impl SpeedTestRunner {
         }
 
         stop_flag.store(true, Ordering::Relaxed);
+        let used_streams = handles.len();
         join_with_grace(&active_workers, handles, 350);
 
         if self.is_cancelled() {
@@ -784,14 +812,14 @@ impl SpeedTestRunner {
         let total_secs = phase_t0.elapsed().as_secs_f64().max(0.001);
         let down_mbps = compute_steady_state_mbps(&slices, final_bytes, total_secs);
         let actual_down_mb = final_bytes as f64 / 1_000_000.0;
-        Ok((down_mbps, actual_down_mb))
+        Ok((down_mbps, actual_down_mb, used_streams))
     }
 
     fn run_upload_phase(
         &self,
         server: &ServerSpec,
         opts: TestOptions,
-    ) -> Result<(f64, f64), TestError> {
+    ) -> Result<(f64, f64, usize), TestError> {
         let is_postman = server.up_url.contains("postman-echo.com");
         let duration = Duration::from_secs(opts.duration_secs.clamp(2, 60));
         let max_bytes = if is_postman {
@@ -891,7 +919,7 @@ impl SpeedTestRunner {
                 return Err(TestError::Cancelled);
             }
             if active_workers.load(Ordering::Relaxed) == 0
-                || wait_t0.elapsed() >= Duration::from_secs(15)
+                || wait_t0.elapsed() >= Duration::from_secs(8)
             {
                 break;
             }
@@ -901,7 +929,7 @@ impl SpeedTestRunner {
         let phase_t0 = Instant::now();
         let mut last_tick = phase_t0;
         let mut last_bytes: u64 = 0;
-        let mut slices: Vec<(f64, f64)> = Vec::new();
+        let mut warmup_mark: Option<(f64, u64)> = None;
         let mut scaled = opts.streams.is_some() || is_postman;
 
         loop {
@@ -923,10 +951,19 @@ impl SpeedTestRunner {
             last_tick = now;
             last_bytes = cur_bytes;
 
-            slices.push((elapsed_secs, inst_mbps));
             self.push_live_sample(true, inst_mbps);
 
-            let live_mbps = compute_steady_state_mbps(&slices, cur_bytes, elapsed_secs);
+            if warmup_mark.is_none() && elapsed_secs >= 1.2 {
+                warmup_mark = Some((elapsed_secs, cur_bytes));
+            }
+            let live_mbps = match warmup_mark {
+                Some((wt, wb)) if elapsed_secs - wt >= 0.5 => {
+                    let s_bytes = cur_bytes.saturating_sub(wb);
+                    let s_secs = (elapsed_secs - wt).max(0.001);
+                    (s_bytes as f64 * 8.0) / (s_secs * 1_000_000.0)
+                }
+                _ => (cur_bytes as f64 * 8.0) / (elapsed_secs.max(0.001) * 1_000_000.0),
+            };
             let frac = (elapsed_secs / duration.as_secs_f64()).min(1.0);
             {
                 let mut st = self.state.lock().unwrap();
@@ -962,6 +999,7 @@ impl SpeedTestRunner {
             let mut st = self.state.lock().unwrap();
             st.progress = 0.99;
         }
+        let used_streams = handles.len();
         join_with_grace(&active_workers, handles, 350);
 
         if self.is_cancelled() {
@@ -979,9 +1017,16 @@ impl SpeedTestRunner {
         }
 
         let total_secs = phase_t0.elapsed().as_secs_f64().max(0.001);
-        let up_mbps = compute_steady_state_mbps(&slices, final_bytes, total_secs);
+        let up_mbps = match warmup_mark {
+            Some((wt, wb)) if total_secs - wt >= 1.5 && final_bytes > wb => {
+                let s_bytes = final_bytes - wb;
+                let s_secs = (total_secs - wt).max(0.001);
+                (s_bytes as f64 * 8.0) / (s_secs * 1_000_000.0)
+            }
+            _ => (final_bytes as f64 * 8.0) / (total_secs * 1_000_000.0),
+        };
         let actual_up_mb = final_bytes as f64 / 1_000_000.0;
-        Ok((up_mbps, actual_up_mb))
+        Ok((up_mbps, actual_up_mb, used_streams))
     }
 }
 
@@ -1030,19 +1075,19 @@ pub fn compute_steady_state_mbps(
     }
     let steady: Vec<f64> = slices
         .iter()
-        .filter(|&&(t, m)| t >= 1.2 && m.is_finite() && m > 0.0)
+        .filter(|&&(t, m)| t >= 1.2 && m.is_finite() && m >= 0.0)
         .map(|&(_, m)| m)
         .collect();
     let mut vals = if steady.len() >= 15 {
         steady
     } else {
-        let non_zero: Vec<f64> = slices
+        let all_valid: Vec<f64> = slices
             .iter()
-            .filter(|&&(_, m)| m.is_finite() && m > 0.0)
+            .filter(|&&(_, m)| m.is_finite() && m >= 0.0)
             .map(|&(_, m)| m)
             .collect();
-        if non_zero.len() >= 6 {
-            non_zero
+        if all_valid.len() >= 6 {
+            all_valid
         } else {
             return (total_bytes as f64 * 8.0) / (total_secs.max(0.001) * 1_000_000.0);
         }
@@ -1528,13 +1573,19 @@ fn measure_icmp_loss(host: &str, count: u32) -> Option<f64> {
 
 struct LoadedLatencyProbe {
     stop_flag: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<Vec<f64>>>,
+    done_flag: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<f64>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LoadedLatencyProbe {
     fn start(server: &ServerSpec, runner: SpeedTestRunner, is_download: bool) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
         let stop_bg = stop_flag.clone();
+        let done_bg = done_flag.clone();
+        let samples_bg = samples.clone();
         let ping_url = server.ping_url.clone();
         let provider = server.provider;
         let handle = std::thread::spawn(move || {
@@ -1549,7 +1600,6 @@ impl LoadedLatencyProbe {
                 let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
             }
 
-            let mut samples = Vec::new();
             while !stop_bg.load(Ordering::Relaxed) && !runner.is_cancelled() {
                 let t0 = Instant::now();
                 let req = match provider {
@@ -1560,10 +1610,13 @@ impl LoadedLatencyProbe {
                 if let Ok(resp) = req.call() {
                     let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    samples.push(ms);
-                    let mut sorted = samples.clone();
-                    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    let med = sorted[sorted.len() / 2];
+                    let med = {
+                        let mut guard = samples_bg.lock().unwrap();
+                        guard.push(ms);
+                        let mut sorted = guard.clone();
+                        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        sorted[sorted.len() / 2]
+                    };
                     let mut st = runner.state.lock().unwrap();
                     if is_download {
                         st.down_latency_val = format!("{med:.1}");
@@ -1579,21 +1632,32 @@ impl LoadedLatencyProbe {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            samples
+            done_bg.store(true, Ordering::Relaxed);
         });
         Self {
             stop_flag,
+            done_flag,
+            samples,
             handle: Some(handle),
         }
     }
 
     fn stop_and_median(mut self) -> Option<f64> {
         self.stop_flag.store(true, Ordering::Relaxed);
-        let mut samples = self.handle.take()?.join().ok()?;
-        if samples.is_empty() {
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while !self.done_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if let Some(h) = self.handle.take() {
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+        let mut guard = self.samples.lock().unwrap();
+        if guard.is_empty() {
             return None;
         }
-        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        Some(samples[samples.len() / 2])
+        guard.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        Some(guard[guard.len() / 2])
     }
 }

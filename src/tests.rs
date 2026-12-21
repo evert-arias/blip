@@ -771,6 +771,16 @@ fn test_adaptive_target_streams_and_steady_state_mbps() {
     let short_slices = vec![(0.5, 1.0), (1.0, 2.0)];
     let fallback_mbps = compute_steady_state_mbps(&short_slices, 500_000, 2.0);
     assert!((fallback_mbps - 2.0).abs() < 1e-6, "expected 2.0, got {fallback_mbps}");
+
+    // Zero-byte draining ticks between bursts must NOT be discarded
+    let mut bursty = Vec::new();
+    for i in 0..20 {
+        let t = 1.3 + i as f64 * 0.1;
+        // Alternating 100.0 Mbps and 0.0 Mbps -> true average is 50.0 Mbps
+        bursty.push((t, if i % 2 == 0 { 100.0 } else { 0.0 }));
+    }
+    let bursty_mbps = compute_steady_state_mbps(&bursty, 12_500_000, 3.3);
+    assert!((bursty_mbps - 50.0).abs() < 1e-6, "expected 50.0, got {bursty_mbps}");
 }
 
 #[test]
