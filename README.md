@@ -15,6 +15,7 @@ made with ♥ by picogeeks
 
 > [!NOTE]
 > - **High-speed accuracy:** Versions before **`v0.9.0`** used a single TCP/HTTP stream and could under-report speeds on high-bandwidth links (500 Mbps–1+ Gbps). Upgrade to **`v0.9.0+`** for the adaptive multi-stream engine ([#29](https://github.com/picogeeks/blip/issues/29)).
+> - **Multi-gigabit safety cap:** To avoid burning 10+ GB per run, default presets cap transfers (`500 MB / 1 GB / 2 GB` down, `250 MB / 500 MB / 1 GB` up), which can under-report peak speeds on **2–10+ Gbps** links. Pass `--max-bytes 5000` (up to `10000` MB) or set `"max_bytes"` in `~/.blip/config.json` to raise it — see [How `blip` Measures Speed](#how-blip-measures-speed).
 > - **Active development:** `blip` is actively evolving — if you spot a bug, accuracy discrepancy, or have a feature idea, please [open an issue on GitHub](https://github.com/picogeeks/blip/issues/new).
 
 ![blip interactive TUI demo](assets/demo-tui.gif)
@@ -501,6 +502,7 @@ metadata, and exits non-zero if a check fails.
 
 - **Adaptive Multi-Stream Concurrency:** Each download and upload phase starts with `2` parallel TLS/HTTP streams and evaluates throughput after `0.6s`, scaling up to `4` (15–100 Mbps), `6` (100–500 Mbps), or `8` streams (>500 Mbps)—or keeping `1–2` streams on slow links to avoid self-congestion and timeouts. Override anytime with `--streams N`.
 - **Time-Bounded Steady-State Sampling:** Instead of fixed small payloads (which finish too quickly on gigabit links and too slowly on low-speed links), `blip` runs each phase for a target duration (`4s` / `8s` / `12s`, or `--duration SECS`) bounded by a safety byte ceiling (`--max-bytes`). Aggregate bytes are sampled every `100ms` via lock-free atomic counters.
+- **Safety Byte Cap on Multi-Gigabit Links:** Default presets cap transfers (`500 MB / 1 GB / 2 GB` down, `250 MB / 500 MB / 1 GB` up) so fast connections don't burn 10+ GB in a single test. On **2–10+ Gbps** links, hitting that cap early can slightly under-report peak speed compared to uncapped tools—pass `--max-bytes 5000` (up to `10000` MB) or set `"max_bytes"` in `~/.blip/config.json` to raise the ceiling.
 - **Warmup Exclusion & Trimmed Mean:** TCP/TLS handshake time is excluded (timing starts on the first payload byte). On sustained transfers, the initial `1.2s` TCP slow-start warmup is excluded and the final speed is computed as a **10% trimmed mean** (dropping the top 10% burst spikes and bottom 10% dips), falling back gracefully to active-transfer average on short or ultra-slow runs.
 - **Latency, Jitter, Packet Loss & Bufferbloat:** Idle latency and jitter use 10 HTTP probes; packet loss uses ICMP `ping` (with HTTP probe fallback); loaded latency probes run continuously during download and upload (after warming up their own connection) to capture true bufferbloat under saturation.
 
