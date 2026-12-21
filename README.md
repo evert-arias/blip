@@ -140,7 +140,7 @@ The installer chooses the block logo by default and only falls back to ASCII whe
 | Platform | Architectures | Requirements |
 | :--- | :--- | :--- |
 | **macOS** | `arm64` (Apple Silicon), `x86_64` (Intel) | macOS (native binary) |
-| **Linux** | `aarch64` (`arm64`), `x86_64` | glibc (native binary) |
+| **Linux** | `aarch64` (`arm64`), `x86_64` | Static binary (glibc & musl) |
 | **Windows** | `x86_64` | Windows 10/11 (PowerShell installer / native binary) |
 
 #### Windows (PowerShell)
@@ -160,7 +160,7 @@ irm "https://github.com/picogeeks/blip/releases/download/$env:BLIP_VERSION/insta
 
 > **macOS note:** binaries are ad-hoc signed but not notarized. The installer removes the quarantine attribute automatically. If you downloaded a binary manually and macOS blocks it, run `xattr -d com.apple.quarantine /path/to/blip`.
 >
-> **Not covered:** Windows, 32-bit Linux, and `armv7`. On Alpine/musl or other architectures, build [from source](#from-source).
+> **Not covered:** 32-bit Linux and `armv7`. On other architectures, build [from source](#from-source).
 
 ### Package managers
 
@@ -186,7 +186,7 @@ cargo install --git https://github.com/picogeeks/blip
 
 #### npm *(prebuilt binaries)*
 
-No `postinstall` script — installs the matching native binary for macOS or Linux (glibc) via optional dependencies:
+No `postinstall` script — installs the matching native binary for macOS or Linux via optional dependencies:
 
 ```bash
 npm install -g @picogeeks/blip-speedtest
@@ -617,7 +617,7 @@ Start with `blip --doctor`; it checks the runtime, TLS roots, DNS, endpoint reac
 | `Terminal window too small` | Resize to at least **80×24** characters, or zoom out the terminal font. |
 | Boxes or bars render as `?` or mojibake | Use `blip --no-unicode` / `install.sh --no-unicode`, or set `BLIP_NO_UNICODE=1`. |
 | macOS blocks the binary | Remove the quarantine flag: `xattr -d com.apple.quarantine "$(command -v blip)"`. |
-| `unsupported ... architecture` or musl Linux | Build [from source](#from-source): `cargo install --git https://github.com/picogeeks/blip`. |
+| `unsupported ... architecture` | Build [from source](#from-source): `cargo install --git https://github.com/picogeeks/blip`. |
 | Test fails behind a firewall or proxy | `blip` retries with fallback endpoints; if it still fails, try another network or payload size. |
 | History looks empty | You may be reading a different database; pass the same `--db` path you tested with. |
 

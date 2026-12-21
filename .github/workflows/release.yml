@@ -14,18 +14,22 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
+            wheel_target: x86_64-unknown-linux-gnu
             asset: blip-linux-x86_64
           - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
+            wheel_target: aarch64-unknown-linux-gnu
             asset: blip-linux-aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }},${{ matrix.wheel_target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Verify tag matches Cargo.toml, pyproject.toml, and npm package.json versions
         shell: bash
         run: |
@@ -40,6 +44,9 @@ jobs:
           fi
           echo "BLIP_BUILD_VERSION=${TAG_VER}" >> "$GITHUB_ENV"
       - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --target ${{ matrix.target }}
       - name: Stage asset
         run: |
@@ -54,14 +61,14 @@ jobs:
         if: ${{ !contains(github.ref_name, '-') }}
         uses: PyO3/maturin-action@v1
         with:
-          target: ${{ matrix.target }}
+          target: ${{ matrix.wheel_target }}
           manylinux: auto
           args: --release --out dist-wheels
       - name: Upload wheel
         if: ${{ !contains(github.ref_name, '-') }}
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.target }}
+          name: wheels-${{ matrix.wheel_target }}
           path: dist-wheels/*.whl
 
   build-macos:

@@ -16,7 +16,7 @@ const pkg = PLATFORMS[key];
 if (!pkg) {
   console.error(
     `@picogeeks/blip-speedtest does not ship a prebuilt npm binary for ${key}.\n` +
-      "Supported targets: macOS (arm64, x64) and Linux glibc (x64, arm64).\n" +
+      "Supported targets: macOS (arm64, x64) and Linux (x64, arm64).\n" +
       "Install from source instead: cargo install blip-speedtest"
   );
   process.exit(1);
