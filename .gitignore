@@ -6,3 +6,8 @@ node_modules/
 *.bak
 .DS_Store
 ROLLOUT.md
+benchmarks/results.jsonl
+benchmarks/latest.md
+benchmarks/report.html
+__pycache__/
+*.py[cod]

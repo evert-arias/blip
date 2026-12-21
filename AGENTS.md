@@ -22,6 +22,7 @@
   - `src/cli.rs` — Headless `--cli` (`--simple`, `--csv`, `--json`, `--format`), `--history`, and `--check-update` output
   - `src/tui.rs` — `BlipTuiApp` (`ratatui` + `crossterm` dashboard, modals, and event loop)
   - `src/tests.rs` — Unit tests (`#[cfg(test)]`)
+  - `scripts/benchmark.py` — Cross-platform benchmark & regression harness (`blip` vs `speedtest`, `networkQuality`, `fast`, `librespeed-cli`) with `scripts/README.md`
 - **Non-Blocking UI & Thread Safety:**
   - All network I/O (`fetch_network_meta`, `run_test`, `check_for_update`) must run in background `std::thread::spawn` threads and communicate via `Arc<Mutex<...>>` or `std::sync::mpsc` channels.
   - Guard all shared UI/telemetry state in `SpeedTestRunner` with `Arc<Mutex<RunnerState>>` and cancellation with `Arc<AtomicBool>`.
@@ -171,6 +172,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - Run `cargo test` after any code change and verify zero compiler warnings.
   - Run `cargo build --release` when verifying release artifacts.
   - Smoke-test CLI modes safely using `./target/release/blip --doctor --offline --no-color` and `./target/release/blip --history --json --db /tmp/blip-test.db`.
+  - Benchmark accuracy and system load (CPU %, Peak RAM) against reference CLIs via `python3 scripts/benchmark.py` (outputs in `benchmarks/` are gitignored).
 - **Update Checker & Doctor Tests Must Be Offline:**
   - Unit tests must never hit the network or touch `~/.blip/history.db`, `~/.blip/config.json`, or `~/.blip/update.json`. Always use `tempfile::TempDir` for isolated paths and `--offline` for `run_doctor()`.
 - **Cancellation Guardrail:**
