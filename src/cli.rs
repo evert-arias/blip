@@ -448,7 +448,6 @@ pub fn filter_history_by_server<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub fn run_cli_test(
     size_preset_idx: usize,
     duration_override: Option<u64>,
