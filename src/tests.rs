@@ -959,3 +959,21 @@ fn test_multistream_mock_server_and_cancel() {
     stop_srv.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
 }
+
+#[test]
+fn test_upload_reader_stop_aborts_std_io_copy_immediately() {
+    use crate::engine::{SpeedTestRunner, UploadStreamReader};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::Arc;
+
+    let runner = SpeedTestRunner::new();
+    let total = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(true));
+    let fb = Arc::new(AtomicBool::new(false));
+    let fill = Arc::new(vec![b'0'; 4096]);
+
+    let mut reader = UploadStreamReader::new(100_000, runner, total, stop, fb, fill);
+    // std::io::copy retries ErrorKind::Interrupted forever; verify we exit immediately.
+    let err = std::io::copy(&mut reader, &mut std::io::sink()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+}

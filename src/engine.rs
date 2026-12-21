@@ -1112,7 +1112,7 @@ pub fn parse_cf_ray_colo(header: &str) -> Option<(String, String)> {
     }
 }
 
-struct UploadStreamReader {
+pub(crate) struct UploadStreamReader {
     total: u64,
     sent: u64,
     runner: SpeedTestRunner,
@@ -1123,7 +1123,7 @@ struct UploadStreamReader {
 }
 
 impl UploadStreamReader {
-    fn new(
+    pub(crate) fn new(
         total: u64,
         runner: SpeedTestRunner,
         shared_bytes: Arc<AtomicU64>,
@@ -1147,7 +1147,7 @@ impl Read for UploadStreamReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.runner.is_cancelled() || self.stop_flag.load(Ordering::Relaxed) {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
+                std::io::ErrorKind::ConnectionAborted,
                 "stopped",
             ));
         }
