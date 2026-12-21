@@ -1,0 +1,49 @@
+name: Benchmark (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: 'Number of interleaved rounds'
+        required: false
+        default: '2'
+        type: string
+      tag:
+        description: 'Tag label for the benchmark report'
+        required: false
+        default: 'gh-actions-ubuntu'
+        type: string
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Ookla speedtest CLI
+        run: |
+          curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | sudo bash
+          sudo apt-get install -y speedtest
+
+      - name: Build blip (release)
+        run: cargo build --release
+
+      - name: Run benchmark (blip vs speedtest)
+        run: |
+          python3 scripts/benchmark.py \
+            --rounds "${{ inputs.rounds }}" \
+            --tools blip,speedtest \
+            --tag "${{ inputs.tag }}"
+
+      - name: Publish summary table
+        if: always()
+        run: |
+          if [ -f benchmarks/latest.md ]; then
+            cat benchmarks/latest.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No benchmark report generated." >> "$GITHUB_STEP_SUMMARY"
+          fi
