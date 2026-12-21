@@ -21,7 +21,7 @@ use crate::constants::{
     render_sparkline_live, render_thick_bar, size_preset_for_mb, split_legacy_iface_vpn, to_ascii,
     use_unicode, SIZE_PRESETS, VERSION,
 };
-use crate::engine::{SpeedTestRunner, TestError, TestPhase, TestResult};
+use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase, TestResult};
 use crate::history::{DelayMetrics, HistoryRow, HistoryStore};
 use crate::servers::{
     default_servers_cache_path, filter_servers, load_server_catalog_with_custom, resolve_server,
@@ -64,6 +64,9 @@ pub struct BlipTuiApp {
     selected_idx: usize,
     scroll_offset: usize,
     size_idx: usize,
+    duration_override: Option<u64>,
+    streams_override: Option<usize>,
+    max_bytes_override: Option<u64>,
     privacy: bool,
     no_color: bool,
     theme: String,
@@ -91,6 +94,9 @@ impl BlipTuiApp {
     pub fn new(
         db_path: PathBuf,
         size_idx: usize,
+        duration_override: Option<u64>,
+        streams_override: Option<usize>,
+        max_bytes_override: Option<u64>,
         privacy: bool,
         no_color: bool,
         theme: String,
@@ -189,6 +195,9 @@ impl BlipTuiApp {
             selected_idx: 0,
             scroll_offset: 0,
             size_idx,
+            duration_override,
+            streams_override,
+            max_bytes_override,
             privacy,
             no_color,
             theme,
@@ -244,16 +253,24 @@ impl BlipTuiApp {
             st.live_up_samples.clear();
         }
         let preset = SIZE_PRESETS[self.size_idx];
+        let opts = TestOptions {
+            duration_secs: self.duration_override.unwrap_or(preset.duration_secs),
+            streams: self.streams_override,
+            max_down_bytes: self
+                .max_bytes_override
+                .map(|mb| mb * 1_000_000)
+                .unwrap_or(preset.down_bytes),
+            max_up_bytes: self
+                .max_bytes_override
+                .map(|mb| mb * 1_000_000)
+                .unwrap_or(preset.up_bytes),
+        };
         let worker_runner = self.runner.clone();
         let server_clone = self.server.clone();
         let (tx, rx) = mpsc::channel();
         self.test_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = worker_runner.run_test_with_server(
-                &server_clone,
-                preset.down_bytes,
-                preset.up_bytes,
-            );
+            let res = worker_runner.run_test_with_options(&server_clone, opts);
             let _ = tx.send(res);
         });
     }
@@ -489,17 +506,11 @@ impl BlipTuiApp {
             KeyCode::Char('s' | 'S') => {
                 if !self.testing {
                     self.size_idx = (self.size_idx + 1) % SIZE_PRESETS.len();
+                    self.duration_override = None;
                     let p = SIZE_PRESETS[self.size_idx];
-                    let _ = self
-                        .store
-                        .set_pref("size", &(p.down_bytes / 1_000_000).to_string());
+                    let _ = self.store.set_pref("size", &p.compat_mb.to_string());
                     if let Ok(mut st) = self.runner.state.lock() {
-                        st.status = to_ascii(&format!(
-                            "Test payload set to {} ({} MB ↓ / {} MB ↑)",
-                            p.label,
-                            p.down_bytes / 1_000_000,
-                            p.up_bytes / 1_000_000
-                        ));
+                        st.status = to_ascii(&format!("Test duration set to {}", p.label));
                     }
                 }
             }
@@ -944,15 +955,19 @@ impl BlipTuiApp {
                 ])),
                 Rect::new(meta_x, area.y + 3, meta_max_w, 1),
             );
+            let dur_label = match self.duration_override {
+                Some(d) => format!("{d}s / phase"),
+                None => preset.label.to_string(),
+            };
+            let streams_label = match self.streams_override {
+                Some(n) => format!("{n} streams"),
+                None => "auto".to_string(),
+            };
             f.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled("Payload  : ", Style::default().fg(colors.muted)),
+                    Span::styled("Duration : ", Style::default().fg(colors.muted)),
                     Span::styled(
-                        to_ascii(&format!(
-                            "{} MB ↓ / {} MB ↑",
-                            preset.down_bytes / 1_000_000,
-                            preset.up_bytes / 1_000_000
-                        )),
+                        to_ascii(&format!("{dur_label} ({streams_label})")),
                         Style::default().fg(colors.white),
                     ),
                 ])),
@@ -1410,6 +1425,10 @@ impl BlipTuiApp {
             (0.0, 0.0, 0.0)
         };
 
+        let phase_tag = match self.duration_override {
+            Some(d) => format!("{d}s"),
+            None => preset.short_label.to_string(),
+        };
         let cards = [
             (
                 "LATENCY",
@@ -1421,7 +1440,7 @@ impl BlipTuiApp {
                 true,
             ),
             (
-                &format!("DOWNLOAD ({} MB)", preset.down_bytes / 1_000_000),
+                &format!("DOWNLOAD ({phase_tag})"),
                 &st.down_val,
                 "Mbps",
                 colors.down,
@@ -1430,7 +1449,7 @@ impl BlipTuiApp {
                 false,
             ),
             (
-                &format!("UPLOAD ({} MB)", preset.up_bytes / 1_000_000),
+                &format!("UPLOAD ({phase_tag})"),
                 &st.up_val,
                 "Mbps",
                 colors.up,
@@ -2558,6 +2577,9 @@ impl BlipTuiApp {
 pub fn run_tui(
     db_path: PathBuf,
     size_idx: usize,
+    duration_override: Option<u64>,
+    streams_override: Option<usize>,
+    max_bytes_override: Option<u64>,
     privacy: bool,
     no_color: bool,
     theme: String,
@@ -2569,6 +2591,9 @@ pub fn run_tui(
     let mut app = BlipTuiApp::new(
         db_path,
         size_idx,
+        duration_override,
+        streams_override,
+        max_bytes_override,
         privacy,
         no_color,
         theme,

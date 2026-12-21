@@ -57,6 +57,9 @@ fn main() {
 
     let overrides = CliOverrides {
         size: args.size,
+        duration: args.duration,
+        streams: args.streams.map(|v| v as usize),
+        max_bytes: args.max_bytes,
         db: args.db.clone(),
         privacy: if args.privacy {
             Some(true)
@@ -171,6 +174,9 @@ fn main() {
         let format = resolve_cli_format(&args);
         let code = run_cli_test(
             preset_idx,
+            settings.duration,
+            settings.streams,
+            settings.max_bytes,
             settings.privacy,
             !args.no_save,
             &settings.db,
@@ -204,6 +210,9 @@ fn main() {
     match run_tui(
         settings.db,
         preset_idx,
+        settings.duration,
+        settings.streams,
+        settings.max_bytes,
         settings.privacy,
         settings.no_color,
         settings.theme,

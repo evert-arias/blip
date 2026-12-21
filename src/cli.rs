@@ -11,7 +11,7 @@ use crate::constants::{
     build_logo_lines, format_edge_node, render_thick_bar, split_legacy_iface_vpn, to_ascii,
     SIZE_PRESETS, VERSION,
 };
-use crate::engine::{SpeedTestRunner, TestError, TestPhase};
+use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase};
 use crate::history::{DelayMetrics, HistoryStore};
 use crate::servers::{filter_servers, normalize_country_input, ServerSpec};
 use crate::theme::{get_theme, THEME_ORDER};
@@ -93,8 +93,17 @@ pub struct CliArgs {
     #[arg(long = "history", num_args = 0..=1, default_missing_value = "20", value_name = "N", help = "Print saved test history from SQLite to stdout (default: 20 runs, 0 for all)")]
     pub history: Option<usize>,
 
-    #[arg(short = 's', long = "size", value_parser = clap::value_parser!(u32).range(25..=100), help = "Download payload size preset in MB: 25, 50 (default), or 100")]
+    #[arg(short = 's', long = "size", value_parser = clap::value_parser!(u32).range(25..=100), help = "Test preset (legacy MB alias): 25 (Quick 4s), 50 (Standard 8s, default), or 100 (Extended 12s)")]
     pub size: Option<u32>,
+
+    #[arg(long = "duration", value_parser = clap::value_parser!(u64).range(2..=60), value_name = "SECS", help = "Target duration per transfer phase in seconds (2-60, overrides preset)")]
+    pub duration: Option<u64>,
+
+    #[arg(long = "streams", value_parser = clap::value_parser!(u16).range(1..=16), value_name = "N", help = "Parallel TCP streams per phase (1-16; default: adaptive auto)")]
+    pub streams: Option<u16>,
+
+    #[arg(long = "max-bytes", value_parser = clap::value_parser!(u64).range(10..=10000), value_name = "MB", help = "Maximum transfer ceiling per phase in MB (safety cap)")]
+    pub max_bytes: Option<u64>,
 
     #[arg(
         short = 'p',
@@ -439,8 +448,12 @@ pub fn filter_history_by_server<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn run_cli_test(
     size_preset_idx: usize,
+    duration_override: Option<u64>,
+    streams_override: Option<usize>,
+    max_bytes_override: Option<u64>,
     privacy: bool,
     save_history: bool,
     db_path: &Path,
@@ -458,6 +471,16 @@ pub fn run_cli_test(
     let mut out = CliPrinter::new(use_color, is_tty, theme);
 
     let preset = SIZE_PRESETS[size_preset_idx];
+    let opts = TestOptions {
+        duration_secs: duration_override.unwrap_or(preset.duration_secs),
+        streams: streams_override,
+        max_down_bytes: max_bytes_override
+            .map(|mb| mb * 1_000_000)
+            .unwrap_or(preset.down_bytes),
+        max_up_bytes: max_bytes_override
+            .map(|mb| mb * 1_000_000)
+            .unwrap_or(preset.up_bytes),
+    };
     let runner = SpeedTestRunner::new();
 
     if is_pretty {
@@ -474,14 +497,16 @@ pub fn run_cli_test(
                 out.style("🔒 PRIVACY MODE ACTIVE (PII redacted)", &["warn", "bold"])
             );
         }
+        let streams_desc = match opts.streams {
+            Some(n) => format!("{n} streams"),
+            None => "auto streams".to_string(),
+        };
         println!(
             "{}",
             out.style(
                 &format!(
-                    "   Payload: {} ({} MB ↓ / {} MB ↑)",
-                    preset.label,
-                    preset.down_bytes / 1_000_000,
-                    preset.up_bytes / 1_000_000
+                    "   Mode: {} ({}s/phase, {streams_desc})",
+                    preset.label, opts.duration_secs
                 ),
                 &["muted"],
             )
@@ -539,11 +564,7 @@ pub fn run_cli_test(
     let worker_runner = runner.clone();
     let server_clone = server.clone();
     std::thread::spawn(move || {
-        let res = worker_runner.run_test_with_server(
-            &server_clone,
-            preset.down_bytes,
-            preset.up_bytes,
-        );
+        let res = worker_runner.run_test_with_options(&server_clone, opts);
         let _ = tx.send(res);
     });
 
