@@ -13,6 +13,9 @@ made with ♥ by picogeeks
 
 [![CI](https://github.com/picogeeks/blip/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/picogeeks/blip/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/picogeeks/blip?color=00afff&label=release)](https://github.com/picogeeks/blip/releases/latest) [![crates.io](https://img.shields.io/crates/v/blip-speedtest?color=00d787&label=crates.io)](https://crates.io/crates/blip-speedtest) [![PyPI](https://img.shields.io/pypi/v/blip-speedtest?color=af87ff&label=PyPI)](https://pypi.org/project/blip-speedtest/) [![npm](https://img.shields.io/npm/v/%40picogeeks%2Fblip-speedtest?color=ffaf00&label=npm)](https://www.npmjs.com/package/@picogeeks/blip-speedtest) [![MIT license](https://img.shields.io/badge/license-MIT-00d787)](https://github.com/picogeeks/blip/blob/main/LICENSE) ![macOS, Linux, and Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-00afff) ![Rust](https://img.shields.io/badge/rust-2021-af87ff)
 
+> [!NOTE]
+> **Accuracy on high-speed connections:** Released versions (`<= v0.8.2`) currently run over a single TCP/HTTP stream, which can under-report speeds on high-bandwidth links (e.g., 500 Mbps–1+ Gbps, especially with higher latency). Adaptive multi-stream support and accuracy benchmarking are actively in progress in [#29](https://github.com/picogeeks/blip/issues/29).
+
 ![blip interactive TUI demo](assets/demo-tui.gif)
 
 ## Quick Start
