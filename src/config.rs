@@ -7,8 +7,11 @@ use crate::theme::{normalize_theme_name, THEME_ORDER};
 
 pub const CONFIG_ENV: &str = "BLIP_CONFIG";
 pub const THEME_ENV: &str = "BLIP_THEME";
-pub const CONFIG_KEYS: [&str; 10] = [
+pub const CONFIG_KEYS: [&str; 13] = [
     "size",
+    "duration",
+    "streams",
+    "max_bytes",
     "privacy",
     "color",
     "unicode",
@@ -36,6 +39,9 @@ pub struct CustomServerEntry {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigData {
     pub size: Option<u32>,
+    pub duration: Option<u64>,
+    pub streams: Option<usize>,
+    pub max_bytes: Option<u64>,
     pub privacy: Option<bool>,
     pub color: Option<bool>,
     pub unicode: Option<bool>,
@@ -50,6 +56,9 @@ pub struct ConfigData {
 #[derive(Debug, Clone)]
 pub struct ResolvedSettings {
     pub size: u32,
+    pub duration: Option<u64>,
+    pub streams: Option<usize>,
+    pub max_bytes: Option<u64>,
     pub db: PathBuf,
     pub privacy: bool,
     pub no_color: bool,
@@ -62,6 +71,9 @@ pub struct ResolvedSettings {
 #[derive(Debug, Clone, Default)]
 pub struct CliOverrides {
     pub size: Option<u32>,
+    pub duration: Option<u64>,
+    pub streams: Option<usize>,
+    pub max_bytes: Option<u64>,
     pub db: Option<PathBuf>,
     pub privacy: Option<bool>,
     pub no_color: Option<bool>,
@@ -155,6 +167,41 @@ pub fn load_config(path: Option<&Path>) -> (ConfigData, Vec<String>) {
                     }
                 } else {
                     issues.push("size must be 25, 50, or 100".to_string());
+                }
+            }
+            "duration" => {
+                if let Some(n) = value.as_u64() {
+                    if (2..=60).contains(&n) {
+                        settings.duration = Some(n);
+                    } else {
+                        issues.push("duration must be an integer between 2 and 60".to_string());
+                    }
+                } else {
+                    issues.push("duration must be an integer between 2 and 60".to_string());
+                }
+            }
+            "streams" => {
+                if let Some(n) = value.as_u64() {
+                    if (1..=16).contains(&n) {
+                        settings.streams = Some(n as usize);
+                    } else {
+                        issues.push("streams must be an integer between 1 and 16".to_string());
+                    }
+                } else if value.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("auto")) {
+                    settings.streams = None;
+                } else {
+                    issues.push("streams must be 'auto' or an integer between 1 and 16".to_string());
+                }
+            }
+            "max_bytes" => {
+                if let Some(n) = value.as_u64() {
+                    if (10..=10_000).contains(&n) {
+                        settings.max_bytes = Some(n);
+                    } else {
+                        issues.push("max_bytes (MB) must be between 10 and 10000".to_string());
+                    }
+                } else {
+                    issues.push("max_bytes (MB) must be an integer between 10 and 10000".to_string());
                 }
             }
             "privacy" => match value.as_bool() {
@@ -265,6 +312,18 @@ pub fn resolve_settings(cli: &CliOverrides, config: &ConfigData) -> ResolvedSett
     };
 
     let size = cli.size.or(config.size).unwrap_or(50);
+    let duration = cli
+        .duration
+        .or_else(|| env_u64("BLIP_DURATION", 2, 60))
+        .or(config.duration);
+    let streams = cli
+        .streams
+        .or_else(|| env_u64("BLIP_STREAMS", 1, 16).map(|v| v as usize))
+        .or(config.streams);
+    let max_bytes = cli
+        .max_bytes
+        .or_else(|| env_u64("BLIP_MAX_BYTES", 10, 10_000))
+        .or(config.max_bytes);
     let db = cli
         .db
         .clone()
@@ -280,6 +339,9 @@ pub fn resolve_settings(cli: &CliOverrides, config: &ConfigData) -> ResolvedSett
 
     ResolvedSettings {
         size,
+        duration,
+        streams,
+        max_bytes,
         db,
         privacy,
         no_color,
@@ -288,6 +350,13 @@ pub fn resolve_settings(cli: &CliOverrides, config: &ConfigData) -> ResolvedSett
         server,
         country,
     }
+}
+
+fn env_u64(key: &str, min: u64, max: u64) -> Option<u64> {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| (min..=max).contains(&v))
 }
 
 pub fn env_truthy(key: &str) -> bool {

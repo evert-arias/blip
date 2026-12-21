@@ -22,6 +22,7 @@
   - `src/cli.rs` — Headless `--cli` (`--simple`, `--csv`, `--json`, `--format`), `--history`, and `--check-update` output
   - `src/tui.rs` — `BlipTuiApp` (`ratatui` + `crossterm` dashboard, modals, and event loop)
   - `src/tests.rs` — Unit tests (`#[cfg(test)]`)
+  - `scripts/benchmark.py` — Cross-platform benchmark & regression harness (`blip` vs `speedtest`, `networkQuality`, `fast`, `librespeed-cli`) with `scripts/README.md`
 - **Non-Blocking UI & Thread Safety:**
   - All network I/O (`fetch_network_meta`, `run_test`, `check_for_update`) must run in background `std::thread::spawn` threads and communicate via `Arc<Mutex<...>>` or `std::sync::mpsc` channels.
   - Guard all shared UI/telemetry state in `SpeedTestRunner` with `Arc<Mutex<RunnerState>>` and cancellation with `Arc<AtomicBool>`.
@@ -73,14 +74,14 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
    - Compact fallback for tiny terminals (`width < 42 || height < 9` or `height < 3`).
 2. **Header (6 rows):**
    - Left: 5-row logo + row 6 signature.
-   - Center: Optional `🔒 PRIVACY MODE ACTIVE` banner or `v{VERSION} • 🎨 {theme}`, subtitle, `Interface`, `VPN`, `Payload`.
+   - Center: Optional `🔒 PRIVACY MODE ACTIVE` banner or `v{VERSION} • 🎨 {theme}`, subtitle, `Interface`, `VPN`, `Duration`.
    - Right (when `width >= 94`): 5-line `SPEED TRENDS` box showing `btop`-style 2-samples-per-cell braille sparklines (`↓`/`↑` in Speed mode, `P`/`J` in `[T]` Latency & Jitter mode, and `LIVE TRENDS` while testing), max peaks, `BOLD | REVERSED` cell highlight, and a `▲` cursor synced to `selected_idx`.
 3. **Two-Column Profile Split (`h=6`):**
    - Left (`CONNECTION PROFILE`, `white` border): `ISP` (with ASN), `Location`, `Interface` + `LAN` IP, `VPN`.
    - Right (`EDGE & ROUTE`, `accent` border): `Node` (`IATA (City, CC)`), `Server`, `Protocol` (`HTTP/1.1 • TLS 1.3`), `Public IP`.
    - **Rule:** Never display `"None"` or `"N/A"` for `VPN` when inactive — leave the value blank.
 4. **Metric Cards (`h=4`):**
-   - Three equal-width cards: `LATENCY` (`warn`), `DOWNLOAD (XX MB)` (`down`), `UPLOAD (XX MB)` (`up`).
+   - Three equal-width cards: `LATENCY` (`warn`), `DOWNLOAD (Xs)` (`down`), `UPLOAD (Xs)` (`up`).
    - During testing, prefix the active phase's card title with `▸ ` and bold its border.
 5. **Progress Bar & Status:**
    - Sub-character precision horizontal bar using eighth-blocks (`H_EIGHTHS`) + `░` track via `render_thick_bar()`.
@@ -99,15 +100,14 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
 ## 4. Network Engine & Data Schema
 
 ### Speed Test Pipeline
-- **Payload Presets (`SIZE_PRESETS`):**
-  1. `25 MB`: 25 MB download / 10 MB upload
-  2. `50 MB` (Default): 50 MB download / 20 MB upload
-  3. `100 MB`: 100 MB download / 25 MB upload
+- **Duration Presets (`SIZE_PRESETS`):**
+  1. `Quick (4s)`: 4s/phase (safety cap 500 MB down / 250 MB up; legacy `--size 25`)
+  2. `Standard (8s)` (Default): 8s/phase (safety cap 1,000 MB down / 500 MB up; legacy `--size 50`)
+  3. `Extended (12s)`: 12s/phase (safety cap 2,000 MB down / 1,000 MB up; legacy `--size 100`)
 - **Primary Target (`speed.cloudflare.com`):**
-  - Metadata: `GET /meta` (extracts `asn`, `asOrganization`, `city`, `region`, `country`, `clientIp`, `colo`).
-  - Latency: Warmup `GET /__down?bytes=0`, followed by 4 timed requests; record median RTT in ms.
-  - Download: Stream `GET /__down?bytes={down_bytes}` in 64 KB chunks with live Mbps updates.
-  - Upload: Stream `POST /__up` (`application/octet-stream`) via `UploadStreamReader` in up to 128 KB chunks with live Mbps updates.
+  - Metadata: `GET /meta` (extracts `asn`, `asOrganization`, `city`, `region`, `country`, `clientIp`, `colo`). Also parses `cf-ray` response headers during tests to keep `colo_code` exact.
+  - Latency: Warmup `GET /__down?bytes=0`, followed by 10 timed requests + ICMP packet loss (`measure_icmp_loss`, HTTP fallback); record median RTT, jitter, and loss.
+  - Download & Upload: Adaptive multi-stream (`2 -> 4 -> 6 -> 8` streams at `t = 0.6s`, or fixed `--streams N`) time-bounded transfers in 256 KB chunks with `Arc<AtomicU64>` 100 ms sampling, 1.2s warmup exclusion, and 10% trimmed-mean calculation.
 - **Automatic Fallback (on HTTP 403 / WAF block):**
   - Metadata via `ipinfo.io/json`; ping and ranged download via `nbg1-speed.hetzner.com/100MB.bin`; upload via `postman-echo.com/post`.
 
@@ -132,7 +132,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
 - Passive CLI notices read cache only (`network = false`) and write to `stderr` so `--json` stays clean.
 
 ### Configuration (`~/.blip/config.json`)
-- Optional defaults: `size`, `privacy`, `color`, `unicode`, `db`, `update_interval`, `theme`, `server`, `country`, `servers`. `BLIP_CONFIG` overrides the path.
+- Optional defaults: `size`, `duration`, `streams`, `max_bytes`, `privacy`, `color`, `unicode`, `db`, `update_interval`, `theme`, `server`, `country`, `servers`. `BLIP_CONFIG` overrides the path.
 - Precedence: **CLI flag > environment variable > config file > built-in default** (`resolve_settings()`).
 - `load_config()` must never panic/error out: unknown or invalid keys are returned as issues, printed on `stderr` by `main()`, and skipped. The same issues feed `--doctor`.
 - Tests must never read the live config; pass an explicit temp path.
@@ -153,7 +153,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - Edge Node → `░░░ (░░░░░░░░░░)`
 - **Keybindings:**
   - `R`: Start speed test (ignored if already running)
-  - `S`: Cycle payload size (`25 MB` → `50 MB` → `100 MB`)
+  - `S`: Cycle duration preset (`Quick (4s)` → `Standard (8s)` → `Extended (12s)`)
   - `Enter`: Open run details modal (`Esc`, `Enter`, `Q`, `C` to close)
   - `↑` / `↓`: Browse history rows (`←` / `→` also step runs inside modal)
   - `Esc`: Cancel a running test (`SpeedTestRunner::cancel()`); also closes modals
@@ -172,6 +172,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - Run `cargo test` after any code change and verify zero compiler warnings.
   - Run `cargo build --release` when verifying release artifacts.
   - Smoke-test CLI modes safely using `./target/release/blip --doctor --offline --no-color` and `./target/release/blip --history --json --db /tmp/blip-test.db`.
+  - Benchmark accuracy and system load (CPU %, Peak RAM) against reference CLIs via `python3 scripts/benchmark.py` (outputs in `benchmarks/` are gitignored).
 - **Update Checker & Doctor Tests Must Be Offline:**
   - Unit tests must never hit the network or touch `~/.blip/history.db`, `~/.blip/config.json`, or `~/.blip/update.json`. Always use `tempfile::TempDir` for isolated paths and `--offline` for `run_doctor()`.
 - **Cancellation Guardrail:**

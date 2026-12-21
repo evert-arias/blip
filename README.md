@@ -14,7 +14,8 @@ made with ♥ by picogeeks
 [![CI](https://github.com/picogeeks/blip/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/picogeeks/blip/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/picogeeks/blip?color=00afff&label=release)](https://github.com/picogeeks/blip/releases/latest) [![crates.io](https://img.shields.io/crates/v/blip-speedtest?color=00d787&label=crates.io)](https://crates.io/crates/blip-speedtest) [![PyPI](https://img.shields.io/pypi/v/blip-speedtest?color=af87ff&label=PyPI)](https://pypi.org/project/blip-speedtest/) [![npm](https://img.shields.io/npm/v/%40picogeeks%2Fblip-speedtest?color=ffaf00&label=npm)](https://www.npmjs.com/package/@picogeeks/blip-speedtest) [![MIT license](https://img.shields.io/badge/license-MIT-00d787)](https://github.com/picogeeks/blip/blob/main/LICENSE) ![macOS, Linux, and Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-00afff) ![Rust](https://img.shields.io/badge/rust-2021-af87ff)
 
 > [!NOTE]
-> **Accuracy on high-speed connections:** Released versions (`<= v0.8.2`) currently run over a single TCP/HTTP stream, which can under-report speeds on high-bandwidth links (e.g., 500 Mbps–1+ Gbps, especially with higher latency). Adaptive multi-stream support and accuracy benchmarking are actively in progress in [#29](https://github.com/picogeeks/blip/issues/29).
+> - **High-speed accuracy:** Versions before **`v0.9.0`** used a single TCP/HTTP stream and could under-report speeds on high-bandwidth links (500 Mbps–1+ Gbps). Upgrade to **`v0.9.0+`** for the adaptive multi-stream engine ([#29](https://github.com/picogeeks/blip/issues/29)).
+> - **Active development:** `blip` is actively evolving — if you spot a bug, accuracy discrepancy, or have a feature idea, please [open an issue on GitHub](https://github.com/picogeeks/blip/issues/new).
 
 ![blip interactive TUI demo](assets/demo-tui.gif)
 
@@ -438,7 +439,7 @@ metadata, and exits non-zero if a check fails.
 | Key | Action |
 | :--- | :--- |
 | `R` | Start a new speed test; remind about this release on next launch in the update popup |
-| `S` | Cycle payload preset (`25 MB` → `50 MB` → `100 MB`) |
+| `S` | Cycle duration preset (`Quick (4s)` → `Standard (8s)` → `Extended (12s)`) |
 | `↑` / `↓` | Browse test history rows |
 | `Enter` | Open run details modal (`Esc`, `Enter`, `Q`, or `C` to close; `←`/`→` or `↑`/`↓` to step runs) |
 | `Esc` | Cancel a running test (also closes a modal) |
@@ -467,7 +468,10 @@ metadata, and exits non-zero if a check fails.
 | `--json` | `false` | Output the CLI test result as JSON (implies `--cli`) |
 | `--format FMT` | `pretty` | Output format for CLI mode (`pretty`, `simple`, `json`, or `csv`) |
 | `--history [N]` | `20` | Print saved test history from SQLite to `stdout` (`0` for all runs) |
-| `-s`, `--size {25,50,100}` | `50` | Download payload preset in MB (`25`, `50`, or `100`) |
+| `-s`, `--size {25,50,100}` | `50` | Test preset (legacy MB alias: `25` = Quick 4s, `50` = Standard 8s, `100` = Extended 12s) |
+| `--duration SECS` | preset | Target duration per transfer phase in seconds (`2`–`60`) |
+| `--streams N` | `auto` | Parallel TCP streams per phase (`1`–`16`; default: adaptive auto) |
+| `--max-bytes MB` | preset | Maximum transfer ceiling per phase in MB (`10`–`10000`) |
 | `-p`, `--privacy` | `false` | Enable Privacy Mode (redact ISP, location, IPs, device, VPN, edge) |
 | `--no-privacy` | — | Disable Privacy Mode even when the config file enables it |
 | `--no-save` | `false` | Do not save the CLI test result to SQLite history (CLI mode only) |
@@ -481,13 +485,24 @@ metadata, and exits non-zero if a check fails.
 | `--install-desktop` | `false` | Install a Linux `.desktop` launcher (`~/.local/share/applications/blip.desktop`) and exit |
 | `--uninstall-desktop` | `false` | Remove the Linux `.desktop` launcher and exit |
 
-### Payload presets
+### Duration presets
 
-| Preset | Download payload | Upload payload |
-| :--- | :---: | :---: |
-| `25 MB` | 25 MB | 10 MB |
-| `50 MB` *(default)* | 50 MB | 20 MB |
-| `100 MB` | 100 MB | 25 MB |
+| Preset | Duration / phase | Legacy `--size` alias | Safety byte ceiling (↓ / ↑) |
+| :--- | :---: | :---: | :---: |
+| `Quick (4s)` | 4 s | `25` | 500 MB / 250 MB |
+| `Standard (8s)` *(default)* | 8 s | `50` | 1,000 MB / 500 MB |
+| `Extended (12s)` | 12 s | `100` | 2,000 MB / 1,000 MB |
+
+---
+
+## How `blip` Measures Speed
+
+`blip` is designed to measure real-world sustained link throughput accurately across everything from slow cellular/DSL connections (<3 Mbps) to multi-gigabit fiber (1–10 Gbps+):
+
+- **Adaptive Multi-Stream Concurrency:** Each download and upload phase starts with `2` parallel TLS/HTTP streams and evaluates throughput after `0.6s`, scaling up to `4` (15–100 Mbps), `6` (100–500 Mbps), or `8` streams (>500 Mbps)—or keeping `1–2` streams on slow links to avoid self-congestion and timeouts. Override anytime with `--streams N`.
+- **Time-Bounded Steady-State Sampling:** Instead of fixed small payloads (which finish too quickly on gigabit links and too slowly on low-speed links), `blip` runs each phase for a target duration (`4s` / `8s` / `12s`, or `--duration SECS`) bounded by a safety byte ceiling (`--max-bytes`). Aggregate bytes are sampled every `100ms` via lock-free atomic counters.
+- **Warmup Exclusion & Trimmed Mean:** TCP/TLS handshake time is excluded (timing starts on the first payload byte). On sustained transfers, the initial `1.2s` TCP slow-start warmup is excluded and the final speed is computed as a **10% trimmed mean** (dropping the top 10% burst spikes and bottom 10% dips), falling back gracefully to active-transfer average on short or ultra-slow runs.
+- **Latency, Jitter, Packet Loss & Bufferbloat:** Idle latency and jitter use 10 HTTP probes; packet loss uses ICMP `ping` (with HTTP probe fallback); loaded latency probes run continuously during download and upload (after warming up their own connection) to capture true bufferbloat under saturation.
 
 ---
 
@@ -603,7 +618,7 @@ Optional defaults live in `~/.blip/config.json` (override the path with `BLIP_CO
 ```
 
 - Precedence is **CLI flag > environment variable > config file > saved TUI preferences > terminal auto-detection > built-in default**.
-- `size` must be `25`, `50`, or `100`; `update_interval` accepts seconds or `30s`/`15m`/`24h`/`7d`; `theme` must be one of the built-in theme names (also overridable with `BLIP_THEME`).
+- `size` must be `25`, `50`, or `100`; `duration` must be `2`–`60` (seconds); `streams` must be `"auto"` or `1`–`16`; `max_bytes` must be `10`–`10000` (MB); `update_interval` accepts seconds or `30s`/`15m`/`24h`/`7d`; `theme` must be one of the built-in theme names (also overridable with `BLIP_THEME`).
 - Unknown or invalid keys are reported on stderr and ignored, so a bad config never stops `blip` from running.
 - Omitting `unicode` lets `blip` auto-detect (`TERM=dumb` → ASCII). Set `unicode` to `true`/`false` to force a mode. `BLIP_NO_UNICODE=1` also forces ASCII.
 - `--no-privacy`, `--color`, and `--unicode` override config values for a single run.

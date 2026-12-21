@@ -157,25 +157,37 @@ pub fn terminal_supports_unicode() -> bool {
 #[derive(Debug, Clone, Copy)]
 pub struct SizePreset {
     pub label: &'static str,
+    pub short_label: &'static str,
+    pub duration_secs: u64,
     pub down_bytes: u64,
     pub up_bytes: u64,
+    pub compat_mb: u32,
 }
 
 pub const SIZE_PRESETS: [SizePreset; 3] = [
     SizePreset {
-        label: "25 MB",
-        down_bytes: 25_000_000,
-        up_bytes: 10_000_000,
+        label: "Quick (4s)",
+        short_label: "4s",
+        duration_secs: 4,
+        down_bytes: 500_000_000,
+        up_bytes: 250_000_000,
+        compat_mb: 25,
     },
     SizePreset {
-        label: "50 MB",
-        down_bytes: 50_000_000,
-        up_bytes: 20_000_000,
+        label: "Standard (8s)",
+        short_label: "8s",
+        duration_secs: 8,
+        down_bytes: 1_000_000_000,
+        up_bytes: 500_000_000,
+        compat_mb: 50,
     },
     SizePreset {
-        label: "100 MB",
-        down_bytes: 100_000_000,
-        up_bytes: 25_000_000,
+        label: "Extended (12s)",
+        short_label: "12s",
+        duration_secs: 12,
+        down_bytes: 2_000_000_000,
+        up_bytes: 1_000_000_000,
+        compat_mb: 100,
     },
 ];
 

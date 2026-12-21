@@ -736,3 +736,244 @@ fn test_to_ascii_translates_theme_and_star() {
     set_unicode(true);
     assert_eq!(out, "[THEME] * [LOCK] <3");
 }
+
+#[test]
+fn test_adaptive_target_streams_and_steady_state_mbps() {
+    use crate::engine::{adaptive_target_streams, compute_steady_state_mbps};
+
+    assert_eq!(adaptive_target_streams(1.5), 2);
+    assert_eq!(adaptive_target_streams(10.0), 2);
+    assert_eq!(adaptive_target_streams(20.0), 4);
+    assert_eq!(adaptive_target_streams(150.0), 6);
+    assert_eq!(adaptive_target_streams(750.0), 8);
+
+    // Zero bytes always returns 0.0
+    assert_eq!(compute_steady_state_mbps(&[], 0, 5.0), 0.0);
+
+    // Warmup (<1.2s) + outlier spike/dip are trimmed out of steady-state mean
+    let mut slices = vec![
+        (0.2, 50.0),
+        (0.5, 150.0),
+        (0.9, 400.0),
+        (1.1, 600.0),
+    ];
+    // 20 steady-state slices: 18 at 900.0 Mbps, 1 low outlier (100.0), 1 high outlier (1800.0)
+    slices.push((1.3, 100.0));
+    for i in 0..18 {
+        slices.push((1.4 + i as f64 * 0.1, 900.0));
+    }
+    slices.push((3.5, 1800.0));
+
+    let mbps = compute_steady_state_mbps(&slices, 300_000_000, 3.6);
+    assert!((mbps - 900.0).abs() < 1e-6, "expected 900.0, got {mbps}");
+
+    // Short/ultra-slow fallback when < 6 slices exist
+    let short_slices = vec![(0.5, 1.0), (1.0, 2.0)];
+    let fallback_mbps = compute_steady_state_mbps(&short_slices, 500_000, 2.0);
+    assert!((fallback_mbps - 2.0).abs() < 1e-6, "expected 2.0, got {fallback_mbps}");
+
+    // Zero-byte draining ticks between bursts must NOT be discarded
+    let mut bursty = Vec::new();
+    for i in 0..20 {
+        let t = 1.3 + i as f64 * 0.1;
+        // Alternating 100.0 Mbps and 0.0 Mbps -> true average is 50.0 Mbps
+        bursty.push((t, if i % 2 == 0 { 100.0 } else { 0.0 }));
+    }
+    let bursty_mbps = compute_steady_state_mbps(&bursty, 12_500_000, 3.3);
+    assert!((bursty_mbps - 50.0).abs() < 1e-6, "expected 50.0, got {bursty_mbps}");
+}
+
+#[test]
+fn test_parse_cf_ray_colo() {
+    use crate::engine::parse_cf_ray_colo;
+
+    let (code, disp) = parse_cf_ray_colo("8f1234567890abcd-bom").unwrap();
+    assert_eq!(code, "BOM");
+    assert_eq!(disp, "BOM (Mumbai, IN)");
+
+    let (code2, _) = parse_cf_ray_colo("abc123-SIN").unwrap();
+    assert_eq!(code2, "SIN");
+
+    assert!(parse_cf_ray_colo("invalid-1234").is_none());
+    assert!(parse_cf_ray_colo("").is_none());
+}
+
+#[test]
+fn test_duration_streams_max_bytes_config_and_cli() {
+    use crate::cli::CliArgs;
+    use crate::config::{load_config, resolve_settings, CliOverrides};
+    use clap::Parser;
+    use std::fs;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    fs::write(
+        &cfg_path,
+        r#"{
+            "duration": 10,
+            "streams": 6,
+            "max_bytes": 400
+        }"#,
+    )
+    .unwrap();
+    let (cfg, issues) = load_config(Some(&cfg_path));
+    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+    assert_eq!(cfg.duration, Some(10));
+    assert_eq!(cfg.streams, Some(6));
+    assert_eq!(cfg.max_bytes, Some(400));
+
+    let resolved = resolve_settings(&CliOverrides::default(), &cfg);
+    assert_eq!(resolved.duration, Some(10));
+    assert_eq!(resolved.streams, Some(6));
+    assert_eq!(resolved.max_bytes, Some(400));
+
+    let args = CliArgs::try_parse_from([
+        "blip",
+        "--cli",
+        "--duration",
+        "5",
+        "--streams",
+        "4",
+        "--max-bytes",
+        "250",
+    ])
+    .unwrap();
+    assert_eq!(args.duration, Some(5));
+    assert_eq!(args.streams, Some(4));
+    assert_eq!(args.max_bytes, Some(250));
+}
+
+#[test]
+fn test_multistream_mock_server_and_cancel() {
+    use crate::engine::{SpeedTestRunner, TestError, TestOptions};
+    use crate::servers::{ProviderKind, ServerSpec};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_srv_bg = stop_srv.clone();
+
+    let srv_handle = std::thread::spawn(move || {
+        let payload = Arc::new(vec![b'x'; 262_144]);
+        while !stop_srv_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = payload.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut hdr_buf = [0u8; 4096];
+                        let n = match stream.read(&mut hdr_buf) {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        let req_str = String::from_utf8_lossy(&hdr_buf[..n]);
+                        let first_line = req_str.lines().next().unwrap_or("");
+                        if first_line.starts_with("GET /empty") {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else if first_line.starts_with("GET /down") {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            if stream.write_all(hdr.as_bytes()).is_ok() {
+                                let _ = stream.write_all(&payload);
+                            }
+                        } else if first_line.starts_with("POST /up") {
+                            // Drain Content-Length body
+                            let cl = req_str
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let body_start = req_str
+                                .find("\r\n\r\n")
+                                .map(|i| i + 4)
+                                .unwrap_or(n);
+                            let mut rem = cl.saturating_sub(n.saturating_sub(body_start));
+                            let mut sink = [0u8; 16384];
+                            while rem > 0 {
+                                let to_read = rem.min(sink.len());
+                                match stream.read(&mut sink[..to_read]) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(k) => rem -= k,
+                                }
+                            }
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = ServerSpec {
+        id: "mock-local".to_string(),
+        name: "Mock Local".to_string(),
+        country: "US".to_string(),
+        location: "Localhost".to_string(),
+        provider: ProviderKind::LibreSpeed,
+        host: format!("127.0.0.1:{}", addr.port()),
+        ping_url: format!("http://127.0.0.1:{}/empty", addr.port()),
+        down_url: format!("http://127.0.0.1:{}/down", addr.port()),
+        up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+    };
+
+    let runner = SpeedTestRunner::new();
+    let opts = TestOptions {
+        duration_secs: 2,
+        streams: Some(3),
+        max_down_bytes: 5_000_000,
+        max_up_bytes: 5_000_000,
+    };
+    let res = runner.run_test_with_options(&server, opts).unwrap();
+    assert!(res.down_mbps > 0.0);
+    assert!(res.up_mbps > 0.0);
+    assert!(res.actual_down_mb > 0.0);
+    assert!(res.actual_up_mb > 0.0);
+
+    // Verify cancellation aborts cleanly
+    let cancel_runner = SpeedTestRunner::new();
+    cancel_runner.cancel();
+    let cancelled = cancel_runner.run_test_with_server(&server, 1_000_000, 1_000_000);
+    assert!(matches!(cancelled, Err(TestError::Cancelled)));
+
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+}
+
+#[test]
+fn test_upload_reader_stop_aborts_std_io_copy_immediately() {
+    use crate::engine::{SpeedTestRunner, UploadStreamReader};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::Arc;
+
+    let runner = SpeedTestRunner::new();
+    let total = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(true));
+    let fb = Arc::new(AtomicBool::new(false));
+    let fill = Arc::new(vec![b'0'; 4096]);
+
+    let mut reader = UploadStreamReader::new(100_000, runner, total, stop, fb, fill);
+    // std::io::copy retries ErrorKind::Interrupted forever; verify we exit immediately.
+    let err = std::io::copy(&mut reader, &mut std::io::sink()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+}

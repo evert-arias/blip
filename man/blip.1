@@ -90,13 +90,22 @@ Filterable by server ID or edge node IATA with
 .BR \-\-server .
 .TP
 .BR \-s ", " \-\-size " " \fIMB\fR
-Select the download payload preset in megabytes:
+Select the test preset (legacy MB alias):
 .B 25
-(25 MB down / 10 MB up),
+(Quick: 4s/phase),
 .B 50
-(default: 50 MB down / 20 MB up), or
+(Standard, default: 8s/phase), or
 .B 100
-(100 MB down / 25 MB up).
+(Extended: 12s/phase).
+.TP
+.BI \-\-duration " SECS"
+Target duration per transfer phase in seconds (2\-60; overrides preset).
+.TP
+.BI \-\-streams " N"
+Parallel TCP streams per phase (1\-16; default: adaptive auto-scaling from 2 to 8 streams).
+.TP
+.BI \-\-max\-bytes " MB"
+Maximum transfer ceiling per phase in megabytes (10\-10000; safety cap).
 .TP
 .BR \-p ", " \-\-privacy
 Enable Privacy Mode: redact ISP, location, public/LAN IP, interface device
@@ -187,8 +196,8 @@ Start a new speed test (ignored if a test is already running); in the update
 popup, remind on next launch.
 .TP
 .B S
-Cycle payload preset
-.RB ( 25\ MB " -> " 50\ MB " -> " 100\ MB ).
+Cycle test duration preset
+.RB ( Quick\ (4s) " -> " Standard\ (8s) " -> " Extended\ (12s) ).
 .TP
 .B Up / Down
 Browse saved runs in the test history table.
@@ -237,6 +246,9 @@ Precedence is:
 .PP
 Supported keys:
 .BR size " (25, 50, or 100),"
+.BR duration " (2\-60 seconds),"
+.BR streams " (\(dqauto\(dq or 1\-16),"
+.BR max_bytes " (10\-10000 MB),"
 .BR privacy " (boolean),"
 .BR color " (boolean),"
 .BR unicode " (boolean),"
