@@ -5,38 +5,44 @@
 
 Output assets/demo-tui.gif
 
-Set FontSize 15
-Set Width 1240
-Set Height 720
-Set Padding 12
-Set Theme "Catppuccin Mocha"
+Set FontFamily "JetBrainsMono Nerd Font"
+Set FontSize 14
+Set Width 1280
+Set Height 760
+Set Padding 18
+Set Margin 14
+Set MarginFill "#0b0e14"
+Set BorderRadius 10
+Set Theme { "name": "blip-dark", "background": "#131722", "foreground": "#d0d0d0", "cursor": "#5fafd7", "black": "#1d2230", "red": "#d78787", "green": "#87d787", "yellow": "#d7af5f", "blue": "#5fafd7", "magenta": "#af87d7", "cyan": "#7dcfff", "white": "#d0d0d0", "brightBlack": "#565f89", "brightRed": "#e09a9a", "brightGreen": "#9be09b", "brightYellow": "#e0be78", "brightBlue": "#7dcfff", "brightMagenta": "#c2a1e3", "brightCyan": "#9adfff", "brightWhite": "#e4e4e4" }
 Set TypingSpeed 30ms
-Set PlaybackSpeed 2
+Set PlaybackSpeed 1.5
 
 Hide
-Type "./target/release/blip --privacy --theme catppuccin --db assets/demo.db"
+Type "./target/release/blip --privacy --theme default --db assets/demo.db"
 Enter
-# Let the TUI render and async network metadata populate before recording starts.
 Sleep 3s
 Show
 
-Sleep 1.5s
+Sleep 2.5s
 
-# Briefly showcase the Latency & Jitter trends toggle, then return to Speed Trends.
-Type "t"
-Sleep 1.5s
-Type "t"
-Sleep 1s
+# Run one bufferbloat soak test — watch the live pinned row fill in, then settle seamlessly.
+Type "b"
+Sleep 34s
 
-# Kick off a live speed test and let the live braille waveform & phases animate.
-Type "r"
-Sleep 22s
-
-# Inspect a run in the detail modal, step through rows, then close and exit cleanly.
+# Linger on the completed run details (Score, Loaded Latency, App Readiness, Hint).
 Enter
-Sleep 3s
-Right
-Sleep 1.5s
+Sleep 7s
+
+# Open the two-step Export Preview modal and pause on each format tab.
+Type "e"
+Sleep 4s
+Tab
+Sleep 4s
+Tab
+Sleep 4s
+
+Escape
+Sleep 600ms
 Enter
 Sleep 700ms
 Hide
