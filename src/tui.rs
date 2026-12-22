@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use ratatui::{Frame, Terminal};
 
-use crate::bufferbloat::{compute_blip_score, compute_suitability, explain_glossary, Rating};
+use crate::bufferbloat::{compute_blip_score, compute_suitability, Rating};
 use crate::config::CustomServerEntry;
 use crate::constants::{
     build_logo_lines, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars, render_sparkline,
@@ -181,6 +181,8 @@ pub struct BlipTuiApp {
     export_scope: ExportScope,
     export_scroll: usize,
     export_result: Option<ExportFeedback>,
+    help_tab: u8,
+    help_scroll: usize,
 }
 
 const SCOPED_FILTER_FIELDS: &[&str] = &[
@@ -518,6 +520,8 @@ impl BlipTuiApp {
             export_scope: ExportScope::Visible,
             export_scroll: 0,
             export_result: None,
+            help_tab: 0,
+            help_scroll: 0,
         })
     }
 
@@ -1120,6 +1124,36 @@ impl BlipTuiApp {
             match code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q' | '?') => {
                     self.modal = ModalKind::None;
+                }
+                KeyCode::Char('1') => {
+                    self.help_tab = 0;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Char('2') => {
+                    self.help_tab = 1;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Char('3') => {
+                    self.help_tab = 2;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l' | 'L') => {
+                    self.help_tab = (self.help_tab + 1) % 3;
+                    self.help_scroll = 0;
+                }
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h' | 'H') => {
+                    self.help_tab = if self.help_tab == 0 {
+                        2
+                    } else {
+                        self.help_tab - 1
+                    };
+                    self.help_scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                    self.help_scroll = self.help_scroll.saturating_add(1);
                 }
                 _ => {}
             }
@@ -3855,8 +3889,8 @@ impl BlipTuiApp {
         colors: &TuiColors,
         border_type: BorderType,
     ) {
-        let w = 78u16.min(area.width.saturating_sub(4));
-        let h = 21u16.min(area.height.saturating_sub(2));
+        let w = (area.width.saturating_sub(4)).clamp(74, 96);
+        let h = (area.height.saturating_sub(2)).clamp(20, 24);
         let rect = Rect::new(
             area.width.saturating_sub(w) / 2,
             area.height.saturating_sub(h) / 2,
@@ -3868,38 +3902,227 @@ impl BlipTuiApp {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
-            .padding(Padding::new(2, 2, 1, 1))
+            .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(colors.accent))
             .title(Span::styled(
-                " METRICS, BLIP SCORE & FORMULAS ",
+                " HELP & GUIDE ",
                 Style::default()
                     .fg(colors.accent)
                     .add_modifier(Modifier::BOLD),
             ));
 
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        for (term, desc) in explain_glossary() {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{term:<19}"),
-                    Style::default()
-                        .fg(colors.white)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(to_ascii(desc), Style::default().fg(colors.muted)),
-            ]));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.height < 6 {
+            return;
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            to_ascii("Full docs: docs/methodology.md   ·   Esc / Enter / ? Close"),
-            Style::default().fg(colors.accent),
-        )));
+
+        let tab_style = |idx: u8| -> Style {
+            if self.help_tab == idx {
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(colors.muted)
+            }
+        };
+        let tabs = Line::from(vec![
+            Span::styled(" [1] Keys ", tab_style(0)),
+            Span::styled(to_ascii("  ·  "), Style::default().fg(colors.muted)),
+            Span::styled(" [2] Metrics ", tab_style(1)),
+            Span::styled(to_ascii("  ·  "), Style::default().fg(colors.muted)),
+            Span::styled(" [3] Tips & CLI ", tab_style(2)),
+        ]);
+        f.render_widget(
+            Paragraph::new(tabs),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+
+        let sep = to_ascii(&"─".repeat(inner.width as usize));
+        f.render_widget(
+            Paragraph::new(Span::styled(sep.clone(), Style::default().fg(colors.muted))),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        );
+
+        let uni = use_unicode();
+        let key_st = Style::default()
+            .fg(colors.accent)
+            .add_modifier(Modifier::BOLD);
+        let desc_st = Style::default().fg(colors.white);
+        let muted_st = Style::default().fg(colors.muted);
+        let head_st = Style::default()
+            .fg(colors.white)
+            .add_modifier(Modifier::BOLD);
+
+        let content_lines: Vec<Line<'static>> = match self.help_tab {
+            0 => {
+                let pair = |lk: &str, ld: &str, rk: &str, rd: &str| -> Line<'static> {
+                    Line::from(vec![
+                        Span::styled(format!("  {lk:<11}"), key_st),
+                        Span::styled(format!("{ld:<23}"), desc_st),
+                        Span::styled(format!("{rk:<13}"), key_st),
+                        Span::styled(rd.to_string(), desc_st),
+                    ])
+                };
+                vec![
+                    Line::from(vec![
+                        Span::styled("  TESTS & VIEW", head_st),
+                        Span::raw("                      "),
+                        Span::styled("HISTORY & ACTIONS", head_st),
+                    ]),
+                    pair("R", "Run speed test", "↑ / ↓", "Select run"),
+                    pair("B", "Bufferbloat soak test", "Enter", "Open run details"),
+                    pair("S", "Cycle duration (4/8/12s)", "o / O", "Sort / reverse column"),
+                    pair("G", "Choose test server", "f / / / ^F", "Filter history"),
+                    pair("T", "Trends (Speed / Latency)", "E", "Export preview modal"),
+                    pair("C", "Cycle color theme", "D", "Delete selected run"),
+                    pair("P", "Toggle Privacy Mode", "?", "Open / close this help"),
+                    pair("U", "Check for updates", "Q", "Quit blip"),
+                    pair("Esc", "Cancel running test", "", ""),
+                    Line::from(""),
+                    Line::from(Span::styled("  FILTER SYNTAX", head_st)),
+                    Line::from(vec![
+                        Span::styled("  text       ", key_st),
+                        Span::styled("Instant search across id, date, ISP, loc, server, edge, score", muted_st),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  #168       ", key_st),
+                        Span::styled("Jump/filter by run ID (exact floated first, then contains)", muted_st),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  @col:val   ", key_st),
+                        Span::styled("Scoped filter (Tab autocompletes; separators : = ; space)", muted_st),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  fields     ", Style::default().fg(colors.warn)),
+                        Span::styled("id date ping jitter down up mb bloat p95 loss score hint", muted_st),
+                    ]),
+                    Line::from(vec![
+                        Span::raw("             "),
+                        Span::styled("isp loc server edge iface vpn", muted_st),
+                    ]),
+                ]
+            }
+            1 => {
+                let pill = |txt: &str, fg: ratatui::style::Color, bg: ratatui::style::Color| -> Span<'static> {
+                    if self.no_color {
+                        Span::styled(txt.to_string(), Style::default().add_modifier(Modifier::BOLD))
+                    } else {
+                        Span::styled(
+                            txt.to_string(),
+                            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+                        )
+                    }
+                };
+                let term = |name: &'static str, desc: &'static str| -> Line<'static> {
+                    Line::from(vec![
+                        Span::styled(format!("  {name:<16}"), head_st),
+                        Span::styled(to_ascii(desc), muted_st),
+                    ])
+                };
+                vec![
+                    Line::from(Span::styled(
+                        "  BLIP SCORE  (Waveform-aligned added latency under load)",
+                        head_st,
+                    )),
+                    Line::from(vec![
+                        Span::raw("  "),
+                        pill(if uni { " ★ A+ " } else { " * A+ " }, colors.down, ratatui::style::Color::Indexed(22)),
+                        Span::styled(" <5ms  ", muted_st),
+                        pill(if uni { " ● A " } else { " o A " }, colors.down, ratatui::style::Color::Indexed(22)),
+                        Span::styled(" <30ms  ", muted_st),
+                        pill(if uni { " ◐ B " } else { " ~ B " }, colors.accent, ratatui::style::Color::Indexed(23)),
+                        Span::styled(" <60ms  ", muted_st),
+                        pill(if uni { " ▲ C " } else { " ! C " }, colors.warn, ratatui::style::Color::Indexed(58)),
+                        Span::styled(" <200ms  ", muted_st),
+                        pill(if uni { " ▲ D " } else { " ! D " }, colors.warn, ratatui::style::Color::Indexed(58)),
+                        Span::styled(" <400ms  ", muted_st),
+                        pill(if uni { " ✖ F " } else { " x F " }, colors.white, ratatui::style::Color::Indexed(52)),
+                        Span::styled(" >=400", muted_st),
+                    ]),
+                    Line::from(""),
+                    term("Idle Ping", "Median RTT (ms) when quiet. Lower = snappier calls & gaming."),
+                    term("Bufferbloat +Δ", "Loaded Latency minus Idle Ping; lag added when link is busy."),
+                    term("Jitter", "Bounce between consecutive pings. High = choppy voice/video."),
+                    term("Packet Loss", "% of probes lost (ICMP, HTTP fallback). Causes freezes."),
+                    term("p95 (95th %ile)", "Near-top loaded ping; catches spikes missed by the median."),
+                    term("Hint (Local?)", "LAN gateway probe separates router/Wi-Fi lag vs ISP queue."),
+                    Line::from(""),
+                    Line::from(Span::styled("  SUITABILITY THRESHOLDS", head_st)),
+                    term("Web / 4K", ">=25 Mbps down, <=1% loss."),
+                    term("Calls", ">=5/3 Mbps, bloat <60 ms, jitter <25 ms, loss <1%."),
+                    term("Gaming", "Idle <50 ms, bloat <30 ms, jitter <15 ms, 0% loss."),
+                    term("SSH / RDP", "Bloat <30 ms, p95 <60 ms, jitter <20 ms, loss <0.5%."),
+                ]
+            }
+            _ => {
+                let row = |k: &'static str, v: &'static str| -> Line<'static> {
+                    Line::from(vec![
+                        Span::styled(format!("  {k:<18}"), key_st),
+                        Span::styled(to_ascii(v), muted_st),
+                    ])
+                };
+                vec![
+                    Line::from(Span::styled("  GRADE IS C / D / F — WHAT NOW?", head_st)),
+                    Line::from(Span::styled(
+                        "  1. Check Hint in Details: 'Local' = router/Wi-Fi, 'Upstream' = modem/ISP.",
+                        muted_st,
+                    )),
+                    Line::from(Span::styled(
+                        "  2. Retest on Ethernet to rule out Wi-Fi interference and retries.",
+                        muted_st,
+                    )),
+                    Line::from(Span::styled(
+                        "  3. Enable SQM (CAKE / fq_codel) on your router at ~85-95% line rate.",
+                        muted_st,
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled("  CLI EQUIVALENTS", head_st)),
+                    row("blip --bufferbloat", "Full bloat soak + gateway diagnosis (supports --json)"),
+                    row("blip --history", "Print history table (--json, --privacy, --db <path>)"),
+                    row("blip --doctor", "Check TLS, DNS, endpoints, SQLite, config & cache"),
+                    row("blip --explain", "Print glossary & formulas in terminal"),
+                    Line::from(""),
+                    Line::from(Span::styled("  PRIVACY MODE ([P])", head_st)),
+                    row("TUI / Details", "Visual mask using block glyphs (****** in ASCII mode)"),
+                    row("JSON / --json", "null for redacted PII; keeps media type (e.g. Wi-Fi)"),
+                    row("CSV / --csv", "Blank cells for redacted PII; keeps media type"),
+                    row("Markdown / CLI", "`******` in Markdown, ****** in pretty CLI text"),
+                    Line::from(""),
+                    Line::from(vec![
+                        Span::styled("  Docs: ", muted_st),
+                        Span::styled("docs/methodology.md", Style::default().fg(colors.accent)),
+                        Span::styled("   ·   by picogeeks", muted_st),
+                    ]),
+                ]
+            }
+        };
+
+        let body_h = inner.height.saturating_sub(4) as usize;
+        let max_scroll = content_lines.len().saturating_sub(body_h);
+        let scroll = self.help_scroll.min(max_scroll);
+        let visible_lines: Vec<Line<'static>> = content_lines
+            .into_iter()
+            .skip(scroll)
+            .take(body_h)
+            .collect();
 
         f.render_widget(
-            Paragraph::new(lines)
-                .wrap(ratatui::widgets::Wrap { trim: false })
-                .block(block),
-            rect,
+            Paragraph::new(visible_lines),
+            Rect::new(inner.x, inner.y + 2, inner.width, body_h as u16),
+        );
+
+        f.render_widget(
+            Paragraph::new(Span::styled(sep, Style::default().fg(colors.muted))),
+            Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                to_ascii("[1-3 / Tab] Switch tab   ↑/↓ Scroll   Esc / Enter / ? Close"),
+                Style::default().fg(colors.muted),
+            )))
+            .centered(),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
         );
     }
 
