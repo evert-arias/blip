@@ -1851,7 +1851,7 @@ impl BlipTuiApp {
             .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(colors.muted))
             .title(Span::styled(
-                " TEST HISTORY ",
+                " HISTORY ",
                 Style::default()
                     .fg(colors.white)
                     .add_modifier(Modifier::BOLD),
@@ -1889,8 +1889,8 @@ impl BlipTuiApp {
 
         let mut hdr = if compact {
             format!(
-                "  {:>3}  {:<11}  {:>8}  {:>9}  {:>9}  {:>6}  {:>6}",
-                "#", "Date", "Ping", "↓ Down", "↑ Up", "Loss", "Score"
+                "  {:>3}  {:<11}  {:>8}  {:>8}  {:>8}  {:>8}  {:>6}  {:^6}",
+                "#", "Date", "Ping", "Jitter", "↓ Down", "↑ Up", "Loss", "Score"
             )
         } else {
             format!(
@@ -2072,6 +2072,11 @@ impl BlipTuiApp {
             ));
 
             if compact {
+                let jit_str = row
+                    .jitter_ms
+                    .map(|j| format!("{j:>5.1} ms  "))
+                    .unwrap_or_else(|| format!("{:>8}  ", "—"));
+                cols_data.push((jit_str, style_cell(colors.accent, false)));
                 cols_data.push((fmt_speed(row.download_mbps), style_cell(colors.down, true)));
                 cols_data.push((fmt_speed(row.upload_mbps), style_cell(colors.up, true)));
                 cols_data.push((format!("{loss_str}  "), style_cell(loss_col, false)));
@@ -2107,7 +2112,7 @@ impl BlipTuiApp {
                     Some(d) if d.contains("Mixed") => ("Mixed", colors.warn),
                     _ => ("—", colors.muted),
                 };
-                cols_data.push((format!("{hint_txt:<9}  "), style_cell(hint_col, false)));
+                cols_data.push((format!("{hint_txt:<9}"), style_cell(hint_col, false)));
 
                 if show_p95 {
                     let p95_pair = match (row.down_lat_p95_ms, row.up_lat_p95_ms) {
@@ -2116,7 +2121,7 @@ impl BlipTuiApp {
                         (None, Some(u)) => format!("{:>4}/{:<4.0}", "—", u),
                         (None, None) => format!("{:>9}", "—"),
                     };
-                    cols_data.push((format!("{p95_pair}  "), style_cell(colors.muted, false)));
+                    cols_data.push((format!("  {p95_pair}"), style_cell(colors.muted, false)));
                 }
                 if show_server {
                     let srv_txt = if self.privacy {
@@ -2138,8 +2143,9 @@ impl BlipTuiApp {
                     } else {
                         colors.accent
                     };
-                    cols_data.push((format!("{srv_txt:<16}  "), style_cell(srv_col, false)));
+                    cols_data.push((format!("  {srv_txt:<16}"), style_cell(srv_col, false)));
                 }
+                cols_data.push(("  ".to_string(), style_cell(colors.muted, false)));
                 cols_data.push((score_cell, score_style));
             }
 
