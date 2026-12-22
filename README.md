@@ -505,6 +505,7 @@ metadata, and exits non-zero if a check fails.
 - **Safety Byte Cap on Multi-Gigabit Links:** Default presets cap transfers (`500 MB / 1 GB / 2 GB` down, `250 MB / 500 MB / 1 GB` up) so fast connections don't burn 10+ GB in a single test. On **2–10+ Gbps** links, hitting that cap early can slightly under-report peak speed compared to uncapped tools—pass `--max-bytes 5000` (up to `10000` MB) or set `"max_bytes"` in `~/.blip/config.json` to raise the ceiling.
 - **Warmup Exclusion & Trimmed Mean:** TCP/TLS handshake time is excluded (timing starts on the first payload byte). On sustained transfers, the initial `1.2s` TCP slow-start warmup is excluded and the final speed is computed as a **10% trimmed mean** (dropping the top 10% burst spikes and bottom 10% dips), falling back gracefully to active-transfer average on short or ultra-slow runs.
 - **Latency, Jitter, Packet Loss & Bufferbloat:** Idle latency and jitter use 10 HTTP probes; packet loss uses ICMP `ping` (with HTTP probe fallback); loaded latency probes run continuously during download and upload (after warming up their own connection) to capture true bufferbloat under saturation.
+- **`blip Score` & App Readiness:** Computes a Waveform-aligned bufferbloat grade (`A+`–`F`) plus transparent `Good / Fair / Poor` ratings for Web/4K, Calls, Gaming, and SSH/RDP. See full formulas and glossary in [docs/methodology.md](docs/methodology.md), run `blip --explain`, or press `?` in the TUI.
 
 ---
 

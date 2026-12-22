@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::bufferbloat::{
+    compute_blip_score, compute_loaded_stats, diagnose_bufferbloat, GatewayReport,
+    LoadedLatencyStats,
+};
 use crate::constants::{parse_colo_info, USER_AGENT_BROWSER, VPN_PREFIXES};
 use crate::servers::{ProviderKind, ServerSpec};
 
@@ -15,6 +19,7 @@ pub struct TestOptions {
     pub streams: Option<usize>,
     pub max_down_bytes: u64,
     pub max_up_bytes: u64,
+    pub bufferbloat_mode: bool,
 }
 
 impl Default for TestOptions {
@@ -24,6 +29,7 @@ impl Default for TestOptions {
             streams: None,
             max_down_bytes: 1_000_000_000,
             max_up_bytes: 500_000_000,
+            bufferbloat_mode: false,
         }
     }
 }
@@ -135,6 +141,9 @@ pub struct TestResult {
     pub loss_source: Option<String>,
     pub down_latency_ms: Option<f64>,
     pub up_latency_ms: Option<f64>,
+    pub down_latency_stats: Option<LoadedLatencyStats>,
+    pub up_latency_stats: Option<LoadedLatencyStats>,
+    pub gateway: Option<GatewayReport>,
     pub down_streams: Option<usize>,
     pub up_streams: Option<usize>,
     pub timings: PhaseTimings,
@@ -368,6 +377,7 @@ impl SpeedTestRunner {
             streams: None,
             max_down_bytes: down_bytes,
             max_up_bytes: up_bytes,
+            bufferbloat_mode: false,
         };
         self.run_test_with_options(server, opts)
     }
@@ -535,18 +545,36 @@ impl SpeedTestRunner {
             st.progress = 0.30;
         }
 
+        // Gateway baseline ping (bufferbloat mode only; zero internet traffic, fail-soft)
+        let gw_ip = if opts.bufferbloat_mode {
+            detect_default_gateway()
+        } else {
+            None
+        };
+        let gw_idle_ms = gw_ip.as_deref().and_then(|ip| ping_single_rtt_ms(ip, 500));
+
         // Download phase
         let duration_secs = opts.duration_secs.clamp(2, 60);
+        let probe_interval_ms = if opts.bufferbloat_mode { 100 } else { 200 };
         {
             let mut st = self.state.lock().unwrap();
             st.phase = TestPhase::Download;
-            st.status = format!("Testing download throughput ({duration_secs}s)...");
+            st.status = if opts.bufferbloat_mode {
+                format!("Bufferbloat download soak ({duration_secs}s)...")
+            } else {
+                format!("Testing download throughput ({duration_secs}s)...")
+            };
         }
 
         let down_t0 = Instant::now();
-        let down_probe = LoadedLatencyProbe::start(server, self.clone(), true);
+        let down_probe = LoadedLatencyProbe::start(server, self.clone(), true, probe_interval_ms);
+        let gw_down_probe = gw_ip
+            .as_deref()
+            .map(|ip| GatewayProbe::start(ip, self.clone()));
         let down_res = self.run_download_phase(server, opts);
-        let down_latency_ms = down_probe.stop_and_median();
+        let down_latency_stats = down_probe.stop_and_stats();
+        let gw_down_ms = gw_down_probe.and_then(|p| p.stop_and_median());
+        let down_latency_ms = down_latency_stats.as_ref().map(|s| s.median_ms);
         let down_ms = down_t0.elapsed().as_millis() as u64;
         let (down_mbps, actual_down_mb, down_streams) = down_res?;
         if let Some(ms) = down_latency_ms {
@@ -561,19 +589,56 @@ impl SpeedTestRunner {
         {
             let mut st = self.state.lock().unwrap();
             st.phase = TestPhase::Upload;
-            st.status = format!("Testing upload throughput ({duration_secs}s)...");
+            st.status = if opts.bufferbloat_mode {
+                format!("Bufferbloat upload soak ({duration_secs}s)...")
+            } else {
+                format!("Testing upload throughput ({duration_secs}s)...")
+            };
         }
 
         let up_t0 = Instant::now();
-        let up_probe = LoadedLatencyProbe::start(server, self.clone(), false);
+        let up_probe = LoadedLatencyProbe::start(server, self.clone(), false, probe_interval_ms);
+        let gw_up_probe = gw_ip
+            .as_deref()
+            .map(|ip| GatewayProbe::start(ip, self.clone()));
         let up_res = self.run_upload_phase(server, opts);
-        let up_latency_ms = up_probe.stop_and_median();
+        let up_latency_stats = up_probe.stop_and_stats();
+        let gw_up_ms = gw_up_probe.and_then(|p| p.stop_and_median());
+        let up_latency_ms = up_latency_stats.as_ref().map(|s| s.median_ms);
         let up_ms = up_t0.elapsed().as_millis() as u64;
         let (up_mbps, actual_up_mb, up_streams) = up_res?;
         if let Some(ms) = up_latency_ms {
             let mut st = self.state.lock().unwrap();
             st.up_latency_val = format!("{ms:.1}");
         }
+
+        let gateway = if let Some(ip) = gw_ip {
+            let is_wifi = self
+                .state
+                .lock()
+                .unwrap()
+                .iface_type
+                .eq_ignore_ascii_case("wi-fi");
+            let inet_bloat = compute_blip_score(
+                ping_ms,
+                down_latency_ms,
+                up_latency_ms,
+                down_latency_stats.as_ref().map(|s| s.p95_ms),
+                up_latency_stats.as_ref().map(|s| s.p95_ms),
+            )
+            .map(|b| b.basis_ms);
+            let diagnosis =
+                diagnose_bufferbloat(gw_idle_ms, gw_down_ms, gw_up_ms, inet_bloat, is_wifi);
+            Some(GatewayReport {
+                ip,
+                idle_ms: gw_idle_ms.map(|v| (v * 10.0).round() / 10.0),
+                down_ms: gw_down_ms.map(|v| (v * 10.0).round() / 10.0),
+                up_ms: gw_up_ms.map(|v| (v * 10.0).round() / 10.0),
+                diagnosis,
+            })
+        } else {
+            None
+        };
 
         Ok(TestResult {
             ping_ms,
@@ -588,6 +653,9 @@ impl SpeedTestRunner {
             loss_source: Some(loss_source),
             down_latency_ms,
             up_latency_ms,
+            down_latency_stats,
+            up_latency_stats,
+            gateway,
             down_streams: Some(down_streams),
             up_streams: Some(up_streams),
             timings: PhaseTimings {
@@ -1574,12 +1642,17 @@ fn measure_icmp_loss(host: &str, count: u32) -> Option<f64> {
 struct LoadedLatencyProbe {
     stop_flag: Arc<AtomicBool>,
     done_flag: Arc<AtomicBool>,
-    samples: Arc<Mutex<Vec<f64>>>,
+    samples: Arc<Mutex<Vec<(f64, f64)>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LoadedLatencyProbe {
-    fn start(server: &ServerSpec, runner: SpeedTestRunner, is_download: bool) -> Self {
+    fn start(
+        server: &ServerSpec,
+        runner: SpeedTestRunner,
+        is_download: bool,
+        interval_ms: u64,
+    ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let done_flag = Arc::new(AtomicBool::new(false));
         let samples = Arc::new(Mutex::new(Vec::new()));
@@ -1588,6 +1661,7 @@ impl LoadedLatencyProbe {
         let samples_bg = samples.clone();
         let ping_url = server.ping_url.clone();
         let provider = server.provider;
+        let slices = (interval_ms / 50).max(1);
         let handle = std::thread::spawn(move || {
             let ag = SpeedTestRunner::build_agent(2);
             // Warm up keep-alive TLS/TCP connection once so handshake doesn't skew loaded latency.
@@ -1600,6 +1674,7 @@ impl LoadedLatencyProbe {
                 let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
             }
 
+            let start_t0 = Instant::now();
             while !stop_bg.load(Ordering::Relaxed) && !runner.is_cancelled() {
                 let t0 = Instant::now();
                 let req = match provider {
@@ -1610,12 +1685,13 @@ impl LoadedLatencyProbe {
                 if let Ok(resp) = req.call() {
                     let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let elapsed = start_t0.elapsed().as_secs_f64();
                     let med = {
                         let mut guard = samples_bg.lock().unwrap();
-                        guard.push(ms);
-                        let mut sorted = guard.clone();
-                        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                        sorted[sorted.len() / 2]
+                        guard.push((elapsed, ms));
+                        compute_loaded_stats(&guard, 1.2)
+                            .map(|s| s.median_ms)
+                            .unwrap_or(ms)
                     };
                     let mut st = runner.state.lock().unwrap();
                     if is_download {
@@ -1625,7 +1701,164 @@ impl LoadedLatencyProbe {
                     }
                 }
                 // Sleep in short slices so stop_flag reacts promptly when transfer ends.
-                for _ in 0..7 {
+                for _ in 0..slices {
+                    if stop_bg.load(Ordering::Relaxed) || runner.is_cancelled() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            done_bg.store(true, Ordering::Relaxed);
+        });
+        Self {
+            stop_flag,
+            done_flag,
+            samples,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop_and_stats(mut self) -> Option<LoadedLatencyStats> {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while !self.done_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if let Some(h) = self.handle.take() {
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+        let guard = self.samples.lock().unwrap();
+        compute_loaded_stats(&guard, 1.2)
+    }
+}
+
+/// Parse default gateway IP from macOS `route -n get default` output.
+pub fn parse_macos_gateway(output: &str) -> Option<String> {
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("gateway:") {
+            let gw = rest.trim();
+            if !gw.is_empty() && gw.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':')
+            {
+                return Some(gw.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse default IPv4 gateway from Linux `/proc/net/route` content.
+pub fn parse_linux_proc_route_gateway(content: &str) -> Option<String> {
+    for line in content.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 && parts[1] == "00000000" {
+            if let (Ok(flags), Ok(gw_hex)) = (
+                u32::from_str_radix(parts[3], 16),
+                u32::from_str_radix(parts[2], 16),
+            ) {
+                if flags & 2 != 0 && gw_hex != 0 {
+                    let b = gw_hex.to_le_bytes();
+                    return Some(format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse a single RTT (ms) from macOS, Linux, or Windows `ping` output.
+pub fn parse_ping_rtt_ms(output: &str) -> Option<f64> {
+    let low = output.to_lowercase();
+    for marker in ["time=", "time<"] {
+        if let Some(idx) = low.find(marker) {
+            let rest = &low[idx + marker.len()..];
+            let num_str: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(val) = num_str.parse::<f64>() {
+                if val.is_finite() && val >= 0.0 {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_default_gateway() -> Option<String> {
+    if cfg!(target_os = "macos") || cfg!(target_os = "freebsd") {
+        let out = Command::new("route")
+            .args(["-n", "get", "default"])
+            .output()
+            .ok()?;
+        parse_macos_gateway(&String::from_utf8_lossy(&out.stdout))
+    } else if cfg!(target_os = "linux") {
+        let content = std::fs::read_to_string("/proc/net/route").ok()?;
+        parse_linux_proc_route_gateway(&content)
+    } else if cfg!(target_os = "windows") {
+        let out = Command::new("route")
+            .args(["print", "0.0.0.0"])
+            .output()
+            .ok()?;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 3 && cols[0] == "0.0.0.0" && cols[1] == "0.0.0.0" {
+                let gw = cols[2];
+                if gw.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    return Some(gw.to_string());
+                }
+            }
+        }
+        None
+    } else {
+        None
+    }
+}
+
+fn ping_single_rtt_ms(host: &str, timeout_ms: u32) -> Option<f64> {
+    let out = if cfg!(target_os = "windows") {
+        Command::new("ping")
+            .args(["-n", "1", "-w", &timeout_ms.to_string(), host])
+            .output()
+            .ok()?
+    } else {
+        let wait_val = if cfg!(target_os = "macos") || cfg!(target_os = "freebsd") {
+            timeout_ms.to_string()
+        } else {
+            ((timeout_ms / 1000).max(1)).to_string()
+        };
+        Command::new("ping")
+            .args(["-n", "-c", "1", "-W", &wait_val, host])
+            .output()
+            .ok()?
+    };
+    parse_ping_rtt_ms(&String::from_utf8_lossy(&out.stdout))
+}
+
+struct GatewayProbe {
+    stop_flag: Arc<AtomicBool>,
+    done_flag: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<f64>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GatewayProbe {
+    fn start(gateway_ip: &str, runner: SpeedTestRunner) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let stop_bg = stop_flag.clone();
+        let done_bg = done_flag.clone();
+        let samples_bg = samples.clone();
+        let gw = gateway_ip.to_string();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) && !runner.is_cancelled() {
+                if let Some(ms) = ping_single_rtt_ms(&gw, 500) {
+                    samples_bg.lock().unwrap().push(ms);
+                }
+                for _ in 0..4 {
                     if stop_bg.load(Ordering::Relaxed) || runner.is_cancelled() {
                         break;
                     }

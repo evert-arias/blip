@@ -15,6 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use ratatui::{Frame, Terminal};
 
+use crate::bufferbloat::{compute_blip_score, compute_suitability, explain_glossary, Rating};
 use crate::config::CustomServerEntry;
 use crate::constants::{
     build_logo_lines, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars, render_sparkline,
@@ -41,6 +42,7 @@ enum ModalKind {
     Detail,
     Update,
     Servers,
+    Explain,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +232,10 @@ impl BlipTuiApp {
     }
 
     fn start_test(&mut self) {
+        self.start_test_mode(false);
+    }
+
+    fn start_test_mode(&mut self, bufferbloat_mode: bool) {
         if self.testing {
             return;
         }
@@ -240,7 +246,11 @@ impl BlipTuiApp {
             let mut st = self.runner.state.lock().unwrap();
             st.phase = TestPhase::Ping;
             st.progress = 0.05;
-            st.status = "Starting speed test...".to_string();
+            st.status = if bufferbloat_mode {
+                "Starting bufferbloat soak test...".to_string()
+            } else {
+                "Starting speed test...".to_string()
+            };
             st.ping_val = "--".to_string();
             st.jitter_val = "--".to_string();
             st.loss_val = "--".to_string();
@@ -253,8 +263,13 @@ impl BlipTuiApp {
             st.live_up_samples.clear();
         }
         let preset = SIZE_PRESETS[self.size_idx];
+        let base_dur = self.duration_override.unwrap_or(preset.duration_secs);
         let opts = TestOptions {
-            duration_secs: self.duration_override.unwrap_or(preset.duration_secs),
+            duration_secs: if bufferbloat_mode {
+                base_dur.max(12)
+            } else {
+                base_dur
+            },
             streams: self.streams_override,
             max_down_bytes: self
                 .max_bytes_override
@@ -264,6 +279,7 @@ impl BlipTuiApp {
                 .max_bytes_override
                 .map(|mb| mb * 1_000_000)
                 .unwrap_or(preset.up_bytes),
+            bufferbloat_mode,
         };
         let worker_runner = self.runner.clone();
         let server_clone = self.server.clone();
@@ -284,6 +300,13 @@ impl BlipTuiApp {
                 match res {
                     Ok(r) => {
                         let st_snap = self.runner.snapshot();
+                        let score = compute_blip_score(
+                            r.ping_ms,
+                            r.down_latency_ms,
+                            r.up_latency_ms,
+                            r.down_latency_stats.as_ref().map(|s| s.p95_ms),
+                            r.up_latency_stats.as_ref().map(|s| s.p95_ms),
+                        );
                         let metrics = DelayMetrics {
                             jitter_ms: r.jitter_ms,
                             packet_loss_pct: r.packet_loss_pct,
@@ -292,6 +315,17 @@ impl BlipTuiApp {
                             loss_source: r.loss_source.clone(),
                             down_latency_ms: r.down_latency_ms,
                             up_latency_ms: r.up_latency_ms,
+                            bufferbloat_grade: score.as_ref().map(|b| b.grade.to_string()),
+                            down_lat_mean_ms: r.down_latency_stats.as_ref().map(|s| s.mean_ms),
+                            down_lat_p95_ms: r.down_latency_stats.as_ref().map(|s| s.p95_ms),
+                            down_lat_max_ms: r.down_latency_stats.as_ref().map(|s| s.max_ms),
+                            up_lat_mean_ms: r.up_latency_stats.as_ref().map(|s| s.mean_ms),
+                            up_lat_p95_ms: r.up_latency_stats.as_ref().map(|s| s.p95_ms),
+                            up_lat_max_ms: r.up_latency_stats.as_ref().map(|s| s.max_ms),
+                            gw_idle_ms: r.gateway.as_ref().and_then(|g| g.idle_ms),
+                            gw_down_ms: r.gateway.as_ref().and_then(|g| g.down_ms),
+                            gw_up_ms: r.gateway.as_ref().and_then(|g| g.up_ms),
+                            diagnosis: r.gateway.as_ref().map(|g| g.diagnosis.clone()),
                         };
                         let _ = self.store.save_with_metrics(
                             r.ping_ms,
@@ -398,6 +432,19 @@ impl BlipTuiApp {
                         .store
                         .set_pref("privacy", if self.privacy { "true" } else { "false" });
                 }
+                KeyCode::Char('?') => {
+                    self.modal = ModalKind::Explain;
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if self.modal == ModalKind::Explain {
+            match code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q' | '?') => {
+                    self.modal = ModalKind::None;
+                }
                 _ => {}
             }
             return false;
@@ -503,6 +550,9 @@ impl BlipTuiApp {
             KeyCode::Char('r' | 'R') => {
                 self.start_test();
             }
+            KeyCode::Char('b' | 'B') => {
+                self.start_test_mode(true);
+            }
             KeyCode::Char('s' | 'S') => {
                 if !self.testing {
                     self.size_idx = (self.size_idx + 1) % SIZE_PRESETS.len();
@@ -603,6 +653,9 @@ impl BlipTuiApp {
                 if !self.rows.is_empty() {
                     self.modal = ModalKind::Detail;
                 }
+            }
+            KeyCode::Char('?') => {
+                self.modal = ModalKind::Explain;
             }
             KeyCode::Char('d' | 'D') => {
                 if !self.rows.is_empty() && self.selected_idx < self.rows.len() {
@@ -790,6 +843,7 @@ impl BlipTuiApp {
             ModalKind::Detail => self.render_detail_modal(f, area, &colors, border_type),
             ModalKind::Update => self.render_update_modal(f, area, &colors, border_type),
             ModalKind::Servers => self.render_servers_modal(f, area, &colors, border_type),
+            ModalKind::Explain => self.render_explain_modal(f, area, &colors, border_type),
             ModalKind::None => {}
         }
     }
@@ -2210,22 +2264,80 @@ impl BlipTuiApp {
         let Some(row) = self.rows.get(self.selected_idx) else {
             return;
         };
-        let w = 66u16.min(area.width.saturating_sub(4));
-        let h = 19u16.min(area.height.saturating_sub(4));
-        let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+        let two_col = area.width >= 88;
+        let w = if two_col {
+            84u16.min(area.width.saturating_sub(4))
+        } else {
+            70u16.min(area.width.saturating_sub(4))
+        };
+        let h = if two_col {
+            19u16.min(area.height.saturating_sub(2))
+        } else {
+            21u16.min(area.height.saturating_sub(2))
+        };
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
         f.render_widget(Clear, rect);
 
-        let block = Block::default()
+        let blip_score = compute_blip_score(
+            row.ping_ms,
+            row.down_latency_ms,
+            row.up_latency_ms,
+            row.down_lat_p95_ms,
+            row.up_lat_p95_ms,
+        );
+        let suitability = compute_suitability(
+            row.download_mbps,
+            row.upload_mbps,
+            row.ping_ms,
+            blip_score.as_ref().and_then(|b| b.down_bloat_ms),
+            blip_score.as_ref().and_then(|b| b.up_bloat_ms),
+            blip_score.as_ref().and_then(|b| b.p95_basis_ms),
+            row.jitter_ms,
+            row.packet_loss_pct,
+        );
+        let score_title = match &blip_score {
+            Some(bs) => format!(" blip Score: {} (+{:.1} ms) ", bs.grade, bs.basis_ms),
+            None => String::new(),
+        };
+        let score_color = match blip_score.as_ref().map(|b| b.grade) {
+            Some("A+" | "A") => colors.down,
+            Some("B") => colors.accent,
+            _ => colors.warn,
+        };
+
+        let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
-            .padding(Padding::new(2, 2, 1, 1))
             .border_style(Style::default().fg(colors.accent))
             .title(Span::styled(
-                format!(" RUN #{} DETAILS ", row.id),
+                format!(
+                    " RUN #{} DETAILS ({}/{}) ",
+                    row.id,
+                    self.selected_idx + 1,
+                    self.rows.len()
+                ),
                 Style::default()
                     .fg(colors.accent)
                     .add_modifier(Modifier::BOLD),
             ));
+        if !score_title.is_empty() {
+            block = block.title(
+                Line::from(Span::styled(
+                    score_title,
+                    Style::default()
+                        .fg(score_color)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            );
+        }
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
 
         let (ci, cv) = split_legacy_iface_vpn(&row.iface, &row.vpn);
         let disp_isp = if self.privacy {
@@ -2254,6 +2366,11 @@ impl BlipTuiApp {
             cv
         };
         let disp_edge = format_edge_node(&row.edge, self.privacy);
+        let srv_disp = if self.privacy {
+            "░░░░░░░░░░░░".to_string()
+        } else {
+            self.server_display_parts(&row.server).0
+        };
 
         let kv = |label: &'static str, val: String, col: ratatui::style::Color| -> Line<'static> {
             Line::from(vec![
@@ -2263,7 +2380,7 @@ impl BlipTuiApp {
         };
 
         let lat_detail = match (row.ping_min_ms, row.ping_max_ms) {
-            (Some(min), Some(max)) => format!("{:.1} ms (min {min:.1} / max {max:.1})", row.ping_ms),
+            (Some(min), Some(max)) => format!("{:.1} ms ({min:.1}–{max:.1})", row.ping_ms),
             _ => format!("{:.1} ms", row.ping_ms),
         };
         let jit_detail = row
@@ -2275,68 +2392,292 @@ impl BlipTuiApp {
             (Some(l), None) => format!("{l:.1}%"),
             _ => "—".to_string(),
         };
-        let loss_col = if row.packet_loss_pct.unwrap_or(0.0) > 0.0 {
-            colors.warn
+        let fmt_opt = |v: Option<f64>| {
+            v.map(|x| {
+                if x >= 100.0 {
+                    format!("{x:>6.0}")
+                } else {
+                    format!("{x:>6.1}")
+                }
+            })
+            .unwrap_or_else(|| format!("{:>6}", "—"))
+        };
+        let fmt_row = |arrow: &str,
+                       med: Option<f64>,
+                       mean: Option<f64>,
+                       p95: Option<f64>,
+                       max: Option<f64>,
+                       bloat: Option<f64>| {
+            let bloat_str = bloat
+                .map(|b| format!("+{b:.0}"))
+                .unwrap_or_else(|| "—".to_string());
+            to_ascii(&format!(
+                "{arrow}{}{}{}{}{bloat_str:>7}",
+                fmt_opt(med),
+                fmt_opt(mean),
+                fmt_opt(p95),
+                fmt_opt(max),
+            ))
+        };
+        let down_row_str = fmt_row(
+            "↓",
+            row.down_latency_ms,
+            row.down_lat_mean_ms,
+            row.down_lat_p95_ms,
+            row.down_lat_max_ms,
+            blip_score.as_ref().and_then(|b| b.down_bloat_ms),
+        );
+        let up_row_str = fmt_row(
+            "↑",
+            row.up_latency_ms,
+            row.up_lat_mean_ms,
+            row.up_lat_p95_ms,
+            row.up_lat_max_ms,
+            blip_score.as_ref().and_then(|b| b.up_bloat_ms),
+        );
+        let uni = use_unicode();
+        let rating_line = |a: &crate::bufferbloat::AppRating| -> Line<'static> {
+            let col = match a.rating {
+                Rating::Good => colors.down,
+                Rating::Fair => colors.warn,
+                Rating::Poor => colors.warn,
+            };
+            let suffix = match &a.reason {
+                Some(r) => format!(" ({r})"),
+                None => String::new(),
+            };
+            Line::from(vec![
+                Span::styled(format!("{} ", a.rating.dot(uni)), Style::default().fg(col)),
+                Span::styled(format!("{:<8}", a.label), Style::default().fg(colors.white)),
+                Span::styled(
+                    format!("{}{suffix}", a.rating.label()),
+                    Style::default().fg(col),
+                ),
+            ])
+        };
+
+        let footer_area = Rect::new(
+            inner.x + 1,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width.saturating_sub(2),
+            1,
+        );
+        let sep_area = Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(2),
+            inner.width,
+            1,
+        );
+        let content_h = inner.height.saturating_sub(3);
+        let content_y = inner.y + 1;
+
+        if two_col && inner.width >= 76 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+                .split(Rect::new(
+                    inner.x + 2,
+                    content_y,
+                    inner.width.saturating_sub(4),
+                    content_h,
+                ));
+            let left_lines = vec![
+                kv("Tested At", row.tested_at.clone(), colors.white),
+                Line::from(vec![
+                    Span::styled("Download   ", Style::default().fg(colors.muted)),
+                    Span::styled(
+                        format!("{:.2} Mbps ({:.1} MB)", row.download_mbps, row.down_mb),
+                        Style::default()
+                            .fg(colors.down)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Upload     ", Style::default().fg(colors.muted)),
+                    Span::styled(
+                        format!("{:.2} Mbps ({:.1} MB)", row.upload_mbps, row.up_mb),
+                        Style::default().fg(colors.up).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(""),
+                kv("ISP", disp_isp.to_string(), colors.white),
+                kv("Location", disp_loc.to_string(), colors.white),
+                kv("Server", srv_disp, colors.accent),
+                kv("Edge Node", disp_edge, colors.accent),
+                kv("Interface", disp_iface, colors.accent),
+                kv("VPN", disp_vpn, colors.accent),
+                kv("Public IP", disp_ip.to_string(), colors.white),
+            ];
+            let mut right_lines = vec![
+                Line::from(vec![
+                    Span::styled("Idle Ping  ", Style::default().fg(colors.muted)),
+                    Span::styled(
+                        lat_detail,
+                        Style::default()
+                            .fg(colors.warn)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                kv("Jitter", jit_detail, colors.accent),
+                kv("Loss", loss_detail, if row.packet_loss_pct.unwrap_or(0.0) > 0.0 { colors.warn } else { colors.white }),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(
+                        " {:>6}{:>6}{:>6}{:>6}{:>7}",
+                        "Med", "Mean", "p95", "Max", "+Bloat"
+                    ),
+                    Style::default()
+                        .fg(colors.muted)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(down_row_str, Style::default().fg(colors.down))),
+                Line::from(Span::styled(up_row_str, Style::default().fg(colors.up))),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "App Readiness",
+                    Style::default()
+                        .fg(colors.muted)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                rating_line(&suitability.web_streaming),
+                rating_line(&suitability.calls),
+                rating_line(&suitability.gaming),
+                rating_line(&suitability.remote_shell),
+            ];
+            if let Some(ref diag) = row.diagnosis {
+                right_lines.push(Line::from(Span::styled(
+                    format!("Hint: {diag}"),
+                    Style::default().fg(colors.accent),
+                )));
+            } else if let Some(bs) = &blip_score {
+                right_lines.push(Line::from(Span::styled(
+                    bs.summary,
+                    Style::default().fg(colors.muted),
+                )));
+            }
+            f.render_widget(Paragraph::new(left_lines), cols[0]);
+            f.render_widget(Paragraph::new(right_lines), cols[1]);
         } else {
-            colors.white
-        };
-        let loaded_detail = match (row.down_latency_ms, row.up_latency_ms) {
-            (Some(d), Some(u)) => to_ascii(&format!("↓ {d:.1} ms  ↑ {u:.1} ms")),
-            (Some(d), None) => to_ascii(&format!("↓ {d:.1} ms  ↑ —")),
-            (None, Some(u)) => to_ascii(&format!("↓ —  ↑ {u:.1} ms")),
-            (None, None) => "—".to_string(),
-        };
-
-        let lines = vec![
-            kv("Tested At", row.tested_at.clone(), colors.white),
-            Line::from(vec![
-                Span::styled("Latency    ", Style::default().fg(colors.muted)),
-                Span::styled(
-                    lat_detail,
-                    Style::default()
-                        .fg(colors.warn)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            kv("Jitter", jit_detail, colors.accent),
-            kv("Loss", loss_detail, loss_col),
-            kv("Loaded", loaded_detail, colors.accent),
-            Line::from(vec![
-                Span::styled("Download   ", Style::default().fg(colors.muted)),
-                Span::styled(
+            let loaded_compact = format!(
+                "{}  {}",
+                to_ascii(&format!(
+                    "↓ {}",
+                    row.down_latency_ms
+                        .map(|v| format!("{v:.1}ms"))
+                        .unwrap_or_else(|| "—".to_string())
+                )),
+                to_ascii(&format!(
+                    "↑ {}",
+                    row.up_latency_ms
+                        .map(|v| format!("{v:.1}ms"))
+                        .unwrap_or_else(|| "—".to_string())
+                ))
+            );
+            let lines = vec![
+                kv("Tested At", row.tested_at.clone(), colors.white),
+                kv("Idle Ping", lat_detail, colors.warn),
+                kv("Jitter", jit_detail, colors.accent),
+                kv("Loss", loss_detail, colors.white),
+                kv("Loaded", loaded_compact, colors.accent),
+                kv(
+                    "Download",
                     format!("{:.2} Mbps ({:.1} MB)", row.download_mbps, row.down_mb),
+                    colors.down,
+                ),
+                kv(
+                    "Upload",
+                    format!("{:.2} Mbps ({:.1} MB)", row.upload_mbps, row.up_mb),
+                    colors.up,
+                ),
+                kv("ISP", disp_isp.to_string(), colors.white),
+                kv("Location", disp_loc.to_string(), colors.white),
+                kv("Server", srv_disp, colors.accent),
+                kv("Edge Node", disp_edge, colors.accent),
+                kv("Interface", disp_iface, colors.accent),
+                kv("VPN", disp_vpn, colors.accent),
+                kv("Public IP", disp_ip.to_string(), colors.white),
+            ];
+            f.render_widget(
+                Paragraph::new(lines),
+                Rect::new(
+                    inner.x + 2,
+                    content_y,
+                    inner.width.saturating_sub(4),
+                    content_h,
+                ),
+            );
+        }
+
+        if inner.height >= 4 {
+            f.render_widget(
+                Paragraph::new(to_ascii(&"─".repeat(inner.width as usize)))
+                    .style(Style::default().fg(colors.muted)),
+                sep_area,
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    to_ascii("←/→ Prev/Next   ? Explain   P Privacy   Esc/Enter Close"),
+                    Style::default().fg(colors.muted),
+                )))
+                .centered(),
+                footer_area,
+            );
+        }
+    }
+
+    fn render_explain_modal(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        colors: &TuiColors,
+        border_type: BorderType,
+    ) {
+        let w = 78u16.min(area.width.saturating_sub(4));
+        let h = 21u16.min(area.height.saturating_sub(2));
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .padding(Padding::new(2, 2, 1, 1))
+            .border_style(Style::default().fg(colors.accent))
+            .title(Span::styled(
+                " METRICS, BLIP SCORE & FORMULAS ",
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (term, desc) in explain_glossary() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{term:<19}"),
                     Style::default()
-                        .fg(colors.down)
+                        .fg(colors.white)
                         .add_modifier(Modifier::BOLD),
                 ),
-            ]),
-            Line::from(vec![
-                Span::styled("Upload     ", Style::default().fg(colors.muted)),
-                Span::styled(
-                    format!("{:.2} Mbps ({:.1} MB)", row.upload_mbps, row.up_mb),
-                    Style::default().fg(colors.up).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            kv("ISP", disp_isp.to_string(), colors.white),
-            kv("Location", disp_loc.to_string(), colors.white),
-            if self.privacy {
-                kv("Server", "░░░░░░░░░░░░".to_string(), colors.warn)
-            } else {
-                let (srv_name, _) = self.server_display_parts(&row.server);
-                kv("Server", srv_name, colors.accent)
-            },
-            kv("Edge Node", disp_edge, colors.accent),
-            kv("Interface", disp_iface, colors.accent),
-            kv("VPN", disp_vpn, colors.accent),
-            kv("Public IP", disp_ip.to_string(), colors.white),
-            Line::from(""),
-            Line::from(Span::styled(
-                to_ascii("←/↑ Prev   →/↓ Next   P Privacy   Esc/Enter Close"),
-                Style::default().fg(colors.muted),
-            )),
-        ];
+                Span::styled(to_ascii(desc), Style::default().fg(colors.muted)),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            to_ascii("Full docs: docs/methodology.md   ·   Esc / Enter / ? Close"),
+            Style::default().fg(colors.accent),
+        )));
 
-        f.render_widget(Paragraph::new(lines).block(block), rect);
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .block(block),
+            rect,
+        );
     }
 
     fn render_update_modal(

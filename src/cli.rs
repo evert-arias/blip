@@ -7,6 +7,7 @@ use chrono::Local;
 use clap::{ArgAction, Parser, ValueEnum};
 use serde::Serialize;
 
+use crate::bufferbloat::{compute_blip_score, compute_suitability, explain_glossary, Rating};
 use crate::constants::{
     build_logo_lines, format_edge_node, render_thick_bar, split_legacy_iface_vpn, to_ascii,
     SIZE_PRESETS, VERSION,
@@ -219,6 +220,18 @@ pub struct CliArgs {
         help = "Warn on stderr and set edge_matched in JSON if edge node IATA differs (e.g., BOM)"
     )]
     pub expect_edge: Option<String>,
+
+    #[arg(
+        long = "explain",
+        help = "Print plain-English glossary, blip Score thresholds, and formulas, then exit"
+    )]
+    pub explain: bool,
+
+    #[arg(
+        long = "bufferbloat",
+        help = "Run extended bufferbloat soak (12s+/phase, 100ms loaded probes, full mean/p95/max stats)"
+    )]
+    pub bufferbloat: bool,
 }
 
 pub const MAN_PAGE_TEMPLATE: &str = include_str!("../man/blip.1");
@@ -453,6 +466,7 @@ pub fn run_cli_test(
     duration_override: Option<u64>,
     streams_override: Option<usize>,
     max_bytes_override: Option<u64>,
+    bufferbloat_mode: bool,
     privacy: bool,
     save_history: bool,
     db_path: &Path,
@@ -470,8 +484,14 @@ pub fn run_cli_test(
     let mut out = CliPrinter::new(use_color, is_tty, theme);
 
     let preset = SIZE_PRESETS[size_preset_idx];
+    let base_dur = duration_override.unwrap_or(preset.duration_secs);
+    let dur = if bufferbloat_mode {
+        base_dur.max(12)
+    } else {
+        base_dur
+    };
     let opts = TestOptions {
-        duration_secs: duration_override.unwrap_or(preset.duration_secs),
+        duration_secs: dur,
         streams: streams_override,
         max_down_bytes: max_bytes_override
             .map(|mb| mb * 1_000_000)
@@ -479,6 +499,7 @@ pub fn run_cli_test(
         max_up_bytes: max_bytes_override
             .map(|mb| mb * 1_000_000)
             .unwrap_or(preset.up_bytes),
+        bufferbloat_mode,
     };
     let runner = SpeedTestRunner::new();
 
@@ -702,6 +723,25 @@ pub fn run_cli_test(
         }
     }
 
+    let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
+    let blip_score = compute_blip_score(
+        res.ping_ms,
+        res.down_latency_ms,
+        res.up_latency_ms,
+        res.down_latency_stats.as_ref().map(|s| s.p95_ms),
+        res.up_latency_stats.as_ref().map(|s| s.p95_ms),
+    );
+    let suitability = compute_suitability(
+        res.down_mbps,
+        res.up_mbps,
+        res.ping_ms,
+        blip_score.as_ref().and_then(|b| b.down_bloat_ms),
+        blip_score.as_ref().and_then(|b| b.up_bloat_ms),
+        blip_score.as_ref().and_then(|b| b.p95_basis_ms),
+        res.jitter_ms,
+        res.packet_loss_pct,
+    );
+
     if save_history {
         let st = runner.snapshot();
         if let Ok(store) = HistoryStore::open(db_path) {
@@ -713,6 +753,17 @@ pub fn run_cli_test(
                 loss_source: res.loss_source.clone(),
                 down_latency_ms: res.down_latency_ms,
                 up_latency_ms: res.up_latency_ms,
+                bufferbloat_grade: blip_score.as_ref().map(|b| b.grade.to_string()),
+                down_lat_mean_ms: res.down_latency_stats.as_ref().map(|s| s.mean_ms),
+                down_lat_p95_ms: res.down_latency_stats.as_ref().map(|s| s.p95_ms),
+                down_lat_max_ms: res.down_latency_stats.as_ref().map(|s| s.max_ms),
+                up_lat_mean_ms: res.up_latency_stats.as_ref().map(|s| s.mean_ms),
+                up_lat_p95_ms: res.up_latency_stats.as_ref().map(|s| s.p95_ms),
+                up_lat_max_ms: res.up_latency_stats.as_ref().map(|s| s.max_ms),
+                gw_idle_ms: res.gateway.as_ref().and_then(|g| g.idle_ms),
+                gw_down_ms: res.gateway.as_ref().and_then(|g| g.down_ms),
+                gw_up_ms: res.gateway.as_ref().and_then(|g| g.up_ms),
+                diagnosis: res.gateway.as_ref().map(|g| g.diagnosis.clone()),
             };
             let _ = store.save_with_metrics(
                 res.ping_ms,
@@ -748,8 +799,6 @@ pub fn run_cli_test(
     }
     let tested_at = Local::now().format("%Y-%m-%d %H:%M").to_string();
 
-    let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
-
     match format {
         OutputFormat::Json => {
             let payload = serde_json::json!({
@@ -767,6 +816,13 @@ pub fn run_cli_test(
                 "loss_source": res.loss_source,
                 "down_latency_ms": round1(res.down_latency_ms),
                 "up_latency_ms": round1(res.up_latency_ms),
+                "blip_score": blip_score.as_ref().map(|b| b.grade),
+                "down_bloat_ms": blip_score.as_ref().and_then(|b| b.down_bloat_ms),
+                "up_bloat_ms": blip_score.as_ref().and_then(|b| b.up_bloat_ms),
+                "down_latency_stats": res.down_latency_stats,
+                "up_latency_stats": res.up_latency_stats,
+                "gateway": res.gateway,
+                "suitability": suitability,
                 "download_mbps": (res.down_mbps * 100.0).round() / 100.0,
                 "upload_mbps": (res.up_mbps * 100.0).round() / 100.0,
                 "down_mb": (res.actual_down_mb * 10.0).round() / 10.0,
@@ -820,6 +876,40 @@ pub fn run_cli_test(
     );
     let bot_border = format!("╰{}╯", "─".repeat(box_w - 2));
     println!("{}", out.style(&top_border, &["accent"]));
+    if let Some(ref bs) = blip_score {
+        let score_col = match bs.grade {
+            "A+" | "A" => "down",
+            "B" => "accent",
+            "C" => "warn",
+            _ => "warn",
+        };
+        let score_txt = format!("blip Score: {} (+{:.1} ms)", bs.grade, bs.basis_ms);
+        println!(
+            "  {}  {}",
+            out.style(&score_txt, &[score_col, "bold"]),
+            out.style(bs.summary, &["muted"])
+        );
+    }
+    let uni = crate::constants::use_unicode();
+    let app_line = [
+        &suitability.web_streaming,
+        &suitability.calls,
+        &suitability.gaming,
+        &suitability.remote_shell,
+    ]
+    .iter()
+    .map(|a| format!("{} {}", a.rating.dot(uni), a.label))
+    .collect::<Vec<_>>()
+    .join("   ");
+    println!("  {}", out.style(&app_line, &["white"]));
+    if let Some(ref gw) = res.gateway {
+        println!(
+            "  {}  {}",
+            out.style("Diagnosis:", &["muted"]),
+            out.style(&gw.diagnosis, &["accent"])
+        );
+    }
+    let _ = Rating::Good;
 
     let latency_summary = match (res.ping_min_ms, res.ping_max_ms, res.jitter_ms) {
         (Some(min), Some(max), Some(jit)) => {
@@ -1428,5 +1518,32 @@ pub fn run_cli_list_servers(
             out.style(&s.host, &["muted"]),
         );
     }
+    0
+}
+
+pub fn run_cli_explain(no_color: bool, theme: &str) -> i32 {
+    let is_tty = std::io::stdout().is_terminal();
+    let use_color = is_tty && !no_color && std::env::var("NO_COLOR").is_err();
+    let out = CliPrinter::new(use_color, is_tty, theme);
+
+    println!(
+        "{}",
+        out.style("blip Metrics, blip Score & Formulas", &["accent", "bold"])
+    );
+    println!("{}", out.style(&"─".repeat(60), &["muted"]));
+    for (term, desc) in explain_glossary() {
+        println!(
+            "  {}  {}",
+            out.style(&format!("{term:<20}"), &["white", "bold"]),
+            out.style(desc, &["muted"])
+        );
+    }
+    println!(
+        "\n  {}",
+        out.style(
+            "Full formulas & thresholds: https://github.com/picogeeks/blip/blob/main/docs/methodology.md",
+            &["accent"]
+        )
+    );
     0
 }

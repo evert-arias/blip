@@ -592,6 +592,7 @@ fn test_history_store_migrates_legacy_db_without_delay_columns() {
         loss_source: Some("icmp".to_string()),
         down_latency_ms: Some(34.26),
         up_latency_ms: Some(49.71),
+        ..Default::default()
     };
     store
         .save_with_metrics(
@@ -664,6 +665,17 @@ fn test_check_expected_edge_and_history_server_filter() {
         loss_source: None,
         down_latency_ms: None,
         up_latency_ms: None,
+        bufferbloat_grade: None,
+        down_lat_mean_ms: None,
+        down_lat_p95_ms: None,
+        down_lat_max_ms: None,
+        up_lat_mean_ms: None,
+        up_lat_p95_ms: None,
+        up_lat_max_ms: None,
+        gw_idle_ms: None,
+        gw_down_ms: None,
+        gw_up_ms: None,
+        diagnosis: None,
     };
 
     let rows = vec![
@@ -943,6 +955,7 @@ fn test_multistream_mock_server_and_cancel() {
         streams: Some(3),
         max_down_bytes: 5_000_000,
         max_up_bytes: 5_000_000,
+        bufferbloat_mode: false,
     };
     let res = runner.run_test_with_options(&server, opts).unwrap();
     assert!(res.down_mbps > 0.0);
@@ -976,4 +989,95 @@ fn test_upload_reader_stop_aborts_std_io_copy_immediately() {
     // std::io::copy retries ErrorKind::Interrupted forever; verify we exit immediately.
     let err = std::io::copy(&mut reader, &mut std::io::sink()).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+}
+
+#[test]
+fn test_blip_score_suitability_and_glossary() {
+    use crate::bufferbloat::{compute_blip_score, compute_suitability, explain_glossary, Rating};
+
+    // None when no loaded latency exists
+    assert!(compute_blip_score(15.0, None, None, None, None).is_none());
+
+    // A+ when both directions < 5 ms bloat
+    let s1 = compute_blip_score(10.0, Some(12.0), Some(14.0), Some(13.0), Some(14.5)).unwrap();
+    assert_eq!(s1.grade, "A+");
+    assert!(!s1.tail_spike);
+
+    // Worst direction sets grade + tail spike triggers when p95 is worse tier
+    let s2 = compute_blip_score(15.0, Some(22.0), Some(38.0), Some(30.0), Some(180.0)).unwrap();
+    assert_eq!(s2.grade, "A"); // up bloat = 23.0 ms (<30)
+    assert_eq!(s2.down_bloat_ms, Some(7.0));
+    assert_eq!(s2.up_bloat_ms, Some(23.0));
+    assert!(s2.tail_spike); // p95 bloat = 165 ms (C)
+
+    // Suitability checks
+    let good = compute_suitability(500.0, 400.0, 12.0, Some(4.0), Some(8.0), Some(12.0), Some(2.0), Some(0.0));
+    assert_eq!(good.web_streaming.rating, Rating::Good);
+    assert_eq!(good.calls.rating, Rating::Good);
+    assert_eq!(good.gaming.rating, Rating::Good);
+    assert_eq!(good.remote_shell.rating, Rating::Good);
+
+    let poor = compute_suitability(8.0, 2.0, 110.0, Some(250.0), Some(300.0), Some(420.0), Some(60.0), Some(3.5));
+    assert_eq!(poor.web_streaming.rating, Rating::Poor);
+    assert_eq!(poor.calls.rating, Rating::Poor);
+    assert_eq!(poor.gaming.rating, Rating::Poor);
+    assert_eq!(poor.remote_shell.rating, Rating::Poor);
+    assert!(poor.gaming.reason.is_some());
+
+    assert!(!explain_glossary().is_empty());
+}
+
+#[test]
+fn test_compute_loaded_stats_warmup_and_p95() {
+    use crate::bufferbloat::compute_loaded_stats;
+
+    assert!(compute_loaded_stats(&[], 1.2).is_none());
+
+    // 3 warmup samples (huge handshake spikes) + 20 steady-state samples
+    let mut samples = vec![(0.1, 900.0), (0.4, 800.0), (0.9, 700.0)];
+    for i in 0..19 {
+        samples.push((1.3 + i as f64 * 0.1, 20.0));
+    }
+    samples.push((3.5, 200.0)); // 95th/max spike
+
+    let st = compute_loaded_stats(&samples, 1.2).unwrap();
+    assert_eq!(st.sample_count, 20);
+    assert_eq!(st.min_ms, 20.0);
+    assert_eq!(st.median_ms, 20.0);
+    assert_eq!(st.max_ms, 200.0);
+    assert_eq!(st.mean_ms, 29.0);
+    assert_eq!(st.p95_ms, 20.0); // ceil(0.95*20)-1 = 18
+
+    // Fallback when < 10 steady-state samples exist
+    let small = vec![(0.2, 10.0), (0.5, 30.0), (0.8, 50.0)];
+    let st_small = compute_loaded_stats(&small, 1.2).unwrap();
+    assert_eq!(st_small.sample_count, 3);
+    assert_eq!(st_small.mean_ms, 30.0);
+}
+
+#[test]
+fn test_gateway_parsers_ping_rtt_and_diagnosis() {
+    use crate::bufferbloat::diagnose_bufferbloat;
+    use crate::engine::{
+        parse_linux_proc_route_gateway, parse_macos_gateway, parse_ping_rtt_ms,
+    };
+
+    let mac_out = "   route to: default\ndestination: default\n    gateway: 192.168.1.1\n  interface: en0\n";
+    assert_eq!(parse_macos_gateway(mac_out), Some("192.168.1.1".to_string()));
+
+    // 0101A8C0 in little-endian hex = 192.168.1.1
+    let linux_route = "Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0101A8C0\t0003\n";
+    assert_eq!(
+        parse_linux_proc_route_gateway(linux_route),
+        Some("192.168.1.1".to_string())
+    );
+
+    assert_eq!(parse_ping_rtt_ms("64 bytes from 192.168.1.1: icmp_seq=0 ttl=64 time=2.45 ms"), Some(2.45));
+    assert_eq!(parse_ping_rtt_ms("Reply from 192.168.1.1: bytes=32 time<1ms TTL=64"), Some(1.0));
+
+    assert!(diagnose_bufferbloat(Some(1.5), Some(2.0), Some(2.5), Some(12.0), true).contains("Clean"));
+    assert!(diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), true).contains("router/Wi-Fi"));
+    assert!(diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), false).contains("router queue"));
+    assert!(diagnose_bufferbloat(Some(1.5), Some(3.0), Some(4.0), Some(120.0), false).contains("upstream"));
+    assert!(diagnose_bufferbloat(None, None, None, Some(120.0), false).contains("Inconclusive"));
 }
