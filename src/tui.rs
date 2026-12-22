@@ -381,6 +381,110 @@ fn style_export_preview_line(
     }
 }
 
+fn render_tab_bar(
+    f: &mut Frame,
+    area: Rect,
+    tabs: &[&str],
+    active: usize,
+    right_spans: Vec<Span<'static>>,
+    colors: &TuiColors,
+) {
+    let Rect { x, y, width, .. } = area;
+    let uni = use_unicode();
+    let active_bar_ch = if uni { "━" } else { "=" };
+    let rail_ch = if uni { "─" } else { "-" };
+    let w = width as usize;
+
+    let mut label_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut active_start = 1usize;
+    let mut active_len = 0usize;
+    let mut cursor = 1usize;
+
+    for (i, label) in tabs.iter().enumerate() {
+        let label_len = label.chars().count();
+        if i == active {
+            active_start = cursor;
+            active_len = label_len;
+            label_spans.push(Span::styled(
+                (*label).to_string(),
+                Style::default()
+                    .fg(colors.white)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            label_spans.push(Span::styled(
+                (*label).to_string(),
+                Style::default().fg(colors.muted),
+            ));
+        }
+        cursor += label_len;
+        if i + 1 < tabs.len() {
+            label_spans.push(Span::raw("    "));
+            cursor += 4;
+        }
+    }
+
+    let right_w: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
+    if right_w > 0 && w > cursor + right_w + 1 {
+        label_spans.push(Span::raw(" ".repeat(w - cursor - right_w)));
+        label_spans.extend(right_spans);
+    }
+
+    f.render_widget(Paragraph::new(Line::from(label_spans)), Rect::new(x, y, width, 1));
+
+    let before = active_start.min(w);
+    let mid = active_len.min(w.saturating_sub(before));
+    let after = w.saturating_sub(before + mid);
+    let underline = Line::from(vec![
+        Span::styled(rail_ch.repeat(before), Style::default().fg(colors.muted)),
+        Span::styled(
+            active_bar_ch.repeat(mid),
+            Style::default().fg(colors.accent),
+        ),
+        Span::styled(rail_ch.repeat(after), Style::default().fg(colors.muted)),
+    ]);
+    f.render_widget(Paragraph::new(underline), Rect::new(x, y + 1, width, 1));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bottom_sep_with_scroll(
+    f: &mut Frame,
+    x: u16,
+    y: u16,
+    width: u16,
+    scroll: usize,
+    visible_h: usize,
+    total_lines: usize,
+    colors: &TuiColors,
+) {
+    let rail_ch = if use_unicode() { "─" } else { "-" };
+    let w = width as usize;
+    if total_lines > visible_h && visible_h > 0 && w >= 16 {
+        let start = (scroll + 1).min(total_lines);
+        let end = (scroll + visible_h).min(total_lines);
+        let tag = format!(" {start}-{end} / {total_lines} ");
+        let tag_len = tag.chars().count();
+        let left_len = w.saturating_sub(tag_len + 2);
+        let line = Line::from(vec![
+            Span::styled(rail_ch.repeat(left_len), Style::default().fg(colors.muted)),
+            Span::styled(tag, Style::default().fg(colors.muted)),
+            Span::styled(
+                rail_ch.repeat(w.saturating_sub(left_len + tag_len)),
+                Style::default().fg(colors.muted),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(line), Rect::new(x, y, width, 1));
+    } else {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                rail_ch.repeat(w),
+                Style::default().fg(colors.muted),
+            )),
+            Rect::new(x, y, width, 1),
+        );
+    }
+}
+
 impl BlipTuiApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -532,6 +636,7 @@ impl BlipTuiApp {
         self.export_scope = scope;
         self.export_scroll = 0;
         self.export_result = None;
+        self.clipboard_msg = None;
         self.modal = ModalKind::Export;
     }
 
@@ -1056,6 +1161,22 @@ impl BlipTuiApp {
                 }
                 KeyCode::Char('m' | 'M') => {
                     self.export_format = ExportFormat::Markdown;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Tab | KeyCode::Right => {
+                    self.export_format = match self.export_format {
+                        ExportFormat::Csv => ExportFormat::Json,
+                        ExportFormat::Json => ExportFormat::Markdown,
+                        ExportFormat::Markdown => ExportFormat::Csv,
+                    };
+                    self.export_scroll = 0;
+                }
+                KeyCode::BackTab | KeyCode::Left => {
+                    self.export_format = match self.export_format {
+                        ExportFormat::Csv => ExportFormat::Markdown,
+                        ExportFormat::Json => ExportFormat::Csv,
+                        ExportFormat::Markdown => ExportFormat::Json,
+                    };
                     self.export_scroll = 0;
                 }
                 KeyCode::Char('p' | 'P') => {
@@ -3917,31 +4038,13 @@ impl BlipTuiApp {
             return;
         }
 
-        let tab_style = |idx: u8| -> Style {
-            if self.help_tab == idx {
-                Style::default()
-                    .fg(colors.accent)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            } else {
-                Style::default().fg(colors.muted)
-            }
-        };
-        let tabs = Line::from(vec![
-            Span::styled(" [1] Keys ", tab_style(0)),
-            Span::styled(to_ascii("  ·  "), Style::default().fg(colors.muted)),
-            Span::styled(" [2] Metrics ", tab_style(1)),
-            Span::styled(to_ascii("  ·  "), Style::default().fg(colors.muted)),
-            Span::styled(" [3] Tips & CLI ", tab_style(2)),
-        ]);
-        f.render_widget(
-            Paragraph::new(tabs),
-            Rect::new(inner.x, inner.y, inner.width, 1),
-        );
-
-        let sep = to_ascii(&"─".repeat(inner.width as usize));
-        f.render_widget(
-            Paragraph::new(Span::styled(sep.clone(), Style::default().fg(colors.muted))),
-            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        render_tab_bar(
+            f,
+            Rect::new(inner.x, inner.y, inner.width, 2),
+            &["Keys", "Metrics", "Tips & CLI"],
+            self.help_tab as usize,
+            Vec::new(),
+            colors,
         );
 
         let uni = use_unicode();
@@ -4099,7 +4202,8 @@ impl BlipTuiApp {
         };
 
         let body_h = inner.height.saturating_sub(4) as usize;
-        let max_scroll = content_lines.len().saturating_sub(body_h);
+        let total_lines = content_lines.len();
+        let max_scroll = total_lines.saturating_sub(body_h);
         let scroll = self.help_scroll.min(max_scroll);
         let visible_lines: Vec<Line<'static>> = content_lines
             .into_iter()
@@ -4112,13 +4216,19 @@ impl BlipTuiApp {
             Rect::new(inner.x, inner.y + 2, inner.width, body_h as u16),
         );
 
-        f.render_widget(
-            Paragraph::new(Span::styled(sep, Style::default().fg(colors.muted))),
-            Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+        render_bottom_sep_with_scroll(
+            f,
+            inner.x,
+            inner.y + inner.height - 2,
+            inner.width,
+            scroll,
+            body_h,
+            total_lines,
+            colors,
         );
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                to_ascii("[1-3 / Tab] Switch tab   ↑/↓ Scroll   Esc / Enter / ? Close"),
+                to_ascii("Tab / 1-3 Switch   ↑/↓ Scroll   Esc / Enter / ? Close"),
                 Style::default().fg(colors.muted),
             )))
             .centered(),
@@ -4149,10 +4259,8 @@ impl BlipTuiApp {
                     path,
                     count,
                     format,
-                } => (
-                    " EXPORT SAVED ",
-                    colors.down,
-                    vec![
+                } => {
+                    let mut body = vec![
                         Line::from(Span::styled(
                             to_ascii(&format!(
                                 "✓ Saved {count} row(s) as {}",
@@ -4167,13 +4275,31 @@ impl BlipTuiApp {
                             path.display().to_string(),
                             Style::default().fg(colors.white),
                         )),
-                        Line::from(""),
-                        Line::from(Span::styled(
-                            to_ascii("[Y] Copy path   [O] Open folder   [Enter]/[Esc] Done"),
-                            Style::default().fg(colors.muted),
-                        )),
-                    ],
-                ),
+                    ];
+                    if let Some((ref msg, _)) = self.clipboard_msg {
+                        let col = if msg.starts_with("Copied") {
+                            colors.down
+                        } else {
+                            colors.warn
+                        };
+                        let label = if msg.starts_with("Copied") {
+                            to_ascii("✓ Path copied to clipboard!")
+                        } else {
+                            msg.clone()
+                        };
+                        body.push(Line::from(Span::styled(
+                            label,
+                            Style::default().fg(col).add_modifier(Modifier::BOLD),
+                        )));
+                    } else {
+                        body.push(Line::from(""));
+                    }
+                    body.push(Line::from(Span::styled(
+                        to_ascii("[Y] Copy path   [O] Open folder   [Enter]/[Esc] Done"),
+                        Style::default().fg(colors.muted),
+                    )));
+                    (" EXPORT SAVED ", colors.down, body)
+                }
                 ExportFeedback::Copied { count, format } => (
                     " EXPORT COPIED ",
                     colors.down,
@@ -4284,46 +4410,29 @@ impl BlipTuiApp {
                 Style::default().fg(colors.muted)
             }
         };
-
-        let controls = Line::from(vec![
+        let active_fmt_idx = match self.export_format {
+            ExportFormat::Csv => 0,
+            ExportFormat::Json => 1,
+            ExportFormat::Markdown => 2,
+        };
+        let right_controls = vec![
             Span::styled(
-                "[1] Sel",
+                "1 Sel",
                 style_opt(self.export_scope == ExportScope::Selected),
             ),
             Span::raw("  "),
             Span::styled(
-                format!("[2] Vis({vis_count})"),
+                format!("2 Vis({vis_count})"),
                 style_opt(self.export_scope == ExportScope::Visible),
             ),
             Span::raw("  "),
             Span::styled(
-                format!("[3] All({all_count})"),
+                format!("3 All({all_count})"),
                 style_opt(self.export_scope == ExportScope::All),
             ),
+            Span::styled(to_ascii("  │  "), Style::default().fg(colors.muted)),
             Span::styled(
-                to_ascii("  │  "),
-                Style::default().fg(colors.muted),
-            ),
-            Span::styled(
-                "[C] CSV",
-                style_opt(self.export_format == ExportFormat::Csv),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                "[J] JSON",
-                style_opt(self.export_format == ExportFormat::Json),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                "[M] MD",
-                style_opt(self.export_format == ExportFormat::Markdown),
-            ),
-            Span::styled(
-                to_ascii("  │  "),
-                Style::default().fg(colors.muted),
-            ),
-            Span::styled(
-                format!("[P] Priv:{priv_txt}"),
+                format!("Priv: {priv_txt}"),
                 if self.privacy {
                     Style::default()
                         .fg(colors.warn)
@@ -4332,16 +4441,15 @@ impl BlipTuiApp {
                     Style::default().fg(colors.muted)
                 },
             ),
-        ]);
-        f.render_widget(
-            Paragraph::new(controls),
-            Rect::new(inner.x, inner.y, inner.width, 1),
-        );
-
-        let sep = to_ascii(&"─".repeat(inner.width as usize));
-        f.render_widget(
-            Paragraph::new(Span::styled(sep.clone(), Style::default().fg(colors.muted))),
-            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+            Span::raw(" "),
+        ];
+        render_tab_bar(
+            f,
+            Rect::new(inner.x, inner.y, inner.width, 2),
+            &["CSV", "JSON", "Markdown"],
+            active_fmt_idx,
+            right_controls,
+            colors,
         );
 
         let preview_h = inner.height.saturating_sub(4) as usize;
@@ -4360,7 +4468,8 @@ impl BlipTuiApp {
             ));
         }
 
-        let max_scroll = display_lines.len().saturating_sub(preview_h);
+        let total_preview_lines = display_lines.len();
+        let max_scroll = total_preview_lines.saturating_sub(preview_h);
         let scroll = self.export_scroll.min(max_scroll);
         let slice_lines: Vec<Line<'static>> = display_lines
             .into_iter()
@@ -4381,13 +4490,19 @@ impl BlipTuiApp {
             Rect::new(inner.x, inner.y + 2, inner.width, preview_h as u16),
         );
 
-        f.render_widget(
-            Paragraph::new(Span::styled(sep, Style::default().fg(colors.muted))),
-            Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+        render_bottom_sep_with_scroll(
+            f,
+            inner.x,
+            inner.y + inner.height - 2,
+            inner.width,
+            scroll,
+            preview_h,
+            total_preview_lines,
+            colors,
         );
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                to_ascii("[S] Save file   [Y] Copy content   ↑/↓ Scroll   Esc Close"),
+                to_ascii("[S] Save   [Y] Copy   Tab Format   [P] Privacy   ↑/↓ Scroll   Esc Close"),
                 Style::default().fg(colors.muted),
             )))
             .centered(),
