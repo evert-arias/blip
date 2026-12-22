@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -51,6 +51,69 @@ enum TrendsMode {
     Latency,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistorySort {
+    Id,
+    Ping,
+    Jitter,
+    Down,
+    Up,
+    Loss,
+    Score,
+}
+
+impl HistorySort {
+    fn next(self) -> Self {
+        match self {
+            HistorySort::Id => HistorySort::Ping,
+            HistorySort::Ping => HistorySort::Jitter,
+            HistorySort::Jitter => HistorySort::Down,
+            HistorySort::Down => HistorySort::Up,
+            HistorySort::Up => HistorySort::Loss,
+            HistorySort::Loss => HistorySort::Score,
+            HistorySort::Score => HistorySort::Id,
+        }
+    }
+
+    fn default_desc(self) -> bool {
+        matches!(self, HistorySort::Id | HistorySort::Down | HistorySort::Up)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            HistorySort::Id => "ID",
+            HistorySort::Ping => "Ping",
+            HistorySort::Jitter => "Jitter",
+            HistorySort::Down => "Down",
+            HistorySort::Up => "Up",
+            HistorySort::Loss => "Loss",
+            HistorySort::Score => "Score",
+        }
+    }
+}
+
+fn score_rank_opt(row: &HistoryRow) -> u8 {
+    let grade = row.bufferbloat_grade.clone().or_else(|| {
+        compute_blip_score(
+            row.ping_ms,
+            row.down_latency_ms,
+            row.up_latency_ms,
+            row.down_lat_p95_ms,
+            row.up_lat_p95_ms,
+        )
+        .map(|b| b.grade.to_string())
+    });
+    match grade.as_deref() {
+        Some("A+") => 0,
+        Some("A") => 1,
+        Some("B") => 2,
+        Some("C") => 3,
+        Some("D") => 4,
+        Some("F") => 5,
+        _ => 6,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExplicitPrefs {
     pub size: bool,
@@ -89,6 +152,71 @@ pub struct BlipTuiApp {
     server_filter: String,
     server_selected_idx: usize,
     server_scroll: usize,
+    hist_sort: HistorySort,
+    hist_desc: bool,
+    hist_filter: String,
+    hist_filtering: bool,
+    hist_tab_base: Option<String>,
+    hist_tab_idx: usize,
+}
+
+const SCOPED_FILTER_FIELDS: &[&str] = &[
+    "id", "date", "ping", "jitter", "down", "up", "mb", "bloat", "p95", "loss", "score", "hint",
+    "isp", "loc", "server", "edge", "iface", "vpn",
+];
+
+const SCOPED_SEPARATORS: &[char] = &[':', '=', ';', ' '];
+
+fn parse_scoped_filter(q: &str) -> Option<(&str, &str)> {
+    let rest = q.strip_prefix('@')?;
+    let sep_idx = rest.find(|c: char| SCOPED_SEPARATORS.contains(&c))?;
+    let (field, after) = rest.split_at(sep_idx);
+    let val = after.trim_start_matches(|c: char| SCOPED_SEPARATORS.contains(&c));
+    Some((field.trim(), val.trim()))
+}
+
+fn is_known_filter_field(field: &str) -> bool {
+    matches!(
+        field,
+        "#" | "id"
+            | "date"
+            | "dt"
+            | "time"
+            | "ping"
+            | "jit"
+            | "jitter"
+            | "down"
+            | "up"
+            | "mb"
+            | "size"
+            | "bloat"
+            | "p95"
+            | "loss"
+            | "score"
+            | "grade"
+            | "hint"
+            | "diag"
+            | "diagnosis"
+            | "isp"
+            | "loc"
+            | "location"
+            | "server"
+            | "srv"
+            | "edge"
+            | "node"
+            | "iface"
+            | "if"
+            | "vpn"
+    )
+}
+
+fn matching_filter_fields(prefix: &str) -> Vec<&'static str> {
+    let p = prefix.trim().to_lowercase();
+    SCOPED_FILTER_FIELDS
+        .iter()
+        .copied()
+        .filter(|f| p.is_empty() || f.starts_with(&p))
+        .collect()
 }
 
 impl BlipTuiApp {
@@ -220,7 +348,167 @@ impl BlipTuiApp {
             server_filter: String::new(),
             server_selected_idx: 0,
             server_scroll: 0,
+            hist_sort: HistorySort::Id,
+            hist_desc: true,
+            hist_filter: String::new(),
+            hist_filtering: false,
+            hist_tab_base: None,
+            hist_tab_idx: 0,
         })
+    }
+
+    fn visible_row_indices(&self) -> Vec<usize> {
+        let q = self.hist_filter.trim().to_lowercase();
+        let scoped = parse_scoped_filter(&q);
+        let id_query = q.strip_prefix('#').map(str::trim);
+        let mut idxs: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                if q.is_empty() {
+                    return true;
+                }
+                // Wait for ":value" while typing a scoped @field:value filter.
+                if q.starts_with('@') && scoped.is_none() {
+                    return true;
+                }
+                // Quick "#168" jump/filter by run ID (keep all rows while typing bare "#").
+                if let Some(id_q) = id_query {
+                    return id_q.is_empty() || r.id.to_string().contains(id_q);
+                }
+                let score_obj = compute_blip_score(
+                    r.ping_ms,
+                    r.down_latency_ms,
+                    r.up_latency_ms,
+                    r.down_lat_p95_ms,
+                    r.up_lat_p95_ms,
+                );
+                let grade = r
+                    .bufferbloat_grade
+                    .clone()
+                    .or_else(|| score_obj.as_ref().map(|b| b.grade.to_string()))
+                    .unwrap_or_default();
+                let hint = r.diagnosis.as_deref().unwrap_or("");
+
+                if let Some((field, val)) = scoped {
+                    if val.is_empty() {
+                        return true;
+                    }
+                    return match field {
+                        "#" | "id" => r.id.to_string().contains(val),
+                        "date" | "dt" | "time" => r.tested_at.to_lowercase().contains(val),
+                        "ping" => format!("{:.1}", r.ping_ms).contains(val),
+                        "jit" | "jitter" => r
+                            .jitter_ms
+                            .map(|j| format!("{j:.1}").contains(val))
+                            .unwrap_or(false),
+                        "down" => format!("{:.2}", r.download_mbps).contains(val),
+                        "up" => format!("{:.2}", r.upload_mbps).contains(val),
+                        "mb" | "size" => {
+                            format!("{:.0}/{:.0}", r.down_mb, r.up_mb).contains(val)
+                        }
+                        "bloat" => {
+                            let d = score_obj
+                                .as_ref()
+                                .and_then(|b| b.down_bloat_ms)
+                                .map(|x| format!("+{x:.0}"))
+                                .unwrap_or_default();
+                            let u = score_obj
+                                .as_ref()
+                                .and_then(|b| b.up_bloat_ms)
+                                .map(|x| format!("+{x:.0}"))
+                                .unwrap_or_default();
+                            format!("{d}/{u}").to_lowercase().contains(val)
+                        }
+                        "p95" => {
+                            let d = r
+                                .down_lat_p95_ms
+                                .map(|x| format!("{x:.0}"))
+                                .unwrap_or_default();
+                            let u = r
+                                .up_lat_p95_ms
+                                .map(|x| format!("{x:.0}"))
+                                .unwrap_or_default();
+                            format!("{d}/{u}").contains(val)
+                        }
+                        "loss" => r
+                            .packet_loss_pct
+                            .map(|l| format!("{l:.1}%").contains(val))
+                            .unwrap_or(false),
+                        "score" | "grade" => grade.to_lowercase().contains(val),
+                        "hint" | "diag" | "diagnosis" => hint.to_lowercase().contains(val),
+                        "isp" => r.isp.to_lowercase().contains(val),
+                        "loc" | "location" => r.location.to_lowercase().contains(val),
+                        "server" | "srv" => r.server.to_lowercase().contains(val),
+                        "edge" | "node" => r.edge.to_lowercase().contains(val),
+                        "iface" | "if" => r.iface.to_lowercase().contains(val),
+                        "vpn" => r.vpn.to_lowercase().contains(val),
+                        _ => false,
+                    };
+                }
+
+                r.id.to_string().contains(&q)
+                    || r.tested_at.to_lowercase().contains(&q)
+                    || r.isp.to_lowercase().contains(&q)
+                    || r.location.to_lowercase().contains(&q)
+                    || r.server.to_lowercase().contains(&q)
+                    || r.edge.to_lowercase().contains(&q)
+                    || r.iface.to_lowercase().contains(&q)
+                    || r.vpn.to_lowercase().contains(&q)
+                    || grade.to_lowercase().contains(&q)
+                    || hint.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let desc = self.hist_desc;
+        let id_rank = |id: i64| -> u8 {
+            if let Some(iq) = id_query.filter(|s| !s.is_empty()) {
+                let s = id.to_string();
+                if s == iq {
+                    0
+                } else if s.starts_with(iq) {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                0
+            }
+        };
+        idxs.sort_by(|&a, &b| {
+            let ra = &self.rows[a];
+            let rb = &self.rows[b];
+            if let Some(iq) = id_query.filter(|s| !s.is_empty()) {
+                let _ = iq;
+                let rank_ord = id_rank(ra.id).cmp(&id_rank(rb.id));
+                if rank_ord != std::cmp::Ordering::Equal {
+                    return rank_ord;
+                }
+            }
+            let ord = match self.hist_sort {
+                HistorySort::Id => ra.id.cmp(&rb.id),
+                HistorySort::Ping => ra.ping_ms.total_cmp(&rb.ping_ms),
+                HistorySort::Jitter => ra
+                    .jitter_ms
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&rb.jitter_ms.unwrap_or(f64::INFINITY)),
+                HistorySort::Down => ra.download_mbps.total_cmp(&rb.download_mbps),
+                HistorySort::Up => ra.upload_mbps.total_cmp(&rb.upload_mbps),
+                HistorySort::Loss => ra
+                    .packet_loss_pct
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&rb.packet_loss_pct.unwrap_or(f64::INFINITY)),
+                HistorySort::Score => score_rank_opt(ra).cmp(&score_rank_opt(rb)),
+            };
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
+        idxs
     }
 
     fn server_display_parts(&self, server_id: &str) -> (String, String) {
@@ -406,24 +694,92 @@ impl BlipTuiApp {
         }
     }
 
-    fn handle_key(&mut self, code: KeyCode) -> bool {
+    fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        let is_ctrl_f = modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(code, KeyCode::Char('f' | 'F'));
+        if self.hist_filtering {
+            if is_ctrl_f {
+                self.hist_filtering = false;
+                self.hist_tab_base = None;
+                self.hist_tab_idx = 0;
+                return false;
+            }
+            match code {
+                KeyCode::Esc => {
+                    self.hist_filter.clear();
+                    self.hist_filtering = false;
+                    self.hist_tab_base = None;
+                    self.hist_tab_idx = 0;
+                    self.selected_idx = 0;
+                    self.scroll_offset = 0;
+                }
+                KeyCode::Enter => {
+                    self.hist_filtering = false;
+                    self.hist_tab_base = None;
+                    self.hist_tab_idx = 0;
+                    self.selected_idx = 0;
+                    self.scroll_offset = 0;
+                }
+                KeyCode::Backspace => {
+                    self.hist_filter.pop();
+                    self.hist_tab_base = None;
+                    self.hist_tab_idx = 0;
+                    self.selected_idx = 0;
+                    self.scroll_offset = 0;
+                }
+                KeyCode::Tab => {
+                    if self.hist_filter.trim_start().starts_with('@') {
+                        let raw_after_at = self.hist_filter.trim_start()[1..].to_string();
+                        if !raw_after_at.contains(|c: char| SCOPED_SEPARATORS.contains(&c))
+                            || self.hist_tab_base.is_some()
+                        {
+                            let base = self
+                                .hist_tab_base
+                                .clone()
+                                .unwrap_or_else(|| raw_after_at.clone());
+                            let matches = matching_filter_fields(&base);
+                            if !matches.is_empty() {
+                                let idx = self.hist_tab_idx % matches.len();
+                                self.hist_filter = format!("@{}:", matches[idx]);
+                                self.hist_tab_base = Some(base);
+                                self.hist_tab_idx = (idx + 1) % matches.len();
+                                self.selected_idx = 0;
+                                self.scroll_offset = 0;
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.hist_filter.push(c);
+                    self.hist_tab_base = None;
+                    self.hist_tab_idx = 0;
+                    self.selected_idx = 0;
+                    self.scroll_offset = 0;
+                }
+                _ => {}
+            }
+            return false;
+        }
+
         if self.modal == ModalKind::Detail {
             match code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q' | 'c' | 'C') => {
                     self.modal = ModalKind::None;
                 }
                 KeyCode::Up | KeyCode::Left => {
-                    if !self.rows.is_empty() {
+                    let len = self.visible_row_indices().len();
+                    if len > 0 {
                         self.selected_idx = if self.selected_idx == 0 {
-                            self.rows.len() - 1
+                            len - 1
                         } else {
                             self.selected_idx - 1
                         };
                     }
                 }
                 KeyCode::Down | KeyCode::Right => {
-                    if !self.rows.is_empty() {
-                        self.selected_idx = (self.selected_idx + 1) % self.rows.len();
+                    let len = self.visible_row_indices().len();
+                    if len > 0 {
+                        self.selected_idx = (self.selected_idx + 1) % len;
                     }
                 }
                 KeyCode::Char('p' | 'P') => {
@@ -650,20 +1006,40 @@ impl BlipTuiApp {
                 }
             }
             KeyCode::Enter => {
-                if !self.rows.is_empty() {
+                if !self.visible_row_indices().is_empty() {
                     self.modal = ModalKind::Detail;
                 }
+            }
+            KeyCode::Char('o') => {
+                self.hist_sort = self.hist_sort.next();
+                self.hist_desc = self.hist_sort.default_desc();
+                self.selected_idx = 0;
+                self.scroll_offset = 0;
+            }
+            KeyCode::Char('O') => {
+                self.hist_desc = !self.hist_desc;
+                self.selected_idx = 0;
+                self.scroll_offset = 0;
+            }
+            KeyCode::Char('f' | 'F' | '/') => {
+                self.hist_filtering = true;
+                self.hist_tab_base = None;
+                self.hist_tab_idx = 0;
+                self.selected_idx = 0;
+                self.scroll_offset = 0;
             }
             KeyCode::Char('?') => {
                 self.modal = ModalKind::Explain;
             }
             KeyCode::Char('d' | 'D') => {
-                if !self.rows.is_empty() && self.selected_idx < self.rows.len() {
-                    let id = self.rows[self.selected_idx].id;
+                let vis = self.visible_row_indices();
+                if let Some(&real_idx) = vis.get(self.selected_idx) {
+                    let id = self.rows[real_idx].id;
                     let _ = self.store.delete(id);
                     self.rows = self.store.fetch_all().unwrap_or_default();
-                    if self.selected_idx >= self.rows.len() && !self.rows.is_empty() {
-                        self.selected_idx = self.rows.len() - 1;
+                    let new_len = self.visible_row_indices().len();
+                    if self.selected_idx >= new_len && new_len > 0 {
+                        self.selected_idx = new_len - 1;
                     }
                     if !self.testing {
                         if let Ok(mut st) = self.runner.state.lock() {
@@ -1845,26 +2221,128 @@ impl BlipTuiApp {
         ])
         .alignment(Alignment::Right);
 
-        let mut block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(border_type)
-            .padding(Padding::horizontal(1))
-            .border_style(Style::default().fg(colors.muted))
-            .title(Span::styled(
+        let visible = self.visible_row_indices();
+        let arrow = if self.hist_desc {
+            if use_unicode() { "▼" } else { "v" }
+        } else if use_unicode() {
+            "▲"
+        } else {
+            "^"
+        };
+        let q_trim = self.hist_filter.trim().to_lowercase();
+        let unknown_scoped_field = parse_scoped_filter(&q_trim)
+            .map(|(f, _)| !is_known_filter_field(f))
+            .unwrap_or(false);
+        let tab_hint = if self.hist_filtering && q_trim.starts_with('@') && parse_scoped_filter(&q_trim).is_none() {
+            let matches = matching_filter_fields(&q_trim[1..]);
+            if matches.is_empty() {
+                Some("unknown".to_string())
+            } else {
+                let preview: Vec<&str> = matches.iter().copied().take(3).collect();
+                let more = if matches.len() > 3 { "…" } else { "" };
+                Some(format!("Tab→ {}{more}", preview.join(" ")))
+            }
+        } else {
+            None
+        };
+        let title_sep = if use_unicode() { " · " } else { " | " };
+        let mut title_spans = vec![
+            Span::styled(
                 " HISTORY ",
                 Style::default()
                     .fg(colors.white)
                     .add_modifier(Modifier::BOLD),
-            ))
+            ),
+            Span::styled(title_sep, Style::default().fg(colors.muted)),
+            Span::styled(
+                to_ascii(&format!("[o] {} {arrow}", self.hist_sort.label())),
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(title_sep, Style::default().fg(colors.muted)),
+        ];
+        if self.hist_filtering {
+            let filter_col = if unknown_scoped_field
+                || (tab_hint.as_deref() == Some("unknown"))
+                || (!q_trim.is_empty() && visible.is_empty())
+            {
+                colors.warn
+            } else {
+                colors.white
+            };
+            title_spans.push(Span::styled(
+                to_ascii(&format!("[Filter: {}_]", self.hist_filter)),
+                Style::default().fg(filter_col).add_modifier(Modifier::BOLD),
+            ));
+            if let Some(hint) = &tab_hint {
+                title_spans.push(Span::styled(
+                    to_ascii(&format!(" {hint}")),
+                    Style::default().fg(if hint == "unknown" {
+                        colors.warn
+                    } else {
+                        colors.muted
+                    }),
+                ));
+            } else if unknown_scoped_field {
+                title_spans.push(Span::styled(
+                    " (unknown field)",
+                    Style::default().fg(colors.warn),
+                ));
+            }
+            title_spans.push(Span::raw(" "));
+        } else if !self.hist_filter.is_empty() {
+            let filter_col = if unknown_scoped_field || visible.is_empty() {
+                colors.warn
+            } else {
+                colors.accent
+            };
+            title_spans.push(Span::styled(
+                to_ascii(&format!(
+                    "[Filter: {} · {}/{}] ",
+                    self.hist_filter,
+                    visible.len(),
+                    self.rows.len()
+                )),
+                Style::default().fg(filter_col).add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            title_spans.push(Span::styled(
+                "[/] Filter ",
+                Style::default().fg(colors.muted),
+            ));
+        }
+
+        let border_col = if self.hist_filtering {
+            if unknown_scoped_field
+                || tab_hint.as_deref() == Some("unknown")
+                || (!q_trim.is_empty() && visible.is_empty())
+            {
+                colors.warn
+            } else {
+                colors.accent
+            }
+        } else if !self.hist_filter.is_empty() && (unknown_scoped_field || visible.is_empty()) {
+            colors.warn
+        } else {
+            colors.muted
+        };
+
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .padding(Padding::horizontal(1))
+            .border_style(Style::default().fg(border_col))
+            .title(Line::from(title_spans))
             .title_top(stats_title);
 
         let est_list_h = area.height.saturating_sub(4) as usize;
-        if self.rows.len() > est_list_h && est_list_h > 0 {
-            let start = (self.scroll_offset + 1).min(self.rows.len());
-            let end = (self.scroll_offset + est_list_h).min(self.rows.len());
+        if visible.len() > est_list_h && est_list_h > 0 {
+            let start = (self.scroll_offset + 1).min(visible.len());
+            let end = (self.scroll_offset + est_list_h).min(visible.len());
             block = block.title_bottom(
                 Line::from(Span::styled(
-                    to_ascii(&format!(" {start}–{end} / {} ", self.rows.len())),
+                    to_ascii(&format!(" {start}–{end} / {} ", visible.len())),
                     Style::default().fg(colors.muted),
                 ))
                 .alignment(Alignment::Right),
@@ -1878,49 +2356,265 @@ impl BlipTuiApp {
             return;
         }
 
-        let compact = inner.width < 100;
-        let show_p95 = !compact && inner.width >= 132;
-        let show_server = !compact && inner.width >= 150;
+        let trunc_cell = |s: &str, max_w: usize, uni: bool| -> String {
+            let count = s.chars().count();
+            if count <= max_w {
+                s.to_string()
+            } else if max_w <= 1 {
+                s.chars().take(max_w).collect()
+            } else {
+                let ell = if uni { "…" } else { "." };
+                let cut: String = s.chars().take(max_w - 1).collect();
+                format!("{cut}{ell}")
+            }
+        };
+
+        let avail_w = inner.width as usize;
+        let compact = avail_w < 122;
+        let show_bloat = !compact || avail_w >= 87;
+        let show_hint = !compact || avail_w >= 98;
+        let show_mb = !compact || avail_w >= 107;
+        let show_p95 = !compact && avail_w >= 133;
+        let show_server = !compact && avail_w >= 151;
+        let show_edge = !compact && avail_w >= 159;
+        let show_iface = !compact && avail_w >= 175;
+        let show_isp = !compact && avail_w >= 196;
+
+        let mut server_w: usize = if show_server { 16 } else { 0 };
+        let mut iface_w: usize = if show_iface { 14 } else { 0 };
+        let mut isp_w: usize = if show_isp { 19 } else { 0 };
+        let edge_w: usize = if show_edge { 6 } else { 0 };
+
+        let gap_count = if compact {
+            7 + usize::from(show_bloat) + usize::from(show_hint) + usize::from(show_mb)
+        } else {
+            11 + usize::from(show_p95)
+                + usize::from(show_server)
+                + usize::from(show_edge)
+                + usize::from(show_iface)
+                + usize::from(show_isp)
+        };
+        let mut base_w = if compact {
+            // prefix(2) + #(3) + Date(11) + Ping(8) + Jitter(8) + Down(8) + Up(8) + Loss(6) + Score(6)
+            let mut w = 60 + gap_count * 2;
+            if show_mb {
+                w += 7;
+            }
+            if show_bloat {
+                w += 11;
+            }
+            if show_hint {
+                w += 9;
+            }
+            w
+        } else {
+            let mut w = 100 + 11 * 2; // base wide columns + 11 gaps
+            if show_p95 {
+                w += 9 + 2;
+            }
+            if show_server {
+                w += server_w + 2;
+            }
+            if show_edge {
+                w += edge_w + 2;
+            }
+            if show_iface {
+                w += iface_w + 2;
+            }
+            if show_isp {
+                w += isp_w + 2;
+            }
+            w
+        };
+
+        let mut extra = avail_w.saturating_sub(base_w);
+        if show_server && extra > 0 {
+            let add = extra.min(12);
+            server_w += add;
+            base_w += add;
+            extra -= add;
+        }
+        if show_iface && extra > 0 {
+            let add = extra.min(6);
+            iface_w += add;
+            base_w += add;
+            extra -= add;
+        }
+        if show_isp && extra > 0 {
+            isp_w += extra;
+            base_w += extra;
+            extra = 0;
+        }
+
+        // Distribute modest extra breathing room across gaps and pin Score flush right.
+        let gap_bonus = if !show_isp && gap_count > 0 {
+            (extra / gap_count).min(2)
+        } else {
+            0
+        };
+        let gap_w = 2 + gap_bonus;
+        let used_with_gaps = base_w + gap_bonus * gap_count;
+        let score_pad = avail_w.saturating_sub(used_with_gaps);
+        let gap_str = " ".repeat(gap_w);
+        let score_gap_str = " ".repeat(gap_w + score_pad);
+
         let peak_id = self
             .rows
             .iter()
             .max_by(|a, b| a.download_mbps.total_cmp(&b.download_mbps))
             .map(|r| r.id);
 
-        let mut hdr = if compact {
-            format!(
-                "  {:>3}  {:<11}  {:>8}  {:>8}  {:>8}  {:>8}  {:>6}  {:^6}",
-                "#", "Date", "Ping", "Jitter", "↓ Down", "↑ Up", "Loss", "Score"
-            )
-        } else {
-            format!(
-                "  {:>3}  {:<16}  {:>8}  {:>8}  {:>12}  {:>12}  {:>7}  {:>11}  {:>6}  {:<9}",
-                "#", "Date & Time", "Ping", "Jitter", "↓ Down", "↑ Up", "↓/↑ MB", "↓/↑ Bloat", "Loss", "Hint"
-            )
+        let hdr_base_style = Style::default()
+            .fg(colors.muted)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        let hdr_sort_style = Style::default()
+            .fg(colors.accent)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        let col_style = |sort: HistorySort| -> Style {
+            if self.hist_sort == sort {
+                hdr_sort_style
+            } else {
+                hdr_base_style
+            }
         };
-        if show_p95 {
-            hdr.push_str(&format!("  {:>9}", "↓/↑ p95"));
+
+        let mut hdr_spans: Vec<Span<'static>> = vec![
+            Span::styled("  ", hdr_base_style),
+            Span::styled(format!("{:>3}", "#"), col_style(HistorySort::Id)),
+            Span::styled(gap_str.clone(), hdr_base_style),
+        ];
+        if compact {
+            hdr_spans.push(Span::styled(format!("{:<11}", "Date"), hdr_base_style));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(format!("{:>8}", "Ping"), col_style(HistorySort::Ping)));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:>8}", "Jitter"),
+                col_style(HistorySort::Jitter),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>8}", "↓ Down")),
+                col_style(HistorySort::Down),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>8}", "↑ Up")),
+                col_style(HistorySort::Up),
+            ));
+            if show_mb {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    to_ascii(&format!("{:>7}", "↓/↑ MB")),
+                    hdr_base_style,
+                ));
+            }
+            if show_bloat {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    to_ascii(&format!("{:>11}", "↓/↑ Bloat")),
+                    hdr_base_style,
+                ));
+            }
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:>6}", "Loss"),
+                col_style(HistorySort::Loss),
+            ));
+            if show_hint {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(format!("{:<9}", "Hint"), hdr_base_style));
+            }
+            hdr_spans.push(Span::styled(score_gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:^6}", "Score"),
+                col_style(HistorySort::Score),
+            ));
+        } else {
+            hdr_spans.push(Span::styled(format!("{:<16}", "Date & Time"), hdr_base_style));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(format!("{:>8}", "Ping"), col_style(HistorySort::Ping)));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:>8}", "Jitter"),
+                col_style(HistorySort::Jitter),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>12}", "↓ Down")),
+                col_style(HistorySort::Down),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>12}", "↑ Up")),
+                col_style(HistorySort::Up),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>7}", "↓/↑ MB")),
+                hdr_base_style,
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>11}", "↓/↑ Bloat")),
+                hdr_base_style,
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:>6}", "Loss"),
+                col_style(HistorySort::Loss),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(format!("{:<9}", "Hint"), hdr_base_style));
+            if show_p95 {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    to_ascii(&format!("{:>9}", "↓/↑ p95")),
+                    hdr_base_style,
+                ));
+            }
+            if show_server {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    format!("{:<width$}", "Server", width = server_w),
+                    hdr_base_style,
+                ));
+            }
+            if show_edge {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    format!("{:<width$}", "Edge", width = edge_w),
+                    hdr_base_style,
+                ));
+            }
+            if show_iface {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    format!("{:<width$}", "Interface", width = iface_w),
+                    hdr_base_style,
+                ));
+            }
+            if show_isp {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    format!("{:<width$}", "ISP & Location", width = isp_w),
+                    hdr_base_style,
+                ));
+            }
+            hdr_spans.push(Span::styled(score_gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:^6}", "Score"),
+                col_style(HistorySort::Score),
+            ));
         }
-        if show_server {
-            hdr.push_str(&format!("  {:<16}", "Server"));
-        }
-        if !compact {
-            hdr.push_str(&format!("  {:^6}", "Score"));
-        }
-        let hdr = to_ascii(&hdr);
-        let mut hdr_padded = hdr;
-        let hdr_len = hdr_padded.chars().count();
-        if (inner.width as usize) > hdr_len {
-            hdr_padded.push_str(&" ".repeat((inner.width as usize) - hdr_len));
+
+        let hdr_len: usize = hdr_spans.iter().map(|s| s.content.chars().count()).sum();
+        if avail_w > hdr_len {
+            hdr_spans.push(Span::styled(" ".repeat(avail_w - hdr_len), hdr_base_style));
         }
 
         f.render_widget(
-            Paragraph::new(Span::styled(
-                hdr_padded,
-                Style::default()
-                    .fg(colors.muted)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            )),
+            Paragraph::new(Line::from(hdr_spans)),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
 
@@ -1934,13 +2628,13 @@ impl BlipTuiApp {
             self.scroll_offset = self.selected_idx + 1 - list_h;
         }
 
-        for (vis_idx, row) in self
-            .rows
+        for (vis_idx, &real_idx) in visible
             .iter()
             .skip(self.scroll_offset)
             .take(list_h)
             .enumerate()
         {
+            let row = &self.rows[real_idx];
             let actual_idx = self.scroll_offset + vis_idx;
             let selected = actual_idx == self.selected_idx;
             let is_peak = peak_id == Some(row.id) && self.rows.len() > 1;
@@ -1972,14 +2666,14 @@ impl BlipTuiApp {
             let fmt_speed = |mbps: f64| -> String {
                 if compact {
                     if mbps >= 1000.0 {
-                        format!("{:>6.1} M  ", mbps)
+                        format!("{:>6.1} M", mbps)
                     } else {
-                        format!("{:>6.2} M  ", mbps)
+                        format!("{:>6.2} M", mbps)
                     }
                 } else if mbps >= 1000.0 {
-                    format!("{:>7.1} Mbps  ", mbps)
+                    format!("{:>7.1} Mbps", mbps)
                 } else {
-                    format!("{:>7.2} Mbps  ", mbps)
+                    format!("{:>7.2} Mbps", mbps)
                 }
             };
 
@@ -2051,7 +2745,7 @@ impl BlipTuiApp {
 
             let mut cols_data: Vec<(String, Style)> = vec![
                 (prefix, style_cell(prefix_col, selected)),
-                (format!("{:>3}  ", row.id), style_cell(colors.muted, false)),
+                (format!("{:>3}{gap_str}", row.id), style_cell(colors.muted, false)),
             ];
 
             let disp_dt = if let Some((d, t)) = row.tested_at.split_once(' ') {
@@ -2060,37 +2754,73 @@ impl BlipTuiApp {
                 } else {
                     d
                 };
-                format!("{short_d} {t}  ")
+                format!("{short_d} {t}{gap_str}")
+            } else if compact {
+                format!("{:<11}{gap_str}", row.tested_at)
             } else {
-                format!("{:<16}  ", row.tested_at)
+                format!("{:<16}{gap_str}", row.tested_at)
             };
             cols_data.push((disp_dt, style_cell(colors.muted, false)));
 
             cols_data.push((
-                format!("{:>5.1} ms  ", row.ping_ms),
+                format!("{:>5.1} ms{gap_str}", row.ping_ms),
                 style_cell(colors.warn, false),
             ));
 
+            let jit_str = row
+                .jitter_ms
+                .map(|j| format!("{j:>5.1} ms{gap_str}"))
+                .unwrap_or_else(|| format!("{:>8}{gap_str}", "—"));
+            cols_data.push((jit_str, style_cell(colors.accent, false)));
+            cols_data.push((
+                format!("{}{gap_str}", fmt_speed(row.download_mbps)),
+                style_cell(colors.down, true),
+            ));
+            cols_data.push((
+                format!("{}{gap_str}", fmt_speed(row.upload_mbps)),
+                style_cell(colors.up, true),
+            ));
+
             if compact {
-                let jit_str = row
-                    .jitter_ms
-                    .map(|j| format!("{j:>5.1} ms  "))
-                    .unwrap_or_else(|| format!("{:>8}  ", "—"));
-                cols_data.push((jit_str, style_cell(colors.accent, false)));
-                cols_data.push((fmt_speed(row.download_mbps), style_cell(colors.down, true)));
-                cols_data.push((fmt_speed(row.upload_mbps), style_cell(colors.up, true)));
-                cols_data.push((format!("{loss_str}  "), style_cell(loss_col, false)));
+                if show_mb {
+                    cols_data.push((
+                        format!("{:>3.0}/{:<3.0}{gap_str}", row.down_mb, row.up_mb),
+                        style_cell(colors.muted, false),
+                    ));
+                }
+                if show_bloat {
+                    let bloat_pair = match (
+                        score_obj.as_ref().and_then(|b| b.down_bloat_ms),
+                        score_obj.as_ref().and_then(|b| b.up_bloat_ms),
+                    ) {
+                        (Some(d), Some(u)) => {
+                            format!("{:>5}/{:<5}", format!("+{d:.0}"), format!("+{u:.0}"))
+                        }
+                        (Some(d), None) => format!("{:>5}/{:<5}", format!("+{d:.0}"), "—"),
+                        (None, Some(u)) => format!("{:>5}/{:<5}", "—", format!("+{u:.0}")),
+                        (None, None) => format!("{:>11}", "—"),
+                    };
+                    cols_data.push((format!("{bloat_pair}{gap_str}"), style_cell(colors.muted, false)));
+                }
+                cols_data.push((loss_str, style_cell(loss_col, false)));
+                if show_hint {
+                    let (hint_txt, hint_col) = match row.diagnosis.as_deref() {
+                        Some(d) if d.contains("Clean") => ("Clean", colors.down),
+                        Some(d) if d.contains("local") => ("Local", colors.warn),
+                        Some(d) if d.contains("upstream") => ("Upstream", colors.warn),
+                        Some(d) if d.contains("Mixed") => ("Mixed", colors.warn),
+                        _ => ("—", colors.muted),
+                    };
+                    cols_data.push((
+                        format!("{gap_str}{hint_txt:<9}"),
+                        style_cell(hint_col, false),
+                    ));
+                }
+                cols_data.push((score_gap_str.clone(), style_cell(colors.muted, false)));
                 cols_data.push((score_cell, score_style));
             } else {
-                let jit_str = row
-                    .jitter_ms
-                    .map(|j| format!("{j:>5.1} ms  "))
-                    .unwrap_or_else(|| format!("{:>8}  ", "—"));
-                cols_data.push((jit_str, style_cell(colors.accent, false)));
-                cols_data.push((fmt_speed(row.download_mbps), style_cell(colors.down, true)));
-                cols_data.push((fmt_speed(row.upload_mbps), style_cell(colors.up, true)));
                 cols_data.push((
-                    format!("{:>3.0}/{:<3.0}  ", row.down_mb, row.up_mb),
+                    format!("{:>3.0}/{:<3.0}{gap_str}", row.down_mb, row.up_mb),
                     style_cell(colors.muted, false),
                 ));
                 let bloat_pair = match (
@@ -2102,8 +2832,8 @@ impl BlipTuiApp {
                     (None, Some(u)) => format!("{:>5}/{:<5}", "—", format!("+{u:.0}")),
                     (None, None) => format!("{:>11}", "—"),
                 };
-                cols_data.push((format!("{bloat_pair}  "), style_cell(colors.muted, false)));
-                cols_data.push((format!("{loss_str}  "), style_cell(loss_col, false)));
+                cols_data.push((format!("{bloat_pair}{gap_str}"), style_cell(colors.muted, false)));
+                cols_data.push((format!("{loss_str}{gap_str}"), style_cell(loss_col, false)));
 
                 let (hint_txt, hint_col) = match row.diagnosis.as_deref() {
                     Some(d) if d.contains("Clean") => ("Clean", colors.down),
@@ -2121,20 +2851,14 @@ impl BlipTuiApp {
                         (None, Some(u)) => format!("{:>4}/{:<4.0}", "—", u),
                         (None, None) => format!("{:>9}", "—"),
                     };
-                    cols_data.push((format!("  {p95_pair}"), style_cell(colors.muted, false)));
+                    cols_data.push((format!("{gap_str}{p95_pair}"), style_cell(colors.muted, false)));
                 }
                 if show_server {
                     let srv_txt = if self.privacy {
-                        "░░░░░░░░░░░░".to_string()
+                        trunc_cell("░░░░░░░░░░░░", server_w, uni)
                     } else {
                         let (srv_name, _) = self.server_display_parts(&row.server);
-                        if srv_name.chars().count() > 16 {
-                            let ell = if uni { "…" } else { "." };
-                            let cut: String = srv_name.chars().take(15).collect();
-                            format!("{cut}{ell}")
-                        } else {
-                            srv_name
-                        }
+                        trunc_cell(&srv_name, server_w, uni)
                     };
                     let srv_col = if self.privacy {
                         colors.warn
@@ -2143,9 +2867,65 @@ impl BlipTuiApp {
                     } else {
                         colors.accent
                     };
-                    cols_data.push((format!("  {srv_txt:<16}"), style_cell(srv_col, false)));
+                    cols_data.push((
+                        format!("{gap_str}{srv_txt:<width$}", width = server_w),
+                        style_cell(srv_col, false),
+                    ));
                 }
-                cols_data.push(("  ".to_string(), style_cell(colors.muted, false)));
+                if show_edge {
+                    let edge_txt = if self.privacy {
+                        "░░░".to_string()
+                    } else {
+                        let e = format_edge_node(&row.edge, false);
+                        let code = e.split_whitespace().next().unwrap_or("—");
+                        trunc_cell(code, edge_w, uni)
+                    };
+                    let edge_col = if self.privacy {
+                        colors.warn
+                    } else {
+                        colors.accent
+                    };
+                    cols_data.push((
+                        format!("{gap_str}{edge_txt:<width$}", width = edge_w),
+                        style_cell(edge_col, false),
+                    ));
+                }
+                if show_iface {
+                    let (ci, _cv) = split_legacy_iface_vpn(&row.iface, &row.vpn);
+                    let iface_txt = if self.privacy {
+                        trunc_cell(&to_ascii(&mask_iface(&ci)), iface_w, uni)
+                    } else {
+                        trunc_cell(&to_ascii(&ci), iface_w, uni)
+                    };
+                    cols_data.push((
+                        format!("{gap_str}{iface_txt:<width$}", width = iface_w),
+                        style_cell(colors.accent, false),
+                    ));
+                }
+                if show_isp {
+                    let isp_txt = if self.privacy {
+                        trunc_cell("░░░░░░░░░░░░", isp_w, uni)
+                    } else {
+                        let combined = if row.location.is_empty() {
+                            row.isp.clone()
+                        } else if row.isp.is_empty() {
+                            row.location.clone()
+                        } else {
+                            format!("{} · {}", row.isp, row.location)
+                        };
+                        trunc_cell(&to_ascii(&combined), isp_w, uni)
+                    };
+                    let isp_col = if self.privacy {
+                        colors.warn
+                    } else {
+                        colors.white
+                    };
+                    cols_data.push((
+                        format!("{gap_str}{isp_txt:<width$}", width = isp_w),
+                        style_cell(isp_col, false),
+                    ));
+                }
+                cols_data.push((score_gap_str.clone(), style_cell(colors.muted, false)));
                 cols_data.push((score_cell, score_style));
             }
 
@@ -2163,21 +2943,26 @@ impl BlipTuiApp {
             f.render_widget(Paragraph::new(Line::from(spans)), row_rect);
         }
 
-        if self.rows.is_empty() && list_h > 0 {
+        if visible.is_empty() && list_h > 0 {
             let empty_y = inner.y + 1 + (list_h as u16 / 2);
+            let empty_msg = if self.rows.is_empty() {
+                "No speed tests recorded yet — press [R] to start"
+            } else {
+                "No runs match filter — press [F] to edit or [Esc] to clear"
+            };
             f.render_widget(
-                Paragraph::new(Span::styled(
-                    "No speed tests recorded yet — press [R] to start",
-                    Style::default().fg(colors.muted),
-                ))
-                .alignment(Alignment::Center),
+                Paragraph::new(Span::styled(empty_msg, Style::default().fg(colors.muted)))
+                    .alignment(Alignment::Center),
                 Rect::new(inner.x, empty_y, inner.width, 1),
             );
         }
 
         // Bottom preview bar inside history box
         if show_preview {
-            if let Some(sel) = self.rows.get(self.selected_idx) {
+            if let Some(sel) = visible
+                .get(self.selected_idx)
+                .and_then(|&i| self.rows.get(i))
+            {
             let (ci, cv) = split_legacy_iface_vpn(&sel.iface, &sel.vpn);
             let sep = Span::styled(to_ascii(" • "), Style::default().fg(colors.muted));
             let mut preview_spans = vec![Span::styled(
@@ -2342,9 +3127,11 @@ impl BlipTuiApp {
         colors: &TuiColors,
         border_type: BorderType,
     ) {
-        let Some(row) = self.rows.get(self.selected_idx) else {
+        let vis = self.visible_row_indices();
+        let Some(&real_idx) = vis.get(self.selected_idx) else {
             return;
         };
+        let row = &self.rows[real_idx];
         let two_col = area.width >= 88;
         let w = if two_col {
             84u16.min(area.width.saturating_sub(4))
@@ -3066,7 +3853,7 @@ pub fn run_tui(
 
             if event::poll(Duration::from_millis(80))? {
                 if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press && app.handle_key(key.code) {
+                    if key.kind == KeyEventKind::Press && app.handle_key(key.code, key.modifiers) {
                         break;
                     }
                 }
