@@ -14,13 +14,14 @@ mod update;
 use clap::Parser;
 
 use crate::cli::{
-    render_man_page, resolve_cli_format, run_cli_check_update, run_cli_explain, run_cli_history,
-    run_cli_list_servers, run_cli_test, run_install_desktop, run_uninstall_desktop, CliArgs,
-    OutputFormat,
+    render_man_page, resolve_cli_format, run_cli_check_update, run_cli_explain, run_cli_export,
+    run_cli_history, run_cli_history_export_stdout, run_cli_list_servers, run_cli_test,
+    run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat,
 };
 use crate::config::{load_config, resolve_settings, CliOverrides, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
 use crate::doctor::run_doctor;
+use crate::export::ExportFormat;
 use crate::servers::{
     default_servers_cache_path, load_server_catalog_with_custom, resolve_server, ServerSpec,
 };
@@ -117,7 +118,47 @@ fn main() {
         std::process::exit(code);
     }
 
+    if let Some(ref export_path) = args.export {
+        let format_hint = if args.csv || args.format == Some(OutputFormat::Csv) {
+            Some(ExportFormat::Csv)
+        } else if args.md {
+            Some(ExportFormat::Markdown)
+        } else if as_json {
+            Some(ExportFormat::Json)
+        } else {
+            None
+        };
+        let code = run_cli_export(
+            export_path,
+            args.history.unwrap_or(0),
+            settings.privacy,
+            &settings.db,
+            format_hint,
+            as_json,
+            args.server.as_deref(),
+        );
+        std::process::exit(code);
+    }
+
     if let Some(limit) = args.history {
+        if args.csv || args.format == Some(OutputFormat::Csv) {
+            std::process::exit(run_cli_history_export_stdout(
+                limit,
+                settings.privacy,
+                &settings.db,
+                ExportFormat::Csv,
+                args.server.as_deref(),
+            ));
+        }
+        if args.md {
+            std::process::exit(run_cli_history_export_stdout(
+                limit,
+                settings.privacy,
+                &settings.db,
+                ExportFormat::Markdown,
+                args.server.as_deref(),
+            ));
+        }
         let code = run_cli_history(
             limit,
             settings.privacy,

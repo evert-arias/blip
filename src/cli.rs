@@ -13,6 +13,7 @@ use crate::constants::{
     split_legacy_iface_vpn, to_ascii, MASK_ASCII, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase};
+use crate::export::{atomic_write_file, render_export, ExportFormat};
 use crate::history::{DelayMetrics, HistoryStore};
 use crate::servers::{filter_servers, normalize_country_input, ServerSpec};
 use crate::theme::{get_theme, THEME_ORDER};
@@ -93,6 +94,20 @@ pub struct CliArgs {
 
     #[arg(long = "history", num_args = 0..=1, default_missing_value = "20", value_name = "N", help = "Print saved test history from SQLite to stdout (default: 20 runs, 0 for all)")]
     pub history: Option<usize>,
+
+    #[arg(
+        long = "export",
+        value_name = "PATH",
+        help = "Export saved test history to PATH (.csv, .json, or .md; respects --history, --server, --privacy, --db)"
+    )]
+    pub export: Option<PathBuf>,
+
+    #[arg(
+        long = "md",
+        conflicts_with_all = ["simple", "csv", "json"],
+        help = "Output history as Markdown table (use with --history or --export)"
+    )]
+    pub md: bool,
 
     #[arg(short = 's', long = "size", value_parser = clap::value_parser!(u32).range(25..=100), help = "Test preset (legacy MB alias): 25 (Quick 4s), 50 (Standard 8s, default), or 100 (Extended 12s)")]
     pub size: Option<u32>,
@@ -1133,6 +1148,86 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
             out.style("  (cached result; github.com was unreachable)", &["muted"])
         );
     }
+    0
+}
+
+pub fn run_cli_export(
+    path: &Path,
+    limit: usize,
+    privacy: bool,
+    db_path: &Path,
+    format_hint: Option<ExportFormat>,
+    as_json: bool,
+    server_filter: Option<&str>,
+) -> i32 {
+    let format = ExportFormat::from_extension(path)
+        .or(format_hint)
+        .unwrap_or(ExportFormat::Csv);
+    let raw_rows = HistoryStore::open(db_path)
+        .and_then(|s| s.fetch_all())
+        .unwrap_or_default();
+    let all_rows = filter_history_by_server(&raw_rows, server_filter);
+    let shown_rows = if limit > 0 {
+        &all_rows[..all_rows.len().min(limit)]
+    } else {
+        &all_rows[..]
+    };
+    let content = render_export(shown_rows, format, privacy);
+    match atomic_write_file(path, &content) {
+        Ok(()) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "path": path.to_string_lossy(),
+                    "format": format.label().to_lowercase(),
+                    "count": shown_rows.len(),
+                    "privacy_mode": privacy,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                println!(
+                    "Exported {} run(s) as {} -> {}",
+                    shown_rows.len(),
+                    format.label(),
+                    path.display()
+                );
+            }
+            0
+        }
+        Err(e) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "error": e.to_string(),
+                    "path": path.to_string_lossy(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                eprintln!("blip: export failed ({}): {e}", path.display());
+            }
+            1
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cli_history_export_stdout(
+    limit: usize,
+    privacy: bool,
+    db_path: &Path,
+    format: ExportFormat,
+    server_filter: Option<&str>,
+) -> i32 {
+    let raw_rows = HistoryStore::open(db_path)
+        .and_then(|s| s.fetch_all())
+        .unwrap_or_default();
+    let all_rows = filter_history_by_server(&raw_rows, server_filter);
+    let shown_rows = if limit > 0 {
+        &all_rows[..all_rows.len().min(limit)]
+    } else {
+        &all_rows[..]
+    };
+    print!("{}", render_export(shown_rows, format, privacy));
     0
 }
 
