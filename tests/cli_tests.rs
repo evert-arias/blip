@@ -59,9 +59,11 @@ fn test_cli_subprocess_modes() {
     assert_eq!(hist["ok"], true);
     assert_eq!(hist["total_runs"], 1);
     assert_eq!(hist["privacy_mode"], true);
-    assert_eq!(hist["runs"][0]["ip"], "░░░.░░░.░░░.░░░");
-    assert_eq!(hist["runs"][0]["vpn"], "░░░");
-    assert_eq!(hist["runs"][0]["server"], "░░░░░░░░");
+    assert_eq!(hist["runs"][0]["ip"], serde_json::Value::Null);
+    assert_eq!(hist["runs"][0]["vpn"], serde_json::Value::Null);
+    assert_eq!(hist["runs"][0]["server"], serde_json::Value::Null);
+    assert_eq!(hist["runs"][0]["isp"], serde_json::Value::Null);
+    assert_eq!(hist["runs"][0]["iface"], "Wi-Fi");
 
     let out = std::process::Command::new(bin)
         .args(["--history", "--no-unicode", "--no-color", "--db"])

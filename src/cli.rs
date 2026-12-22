@@ -9,8 +9,8 @@ use serde::Serialize;
 
 use crate::bufferbloat::{compute_blip_score, compute_suitability, explain_glossary, Rating};
 use crate::constants::{
-    build_logo_lines, format_edge_node, render_thick_bar, split_legacy_iface_vpn, to_ascii,
-    SIZE_PRESETS, VERSION,
+    build_logo_lines, format_edge_node, iface_media_type, mask_iface_ascii, render_thick_bar,
+    split_legacy_iface_vpn, to_ascii, MASK_ASCII, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase};
 use crate::history::{DelayMetrics, HistoryStore};
@@ -328,21 +328,17 @@ pub fn format_profile_fields(runner: &SpeedTestRunner, privacy: bool) -> Profile
     let st = runner.snapshot();
     if privacy {
         ProfileFields {
-            isp: if st.asn.is_empty() {
-                "░░░░░░░░░░░░".to_string()
-            } else {
-                "░░░░░░░░░░░░ (AS░░░░░)".to_string()
-            },
-            location: "░░░░░░░░░░░░".to_string(),
-            ip: "░░░.░░░.░░░.░░░".to_string(),
-            lan_ip: "░░░.░░░.░░░.░░░".to_string(),
-            iface: format!("{} (░░░)", st.iface_type),
+            isp: MASK_ASCII.to_string(),
+            location: MASK_ASCII.to_string(),
+            ip: MASK_ASCII.to_string(),
+            lan_ip: MASK_ASCII.to_string(),
+            iface: format!("{} ({MASK_ASCII})", st.iface_type),
             vpn: if st.vpn_name.is_empty() {
                 String::new()
             } else {
-                "░░░".to_string()
+                MASK_ASCII.to_string()
             },
-            edge: "░░░ (░░░░░░░░░░)".to_string(),
+            edge: MASK_ASCII.to_string(),
             server: st.edge_server,
             protocol: format!("HTTP/1.1  •  {}", st.tls_version),
         }
@@ -789,7 +785,7 @@ pub fn run_cli_test(
     if edge_matched == Some(false) {
         let exp = expected_edge.as_deref().unwrap_or("");
         let got = if privacy {
-            "░░░"
+            MASK_ASCII
         } else if actual_colo.trim().is_empty() {
             "unknown"
         } else {
@@ -801,6 +797,22 @@ pub fn run_cli_test(
 
     match format {
         OutputFormat::Json => {
+            let json_profile = if privacy {
+                let st = runner.snapshot();
+                serde_json::json!({
+                    "isp": serde_json::Value::Null,
+                    "location": serde_json::Value::Null,
+                    "ip": serde_json::Value::Null,
+                    "lan_ip": serde_json::Value::Null,
+                    "iface": if st.iface_type.is_empty() { serde_json::Value::Null } else { serde_json::json!(st.iface_type) },
+                    "vpn": serde_json::Value::Null,
+                    "edge": serde_json::Value::Null,
+                    "server": serde_json::Value::Null,
+                    "protocol": final_meta.protocol,
+                })
+            } else {
+                serde_json::to_value(&final_meta).unwrap()
+            };
             let payload = serde_json::json!({
                 "ok": true,
                 "version": VERSION,
@@ -837,7 +849,7 @@ pub fn run_cli_test(
                 },
                 "expected_edge": expected_edge,
                 "edge_matched": edge_matched,
-                "profile": final_meta,
+                "profile": json_profile,
             });
             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             return 0;
@@ -850,6 +862,22 @@ pub fn run_cli_test(
             return 0;
         }
         OutputFormat::Csv => {
+            let csv_profile = if privacy {
+                let st = runner.snapshot();
+                ProfileFields {
+                    isp: String::new(),
+                    location: String::new(),
+                    ip: String::new(),
+                    lan_ip: String::new(),
+                    iface: st.iface_type,
+                    vpn: String::new(),
+                    edge: String::new(),
+                    server: String::new(),
+                    protocol: final_meta.protocol.clone(),
+                }
+            } else {
+                final_meta.clone()
+            };
             println!(
                 "{}",
                 format_csv_result(
@@ -859,7 +887,7 @@ pub fn run_cli_test(
                     res.up_mbps,
                     res.actual_down_mb,
                     res.actual_up_mb,
-                    &final_meta,
+                    &csv_profile,
                 )
             );
             return 0;
@@ -1162,13 +1190,13 @@ pub fn run_cli_history(
         upload_mbps: f64,
         down_mb: f64,
         up_mb: f64,
-        iface: String,
-        vpn: String,
-        edge: String,
-        server: String,
-        isp: String,
-        location: String,
-        ip: String,
+        iface: Option<String>,
+        vpn: Option<String>,
+        edge: Option<String>,
+        server: Option<String>,
+        isp: Option<String>,
+        location: Option<String>,
+        ip: Option<String>,
     }
 
     let formatted: Vec<FormattedRow> = shown_rows
@@ -1176,11 +1204,7 @@ pub fn run_cli_history(
         .map(|r| {
             let (clean_iface, clean_vpn) = split_legacy_iface_vpn(&r.iface, &r.vpn);
             if privacy {
-                let disp_iface = if let Some((prefix, _)) = clean_iface.split_once(" (") {
-                    format!("{prefix} (░░░)")
-                } else {
-                    clean_iface
-                };
+                let media = iface_media_type(&clean_iface);
                 FormattedRow {
                     id: r.id,
                     tested_at: r.tested_at.clone(),
@@ -1196,17 +1220,13 @@ pub fn run_cli_history(
                     upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
                     down_mb: (r.down_mb * 10.0).round() / 10.0,
                     up_mb: (r.up_mb * 10.0).round() / 10.0,
-                    iface: disp_iface,
-                    vpn: if clean_vpn.is_empty() {
-                        String::new()
-                    } else {
-                        "░░░".to_string()
-                    },
-                    edge: "░░░ (░░░░░░░░░░)".to_string(),
-                    server: "░░░░░░░░".to_string(),
-                    isp: "░░░░░░░░░░░░".to_string(),
-                    location: "░░░░░░░░░░░░".to_string(),
-                    ip: "░░░.░░░.░░░.░░░".to_string(),
+                    iface: if media.is_empty() { None } else { Some(media) },
+                    vpn: None,
+                    edge: None,
+                    server: None,
+                    isp: None,
+                    location: None,
+                    ip: None,
                 }
             } else {
                 FormattedRow {
@@ -1224,13 +1244,17 @@ pub fn run_cli_history(
                     upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
                     down_mb: (r.down_mb * 10.0).round() / 10.0,
                     up_mb: (r.up_mb * 10.0).round() / 10.0,
-                    iface: clean_iface,
-                    vpn: clean_vpn,
-                    edge: format_edge_node(&r.edge, false),
-                    server: r.server.clone(),
-                    isp: r.isp.clone(),
-                    location: r.location.clone(),
-                    ip: r.ip.clone(),
+                    iface: Some(clean_iface),
+                    vpn: if clean_vpn.is_empty() {
+                        None
+                    } else {
+                        Some(clean_vpn)
+                    },
+                    edge: Some(format_edge_node(&r.edge, false)),
+                    server: Some(r.server.clone()),
+                    isp: Some(r.isp.clone()),
+                    location: Some(r.location.clone()),
+                    ip: Some(r.ip.clone()),
                 }
             }
         })
@@ -1305,9 +1329,25 @@ pub fn run_cli_history(
 
     for item in &formatted {
         let size_str = format!("{:.0}/{:.0}M", item.down_mb, item.up_mb);
-        let iface_str: String = item.iface.chars().take(14).collect();
-        let vpn_str: String = item.vpn.chars().take(8).collect();
-        let mut isp_loc = format!("{} ({})", item.isp, item.location);
+        let iface_raw = if privacy {
+            item.iface
+                .as_deref()
+                .map(|m| format!("{m} ({MASK_ASCII})"))
+                .unwrap_or_else(|| mask_iface_ascii(""))
+        } else {
+            item.iface.clone().unwrap_or_default()
+        };
+        let iface_str: String = iface_raw.chars().take(14).collect();
+        let vpn_str: String = item.vpn.as_deref().unwrap_or("").chars().take(8).collect();
+        let mut isp_loc = if privacy {
+            format!("{MASK_ASCII} ({MASK_ASCII})")
+        } else {
+            format!(
+                "{} ({})",
+                item.isp.as_deref().unwrap_or(""),
+                item.location.as_deref().unwrap_or("")
+            )
+        };
         if isp_loc.chars().count() > 30 {
             let cut: String = isp_loc.chars().take(27).collect();
             isp_loc = format!("{cut}...");

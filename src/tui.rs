@@ -20,7 +20,8 @@ use crate::config::CustomServerEntry;
 use crate::constants::{
     build_logo_lines, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars, render_sparkline,
     render_sparkline_live, render_thick_bar, size_preset_for_mb, split_legacy_iface_vpn, to_ascii,
-    use_unicode, SIZE_PRESETS, VERSION,
+    use_unicode, MASK_VISUAL, MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP,
+    MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase, TestResult};
 use crate::export::{
@@ -1697,7 +1698,7 @@ impl BlipTuiApp {
             let disp_vpn = if st.vpn_name.is_empty() {
                 String::new()
             } else if self.privacy {
-                "░░░".to_string()
+                MASK_VISUAL_SHORT.to_string()
             } else {
                 st.vpn_name.clone()
             };
@@ -2000,9 +2001,9 @@ impl BlipTuiApp {
 
         let disp_isp = if self.privacy {
             if st.asn.is_empty() {
-                "░░░░░░░░░░░░".to_string()
+                MASK_VISUAL.to_string()
             } else {
-                "░░░░░░░░░░░░ (AS░░░░░)".to_string()
+                MASK_VISUAL_ASN.to_string()
             }
         } else if !st.asn.is_empty() && !st.isp.contains(&st.asn) {
             format!("{} ({})", st.isp, st.asn)
@@ -2010,7 +2011,7 @@ impl BlipTuiApp {
             st.isp.clone()
         };
         let disp_loc = if self.privacy {
-            "░░░░░░░░░░░░"
+            MASK_VISUAL
         } else {
             &st.location
         };
@@ -2020,14 +2021,14 @@ impl BlipTuiApp {
             st.iface_summary.clone()
         };
         let disp_lan = if self.privacy {
-            "░░░.░░░.░░░.░░░"
+            MASK_VISUAL_IP
         } else {
             &st.lan_ip
         };
         let disp_vpn = if st.vpn_name.is_empty() {
             String::new()
         } else if self.privacy {
-            "░░░".to_string()
+            MASK_VISUAL_SHORT.to_string()
         } else {
             st.vpn_name.clone()
         };
@@ -2072,7 +2073,7 @@ impl BlipTuiApp {
             self.server.colo_label()
         };
         let disp_node = if self.privacy {
-            "░░░ (░░░░░░░░░░)".to_string()
+            MASK_VISUAL_EDGE.to_string()
         } else {
             node_str
         };
@@ -2082,7 +2083,7 @@ impl BlipTuiApp {
             self.server.edge_label()
         };
         let disp_ip = if self.privacy {
-            "░░░.░░░.░░░.░░░"
+            MASK_VISUAL_IP
         } else {
             &st.ip
         };
@@ -3183,7 +3184,7 @@ impl BlipTuiApp {
                 }
                 if show_server {
                     let srv_txt = if self.privacy {
-                        trunc_cell("░░░░░░░░░░░░", server_w, uni)
+                        trunc_cell(MASK_VISUAL, server_w, uni)
                     } else {
                         let (srv_name, _) = self.server_display_parts(&row.server);
                         trunc_cell(&srv_name, server_w, uni)
@@ -3202,7 +3203,7 @@ impl BlipTuiApp {
                 }
                 if show_edge {
                     let edge_txt = if self.privacy {
-                        "░░░".to_string()
+                        MASK_VISUAL_SHORT.to_string()
                     } else {
                         let e = format_edge_node(&row.edge, false);
                         let code = e.split_whitespace().next().unwrap_or("—");
@@ -3232,7 +3233,7 @@ impl BlipTuiApp {
                 }
                 if show_isp {
                     let isp_txt = if self.privacy {
-                        trunc_cell("░░░░░░░░░░░░", isp_w, uni)
+                        trunc_cell(MASK_VISUAL, isp_w, uni)
                     } else {
                         let combined = if row.location.is_empty() {
                             row.isp.clone()
@@ -3299,12 +3300,12 @@ impl BlipTuiApp {
             )];
             if self.privacy {
                 preview_spans.push(Span::styled(
-                    "░░░░░░░░░░░░",
+                    MASK_VISUAL,
                     Style::default().fg(colors.warn),
                 ));
                 preview_spans.push(sep.clone());
                 preview_spans.push(Span::styled(
-                    "░░░ (░░░░░░░░░░)",
+                    MASK_VISUAL_EDGE,
                     Style::default().fg(colors.warn),
                 ));
                 preview_spans.push(sep.clone());
@@ -3315,7 +3316,7 @@ impl BlipTuiApp {
                 if !cv.is_empty() {
                     preview_spans.push(sep);
                     preview_spans.push(Span::styled("VPN: ", Style::default().fg(colors.muted)));
-                    preview_spans.push(Span::styled("░░░", Style::default().fg(colors.warn)));
+                    preview_spans.push(Span::styled(MASK_VISUAL_SHORT, Style::default().fg(colors.warn)));
                 }
             } else {
                 preview_spans.push(Span::styled(
@@ -3537,17 +3538,17 @@ impl BlipTuiApp {
 
         let (ci, cv) = split_legacy_iface_vpn(&row.iface, &row.vpn);
         let disp_isp = if self.privacy {
-            "░░░░░░░░░░░░"
+            MASK_VISUAL
         } else {
             &row.isp
         };
         let disp_loc = if self.privacy {
-            "░░░░░░░░░░░░"
+            MASK_VISUAL
         } else {
             &row.location
         };
         let disp_ip = if self.privacy {
-            "░░░.░░░.░░░.░░░"
+            MASK_VISUAL_IP
         } else if row.ip.is_empty() {
             "Unavailable"
         } else {
@@ -3557,13 +3558,13 @@ impl BlipTuiApp {
         let disp_vpn = if cv.is_empty() {
             String::new()
         } else if self.privacy {
-            "░░░".to_string()
+            MASK_VISUAL_SHORT.to_string()
         } else {
             cv
         };
         let disp_edge = format_edge_node(&row.edge, self.privacy);
         let srv_disp = if self.privacy {
-            "░░░░░░░░░░░░".to_string()
+            MASK_VISUAL.to_string()
         } else {
             self.server_display_parts(&row.server).0
         };

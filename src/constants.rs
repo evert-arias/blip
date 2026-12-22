@@ -77,6 +77,13 @@ pub fn pulse_bars() -> &'static [[&'static str; 3]; 4] {
     }
 }
 
+pub const MASK_VISUAL: &str = "░░░░░░░░░░░░";
+pub const MASK_VISUAL_ASN: &str = "░░░░░░░░░░░░ (AS░░░░░)";
+pub const MASK_VISUAL_IP: &str = "░░░.░░░.░░░.░░░";
+pub const MASK_VISUAL_SHORT: &str = "░░░";
+pub const MASK_VISUAL_EDGE: &str = "░░░ (░░░░░░░░░░)";
+pub const MASK_ASCII: &str = "******";
+
 pub fn to_ascii(text: &str) -> String {
     if use_unicode() {
         return text.to_string();
@@ -85,7 +92,8 @@ pub fn to_ascii(text: &str) -> String {
     for ch in text.chars() {
         match ch {
             '╭' | '╮' | '╰' | '╯' | '╔' | '╗' | '╚' | '╝' => out.push('+'),
-            '─' | '—' | '░' => out.push('-'),
+            '─' | '—' => out.push('-'),
+            '░' => out.push('*'),
             '│' | '║' | '•' => out.push('|'),
             '═' => out.push('='),
             '·' | '▁' => out.push('.'),
@@ -497,10 +505,26 @@ pub fn split_legacy_iface_vpn(raw_iface: &str, raw_vpn: &str) -> (String, String
     (iface_s.to_string(), vpn_s.to_string())
 }
 
+pub fn iface_media_type(iface: &str) -> String {
+    if let Some((prefix, _)) = iface.split_once('(') {
+        prefix.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
 pub fn mask_iface(iface: &str) -> String {
     if let Some((prefix, _)) = iface.split_once('(') {
-        format!("{} (░░░)", prefix.trim())
+        format!("{} ({MASK_VISUAL_SHORT})", prefix.trim())
     } else {
-        "░░░".to_string()
+        MASK_VISUAL_SHORT.to_string()
+    }
+}
+
+pub fn mask_iface_ascii(iface: &str) -> String {
+    if let Some((prefix, _)) = iface.split_once('(') {
+        format!("{} ({MASK_ASCII})", prefix.trim())
+    } else {
+        MASK_ASCII.to_string()
     }
 }

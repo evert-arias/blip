@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::bufferbloat::compute_blip_score;
 use crate::cli::csv_escape;
-use crate::constants::{format_edge_node, split_legacy_iface_vpn};
+use crate::constants::{format_edge_node, iface_media_type, split_legacy_iface_vpn};
 use crate::history::HistoryRow;
 
 const MD_MASK: &str = "`******`";
@@ -112,14 +112,6 @@ struct ExportPayload {
 }
 
 const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,iface,vpn,edge,server";
-
-fn iface_media_type(iface: &str) -> String {
-    if let Some((prefix, _)) = iface.split_once('(') {
-        prefix.trim().to_string()
-    } else {
-        String::new()
-    }
-}
 
 pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
     let score_obj = compute_blip_score(
