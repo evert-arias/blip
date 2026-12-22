@@ -1879,10 +1879,8 @@ impl BlipTuiApp {
         }
 
         let compact = inner.width < 100;
-        let show_vpn = self
-            .rows
-            .iter()
-            .any(|r| !split_legacy_iface_vpn(&r.iface, &r.vpn).1.is_empty());
+        let show_p95 = !compact && inner.width >= 132;
+        let show_server = !compact && inner.width >= 150;
         let peak_id = self
             .rows
             .iter()
@@ -1891,27 +1889,34 @@ impl BlipTuiApp {
 
         let mut hdr = if compact {
             format!(
-                "  {:>3}  {:<11}  {:>8}  {:>9}  {:>9}  {:<12}",
-                "#", "Date", "Ping", "Down", "Up", "Interface"
+                "  {:>3}  {:<11}  {:>8}  {:>9}  {:>9}  {:>6}  {:>6}",
+                "#", "Date", "Ping", "↓ Down", "↑ Up", "Loss", "Score"
             )
         } else {
             format!(
-                "  {:>3}  {:<16}  {:>8}  {:>12}  {:>12}  {:>7}  {:<22}  {:<12}",
-                "#", "Date & Time", "Ping", "Down", "Up", "Size", "Server", "Interface"
+                "  {:>3}  {:<16}  {:>8}  {:>8}  {:>12}  {:>12}  {:>7}  {:>11}  {:>6}  {:<9}",
+                "#", "Date & Time", "Ping", "Jitter", "↓ Down", "↑ Up", "↓/↑ MB", "↓/↑ Bloat", "Loss", "Hint"
             )
         };
-        if show_vpn {
-            hdr.push_str(&format!("  {:<6}", "VPN"));
+        if show_p95 {
+            hdr.push_str(&format!("  {:>9}", "↓/↑ p95"));
         }
-        hdr.push_str("  ISP & Location");
-        let hdr_len = hdr.chars().count();
+        if show_server {
+            hdr.push_str(&format!("  {:<16}", "Server"));
+        }
+        if !compact {
+            hdr.push_str(&format!("  {:^6}", "Score"));
+        }
+        let hdr = to_ascii(&hdr);
+        let mut hdr_padded = hdr;
+        let hdr_len = hdr_padded.chars().count();
         if (inner.width as usize) > hdr_len {
-            hdr.push_str(&" ".repeat((inner.width as usize) - hdr_len));
+            hdr_padded.push_str(&" ".repeat((inner.width as usize) - hdr_len));
         }
 
         f.render_widget(
             Paragraph::new(Span::styled(
-                hdr,
+                hdr_padded,
                 Style::default()
                     .fg(colors.muted)
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
@@ -1939,29 +1944,7 @@ impl BlipTuiApp {
             let actual_idx = self.scroll_offset + vis_idx;
             let selected = actual_idx == self.selected_idx;
             let is_peak = peak_id == Some(row.id) && self.rows.len() > 1;
-            let (clean_iface, clean_vpn) = split_legacy_iface_vpn(&row.iface, &row.vpn);
-
-            let disp_iface = if self.privacy {
-                mask_iface(&clean_iface)
-            } else {
-                clean_iface
-            };
-            let disp_vpn = if clean_vpn.is_empty() {
-                String::new()
-            } else if self.privacy {
-                "░░░".to_string()
-            } else {
-                clean_vpn
-            };
-            let disp_isp_loc_raw = if self.privacy {
-                "░░░░░░░░░░░░ (░░░░░░░░░░░░)".to_string()
-            } else {
-                format!("{} ({})", row.isp, row.location)
-            };
-
             let row_rect = Rect::new(inner.x, inner.y + 1 + vis_idx as u16, inner.width, 1);
-            let iface_col: String = disp_iface.chars().take(12).collect();
-            let vpn_col: String = disp_vpn.chars().take(6).collect();
             let (prefix, prefix_col) = if selected {
                 (to_ascii("▸ "), colors.accent)
             } else if is_peak {
@@ -1989,15 +1972,81 @@ impl BlipTuiApp {
             let fmt_speed = |mbps: f64| -> String {
                 if compact {
                     if mbps >= 1000.0 {
-                        format!("{:>6.1} M ", mbps)
+                        format!("{:>6.1} M  ", mbps)
                     } else {
-                        format!("{:>6.2} M ", mbps)
+                        format!("{:>6.2} M  ", mbps)
                     }
                 } else if mbps >= 1000.0 {
                     format!("{:>7.1} Mbps  ", mbps)
                 } else {
                     format!("{:>7.2} Mbps  ", mbps)
                 }
+            };
+
+            let score_obj = compute_blip_score(
+                row.ping_ms,
+                row.down_latency_ms,
+                row.up_latency_ms,
+                row.down_lat_p95_ms,
+                row.up_lat_p95_ms,
+            );
+            let score_opt = row
+                .bufferbloat_grade
+                .clone()
+                .or_else(|| score_obj.as_ref().map(|b| b.grade.to_string()));
+            let uni = use_unicode();
+            let (score_cell, score_fg, score_bg) = match score_opt.as_deref() {
+                Some("A+") => (
+                    if uni { " ★ A+ " } else { " * A+ " }.to_string(),
+                    colors.down,
+                    ratatui::style::Color::Indexed(22),
+                ),
+                Some("A") => (
+                    if uni { " ● A  " } else { " o A  " }.to_string(),
+                    colors.down,
+                    ratatui::style::Color::Indexed(22),
+                ),
+                Some("B") => (
+                    if uni { " ◐ B  " } else { " ~ B  " }.to_string(),
+                    colors.accent,
+                    ratatui::style::Color::Indexed(23),
+                ),
+                Some("C") => (
+                    if uni { " ▲ C  " } else { " ! C  " }.to_string(),
+                    colors.warn,
+                    ratatui::style::Color::Indexed(58),
+                ),
+                Some("D") => (
+                    if uni { " ▲ D  " } else { " ! D  " }.to_string(),
+                    colors.warn,
+                    ratatui::style::Color::Indexed(58),
+                ),
+                Some("F") => (
+                    if uni { " ✖ F  " } else { " x F  " }.to_string(),
+                    colors.white,
+                    ratatui::style::Color::Indexed(52),
+                ),
+                _ => ("  —   ".to_string(), colors.muted, ratatui::style::Color::Reset),
+            };
+            let score_style = if self.no_color {
+                style_cell(colors.select_fg, score_opt.is_some())
+            } else if score_opt.is_some() {
+                Style::default()
+                    .fg(score_fg)
+                    .bg(score_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                style_cell(colors.muted, false)
+            };
+
+            let loss_str = row
+                .packet_loss_pct
+                .map(|l| format!("{l:>5.1}%"))
+                .unwrap_or_else(|| format!("{:>6}", "—"));
+            let loss_col = if row.packet_loss_pct.unwrap_or(0.0) > 0.0 {
+                colors.warn
+            } else {
+                colors.muted
             };
 
             let mut cols_data: Vec<(String, Style)> = vec![
@@ -2021,54 +2070,78 @@ impl BlipTuiApp {
                 format!("{:>5.1} ms  ", row.ping_ms),
                 style_cell(colors.warn, false),
             ));
-            cols_data.push((fmt_speed(row.download_mbps), style_cell(colors.down, true)));
-            cols_data.push((fmt_speed(row.upload_mbps), style_cell(colors.up, true)));
-            if !compact {
+
+            if compact {
+                cols_data.push((fmt_speed(row.download_mbps), style_cell(colors.down, true)));
+                cols_data.push((fmt_speed(row.upload_mbps), style_cell(colors.up, true)));
+                cols_data.push((format!("{loss_str}  "), style_cell(loss_col, false)));
+                cols_data.push((score_cell, score_style));
+            } else {
+                let jit_str = row
+                    .jitter_ms
+                    .map(|j| format!("{j:>5.1} ms  "))
+                    .unwrap_or_else(|| format!("{:>8}  ", "—"));
+                cols_data.push((jit_str, style_cell(colors.accent, false)));
+                cols_data.push((fmt_speed(row.download_mbps), style_cell(colors.down, true)));
+                cols_data.push((fmt_speed(row.upload_mbps), style_cell(colors.up, true)));
                 cols_data.push((
                     format!("{:>3.0}/{:<3.0}  ", row.down_mb, row.up_mb),
                     style_cell(colors.muted, false),
                 ));
-                if self.privacy {
-                    cols_data.push((format!("{:<22}  ", "░░░░░░░░░░░░"), style_cell(colors.warn, false)));
-                } else {
-                    let (srv_name, _) = self.server_display_parts(&row.server);
-                    let name_fit = if srv_name.chars().count() > 22 {
-                        let ell = if use_unicode() { "…" } else { "." };
-                        let cut: String = srv_name.chars().take(21).collect();
-                        format!("{cut}{ell}")
-                    } else {
-                        srv_name
+                let bloat_pair = match (
+                    score_obj.as_ref().and_then(|b| b.down_bloat_ms),
+                    score_obj.as_ref().and_then(|b| b.up_bloat_ms),
+                ) {
+                    (Some(d), Some(u)) => format!("{:>5}/{:<5}", format!("+{d:.0}"), format!("+{u:.0}")),
+                    (Some(d), None) => format!("{:>5}/{:<5}", format!("+{d:.0}"), "—"),
+                    (None, Some(u)) => format!("{:>5}/{:<5}", "—", format!("+{u:.0}")),
+                    (None, None) => format!("{:>11}", "—"),
+                };
+                cols_data.push((format!("{bloat_pair}  "), style_cell(colors.muted, false)));
+                cols_data.push((format!("{loss_str}  "), style_cell(loss_col, false)));
+
+                let (hint_txt, hint_col) = match row.diagnosis.as_deref() {
+                    Some(d) if d.contains("Clean") => ("Clean", colors.down),
+                    Some(d) if d.contains("local") => ("Local", colors.warn),
+                    Some(d) if d.contains("upstream") => ("Upstream", colors.warn),
+                    Some(d) if d.contains("Mixed") => ("Mixed", colors.warn),
+                    _ => ("—", colors.muted),
+                };
+                cols_data.push((format!("{hint_txt:<9}  "), style_cell(hint_col, false)));
+
+                if show_p95 {
+                    let p95_pair = match (row.down_lat_p95_ms, row.up_lat_p95_ms) {
+                        (Some(d), Some(u)) => format!("{:>4.0}/{:<4.0}", d, u),
+                        (Some(d), None) => format!("{:>4.0}/{:<4}", d, "—"),
+                        (None, Some(u)) => format!("{:>4}/{:<4.0}", "—", u),
+                        (None, None) => format!("{:>9}", "—"),
                     };
-                    let name_col = if row.server == "cloudflare" {
+                    cols_data.push((format!("{p95_pair}  "), style_cell(colors.muted, false)));
+                }
+                if show_server {
+                    let srv_txt = if self.privacy {
+                        "░░░░░░░░░░░░".to_string()
+                    } else {
+                        let (srv_name, _) = self.server_display_parts(&row.server);
+                        if srv_name.chars().count() > 16 {
+                            let ell = if uni { "…" } else { "." };
+                            let cut: String = srv_name.chars().take(15).collect();
+                            format!("{cut}{ell}")
+                        } else {
+                            srv_name
+                        }
+                    };
+                    let srv_col = if self.privacy {
+                        colors.warn
+                    } else if row.server == "cloudflare" {
                         colors.muted
                     } else {
                         colors.accent
                     };
-                    cols_data.push((format!("{name_fit:<22}  "), style_cell(name_col, false)));
+                    cols_data.push((format!("{srv_txt:<16}  "), style_cell(srv_col, false)));
                 }
+                cols_data.push((score_cell, score_style));
             }
-            cols_data.push((
-                format!("{iface_col:<12}  "),
-                style_cell(colors.accent, false),
-            ));
-            if show_vpn {
-                cols_data.push((format!("{vpn_col:<6}  "), style_cell(colors.accent, false)));
-            }
-
-            let prefix_w: usize = cols_data.iter().map(|(s, _)| s.chars().count()).sum();
-            let max_isp_w = (inner.width as usize).saturating_sub(prefix_w);
-            let disp_isp_loc = if max_isp_w > 1 && disp_isp_loc_raw.chars().count() > max_isp_w {
-                let ell = if use_unicode() { "…" } else { "..." };
-                let ell_w = ell.chars().count();
-                let cut: String = disp_isp_loc_raw
-                    .chars()
-                    .take(max_isp_w.saturating_sub(ell_w))
-                    .collect();
-                format!("{cut}{ell}")
-            } else {
-                disp_isp_loc_raw
-            };
-            cols_data.push((disp_isp_loc, style_cell(colors.white, selected)));
 
             let used_w: usize = cols_data.iter().map(|(s, _)| s.chars().count()).sum();
             let mut spans: Vec<Span<'static>> = cols_data
@@ -2162,12 +2235,13 @@ impl BlipTuiApp {
             keys.push(("[Esc]", "Cancel".to_string(), colors.warn));
         } else {
             keys.push(("[R]", "Run".to_string(), colors.accent));
+            keys.push(("[B]", "Bloat".to_string(), colors.warn));
             keys.push((
                 "[S]",
                 if inner_w < 116 {
-                    format!("Size:{}", preset.label.replace(' ', ""))
+                    preset.short_label.to_string()
                 } else {
-                    format!("Size: {}", preset.label)
+                    format!("Mode: {}", preset.short_label)
                 },
                 colors.down,
             ));
@@ -2226,6 +2300,7 @@ impl BlipTuiApp {
             if !self.testing {
                 keys.push(("[G]", "Server".to_string(), colors.accent));
             }
+            keys.push(("[?]", "Help".to_string(), colors.accent));
         }
         keys.push(("[Q]", "Quit".to_string(), colors.accent));
 
@@ -2271,9 +2346,9 @@ impl BlipTuiApp {
             70u16.min(area.width.saturating_sub(4))
         };
         let h = if two_col {
-            19u16.min(area.height.saturating_sub(2))
-        } else {
             21u16.min(area.height.saturating_sub(2))
+        } else {
+            22u16.min(area.height.saturating_sub(2))
         };
         let rect = Rect::new(
             area.width.saturating_sub(w) / 2,
@@ -2468,7 +2543,15 @@ impl BlipTuiApp {
             inner.width,
             1,
         );
-        let content_h = inner.height.saturating_sub(3);
+        let hint_text: Option<(String, ratatui::style::Color)> = if let Some(ref diag) = row.diagnosis {
+            Some((format!("Hint: {diag}"), colors.accent))
+        } else {
+            blip_score
+                .as_ref()
+                .map(|bs| (bs.summary.to_string(), colors.muted))
+        };
+        let has_hint = hint_text.is_some() && inner.height >= 6;
+        let content_h = inner.height.saturating_sub(if has_hint { 5 } else { 3 });
         let content_y = inner.y + 1;
 
         if two_col && inner.width >= 76 {
@@ -2508,7 +2591,7 @@ impl BlipTuiApp {
                 kv("VPN", disp_vpn, colors.accent),
                 kv("Public IP", disp_ip.to_string(), colors.white),
             ];
-            let mut right_lines = vec![
+            let right_lines = vec![
                 Line::from(vec![
                     Span::styled("Idle Ping  ", Style::default().fg(colors.muted)),
                     Span::styled(
@@ -2544,17 +2627,6 @@ impl BlipTuiApp {
                 rating_line(&suitability.gaming),
                 rating_line(&suitability.remote_shell),
             ];
-            if let Some(ref diag) = row.diagnosis {
-                right_lines.push(Line::from(Span::styled(
-                    format!("Hint: {diag}"),
-                    Style::default().fg(colors.accent),
-                )));
-            } else if let Some(bs) = &blip_score {
-                right_lines.push(Line::from(Span::styled(
-                    bs.summary,
-                    Style::default().fg(colors.muted),
-                )));
-            }
             f.render_widget(Paragraph::new(left_lines), cols[0]);
             f.render_widget(Paragraph::new(right_lines), cols[1]);
         } else {
@@ -2606,6 +2678,35 @@ impl BlipTuiApp {
                     content_h,
                 ),
             );
+        }
+
+        if let Some((htxt, hcol)) = hint_text {
+            if inner.height >= 6 {
+                let hint_sep_area = Rect::new(
+                    inner.x,
+                    inner.y + inner.height.saturating_sub(4),
+                    inner.width,
+                    1,
+                );
+                let hint_area = Rect::new(
+                    inner.x + 2,
+                    inner.y + inner.height.saturating_sub(3),
+                    inner.width.saturating_sub(4),
+                    1,
+                );
+                f.render_widget(
+                    Paragraph::new(to_ascii(&"─".repeat(inner.width as usize)))
+                        .style(Style::default().fg(colors.muted)),
+                    hint_sep_area,
+                );
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        to_ascii(&htxt),
+                        Style::default().fg(hcol),
+                    ))),
+                    hint_area,
+                );
+            }
         }
 
         if inner.height >= 4 {
