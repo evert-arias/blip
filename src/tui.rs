@@ -23,6 +23,9 @@ use crate::constants::{
     use_unicode, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase, TestResult};
+use crate::export::{
+    atomic_write_file, default_export_path, render_export, ExportFormat, ExportScope,
+};
 use crate::history::{DelayMetrics, HistoryRow, HistoryStore};
 use crate::servers::{
     default_servers_cache_path, filter_servers, load_server_catalog_with_custom, resolve_server,
@@ -43,6 +46,21 @@ enum ModalKind {
     Update,
     Servers,
     Explain,
+    Export,
+}
+
+#[derive(Debug, Clone)]
+enum ExportFeedback {
+    Saved {
+        path: PathBuf,
+        count: usize,
+        format: ExportFormat,
+    },
+    Copied {
+        count: usize,
+        format: ExportFormat,
+    },
+    Error(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +176,10 @@ pub struct BlipTuiApp {
     hist_filtering: bool,
     hist_tab_base: Option<String>,
     hist_tab_idx: usize,
+    export_format: ExportFormat,
+    export_scope: ExportScope,
+    export_scroll: usize,
+    export_result: Option<ExportFeedback>,
 }
 
 const SCOPED_FILTER_FIELDS: &[&str] = &[
@@ -217,6 +239,143 @@ fn matching_filter_fields(prefix: &str) -> Vec<&'static str> {
         .copied()
         .filter(|f| p.is_empty() || f.starts_with(&p))
         .collect()
+}
+
+fn style_export_preview_line(
+    line: &str,
+    line_idx: usize,
+    format: ExportFormat,
+    colors: &TuiColors,
+) -> Line<'static> {
+    let muted = Style::default().fg(colors.muted);
+    let accent_bold = Style::default()
+        .fg(colors.accent)
+        .add_modifier(Modifier::BOLD);
+
+    match format {
+        ExportFormat::Csv => {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut cur = String::new();
+            let mut in_quotes = false;
+            let flush = |spans: &mut Vec<Span<'static>>, buf: &mut String, quoted: bool| {
+                if buf.is_empty() {
+                    return;
+                }
+                let text = std::mem::take(buf);
+                let style = if line_idx == 0 {
+                    accent_bold
+                } else if quoted {
+                    Style::default().fg(colors.down)
+                } else if text.parse::<f64>().is_ok() {
+                    Style::default().fg(colors.warn)
+                } else {
+                    Style::default().fg(colors.white)
+                };
+                spans.push(Span::styled(text, style));
+            };
+            let mut cell_quoted = false;
+            for ch in line.chars() {
+                if ch == '"' {
+                    in_quotes = !in_quotes;
+                    if in_quotes {
+                        cell_quoted = true;
+                    }
+                    cur.push(ch);
+                } else if ch == ',' && !in_quotes {
+                    flush(&mut spans, &mut cur, cell_quoted);
+                    cell_quoted = false;
+                    spans.push(Span::styled(",", muted));
+                } else {
+                    cur.push(ch);
+                }
+            }
+            flush(&mut spans, &mut cur, cell_quoted);
+            Line::from(spans)
+        }
+        ExportFormat::Json => {
+            let trimmed = line.trim_start();
+            let indent = &line[..line.len() - trimmed.len()];
+            if let Some((key_part, val_part)) = trimmed.split_once("\": ") {
+                let (val_core, trailing) = if let Some(stripped) = val_part.strip_suffix(',') {
+                    (stripped, ",")
+                } else {
+                    (val_part, "")
+                };
+                let val_style = if val_core.starts_with('"') {
+                    Style::default().fg(colors.down)
+                } else if matches!(val_core, "true" | "false" | "null")
+                    || val_core.parse::<f64>().is_ok()
+                {
+                    Style::default().fg(colors.warn)
+                } else {
+                    muted
+                };
+                let mut spans = vec![
+                    Span::raw(indent.to_string()),
+                    Span::styled(format!("{key_part}\""), Style::default().fg(colors.accent)),
+                    Span::styled(": ", muted),
+                    Span::styled(val_core.to_string(), val_style),
+                ];
+                if !trailing.is_empty() {
+                    spans.push(Span::styled(",", muted));
+                }
+                Line::from(spans)
+            } else {
+                let style = if matches!(trimmed, "{" | "}" | "[" | "]" | "}," | "],") {
+                    muted
+                } else {
+                    Style::default().fg(colors.white)
+                };
+                Line::from(Span::styled(line.to_string(), style))
+            }
+        }
+        ExportFormat::Markdown => {
+            if line.starts_with('#') {
+                Line::from(Span::styled(line.to_string(), accent_bold))
+            } else if line.starts_with("| ---") || line.starts_with("| :---") || line.starts_with("| :---:") {
+                Line::from(Span::styled(line.to_string(), muted))
+            } else if line.starts_with('|') {
+                let is_hdr = line.starts_with("| # |");
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                for (i, part) in line.split('|').enumerate() {
+                    if i > 0 {
+                        spans.push(Span::styled("|", muted));
+                    }
+                    if !part.is_empty() {
+                        let st = if is_hdr {
+                            Style::default()
+                                .fg(colors.white)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(colors.white)
+                        };
+                        spans.push(Span::styled(part.to_string(), st));
+                    }
+                }
+                Line::from(spans)
+            } else if let Some(rest) = line.strip_prefix("- ") {
+                let mut spans: Vec<Span<'static>> = vec![Span::styled("- ", muted)];
+                for seg in rest.split(" | ") {
+                    if spans.len() > 1 {
+                        spans.push(Span::styled(" | ", muted));
+                    }
+                    if let Some((k, v)) = seg.split_once(": ") {
+                        spans.push(Span::styled(k.to_string(), accent_bold));
+                        spans.push(Span::styled(": ", muted));
+                        spans.push(Span::styled(
+                            v.to_string(),
+                            Style::default().fg(colors.warn),
+                        ));
+                    } else {
+                        spans.push(Span::styled(seg.to_string(), Style::default().fg(colors.white)));
+                    }
+                }
+                Line::from(spans)
+            } else {
+                Line::from(Span::styled(line.to_string(), Style::default().fg(colors.white)))
+            }
+        }
+    }
 }
 
 impl BlipTuiApp {
@@ -354,7 +513,34 @@ impl BlipTuiApp {
             hist_filtering: false,
             hist_tab_base: None,
             hist_tab_idx: 0,
+            export_format: ExportFormat::Csv,
+            export_scope: ExportScope::Visible,
+            export_scroll: 0,
+            export_result: None,
         })
+    }
+
+    fn open_export_modal(&mut self, scope: ExportScope) {
+        if self.rows.is_empty() {
+            return;
+        }
+        self.export_scope = scope;
+        self.export_scroll = 0;
+        self.export_result = None;
+        self.modal = ModalKind::Export;
+    }
+
+    fn export_rows(&self) -> Vec<&HistoryRow> {
+        let visible = self.visible_row_indices();
+        match self.export_scope {
+            ExportScope::Selected => visible
+                .get(self.selected_idx)
+                .and_then(|&i| self.rows.get(i))
+                .into_iter()
+                .collect(),
+            ExportScope::Visible => visible.iter().filter_map(|&i| self.rows.get(i)).collect(),
+            ExportScope::All => self.rows.iter().collect(),
+        }
     }
 
     fn visible_row_indices(&self) -> Vec<usize> {
@@ -791,6 +977,139 @@ impl BlipTuiApp {
                 KeyCode::Char('?') => {
                     self.modal = ModalKind::Explain;
                 }
+                KeyCode::Char('e' | 'E') => {
+                    self.open_export_modal(ExportScope::Selected);
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if self.modal == ModalKind::Export {
+            if let Some(res) = self.export_result.clone() {
+                match (res, code) {
+                    (ExportFeedback::Saved { ref path, .. }, KeyCode::Char('y' | 'Y')) => {
+                        let p = path.display().to_string();
+                        let msg = if copy_to_clipboard(&p) {
+                            format!("Copied path: {p}")
+                        } else {
+                            "Clipboard unavailable — copy path manually".to_string()
+                        };
+                        self.clipboard_msg = Some((msg, Instant::now()));
+                    }
+                    (ExportFeedback::Saved { ref path, .. }, KeyCode::Char('o' | 'O')) => {
+                        if let Some(parent) = path.parent() {
+                            let _ = open_url(&parent.display().to_string());
+                        }
+                    }
+                    (ExportFeedback::Error(_), KeyCode::Char('b' | 'B') | KeyCode::Backspace) => {
+                        self.export_result = None;
+                    }
+                    (
+                        ExportFeedback::Saved { ref path, count, .. },
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q'),
+                    ) => {
+                        self.clipboard_msg = Some((
+                            format!("Exported {count} row(s) → {}", path.display()),
+                            Instant::now(),
+                        ));
+                        self.export_result = None;
+                        self.modal = ModalKind::None;
+                    }
+                    (_, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q')) => {
+                        self.export_result = None;
+                        self.modal = ModalKind::None;
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+
+            match code {
+                KeyCode::Esc | KeyCode::Char('q' | 'Q') => {
+                    self.modal = ModalKind::None;
+                }
+                KeyCode::Char('1') => {
+                    self.export_scope = ExportScope::Selected;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('2') => {
+                    self.export_scope = ExportScope::Visible;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('3') => {
+                    self.export_scope = ExportScope::All;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('c' | 'C') => {
+                    self.export_format = ExportFormat::Csv;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('j' | 'J') => {
+                    self.export_format = ExportFormat::Json;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('m' | 'M') => {
+                    self.export_format = ExportFormat::Markdown;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('p' | 'P') => {
+                    self.privacy = !self.privacy;
+                    let _ = self
+                        .store
+                        .set_pref("privacy", if self.privacy { "true" } else { "false" });
+                    self.export_scroll = 0;
+                }
+                KeyCode::Up => {
+                    self.export_scroll = self.export_scroll.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    self.export_scroll = self.export_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.export_scroll = self.export_scroll.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    self.export_scroll = self.export_scroll.saturating_add(10);
+                }
+                KeyCode::Char('y' | 'Y') => {
+                    let rows = self.export_rows();
+                    let count = rows.len();
+                    let content = render_export(&rows, self.export_format, self.privacy);
+                    if copy_to_clipboard(&content) {
+                        self.export_result = Some(ExportFeedback::Copied {
+                            count,
+                            format: self.export_format,
+                        });
+                    } else {
+                        self.export_result = Some(ExportFeedback::Error(
+                            "Clipboard unavailable — press [S] to save to a file instead."
+                                .to_string(),
+                        ));
+                    }
+                }
+                KeyCode::Char('s' | 'S') => {
+                    let rows = self.export_rows();
+                    let count = rows.len();
+                    let selected_id = rows.first().map(|r| r.id);
+                    let content = render_export(&rows, self.export_format, self.privacy);
+                    let path = default_export_path(self.export_scope, selected_id, self.export_format);
+                    match atomic_write_file(&path, &content) {
+                        Ok(()) => {
+                            self.export_result = Some(ExportFeedback::Saved {
+                                path,
+                                count,
+                                format: self.export_format,
+                            });
+                        }
+                        Err(e) => {
+                            self.export_result = Some(ExportFeedback::Error(format!(
+                                "Could not write {}: {e}",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
                 _ => {}
             }
             return false;
@@ -1031,6 +1350,9 @@ impl BlipTuiApp {
             KeyCode::Char('?') => {
                 self.modal = ModalKind::Explain;
             }
+            KeyCode::Char('e' | 'E') => {
+                self.open_export_modal(ExportScope::Visible);
+            }
             KeyCode::Char('d' | 'D') => {
                 let vis = self.visible_row_indices();
                 if let Some(&real_idx) = vis.get(self.selected_idx) {
@@ -1220,6 +1542,7 @@ impl BlipTuiApp {
             ModalKind::Update => self.render_update_modal(f, area, &colors, border_type),
             ModalKind::Servers => self.render_servers_modal(f, area, &colors, border_type),
             ModalKind::Explain => self.render_explain_modal(f, area, &colors, border_type),
+            ModalKind::Export => self.render_export_modal(f, area, &colors, border_type),
             ModalKind::None => {}
         }
     }
@@ -2307,8 +2630,13 @@ impl BlipTuiApp {
                 Style::default().fg(filter_col).add_modifier(Modifier::BOLD),
             ));
         } else {
+            let hint = if area.width >= 94 {
+                "[/] Filter · [E] Export "
+            } else {
+                "[/] · [E] "
+            };
             title_spans.push(Span::styled(
-                "[/] Filter ",
+                to_ascii(hint),
                 Style::default().fg(colors.muted),
             ));
         }
@@ -3510,7 +3838,7 @@ impl BlipTuiApp {
             );
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    to_ascii("←/→ Prev/Next   ? Explain   P Privacy   Esc/Enter Close"),
+                    to_ascii("←/→ Prev/Next   E Export   ? Explain   P Privacy   Esc/Enter Close"),
                     Style::default().fg(colors.muted),
                 )))
                 .centered(),
@@ -3571,6 +3899,275 @@ impl BlipTuiApp {
                 .wrap(ratatui::widgets::Wrap { trim: false })
                 .block(block),
             rect,
+        );
+    }
+
+    fn render_export_modal(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        colors: &TuiColors,
+        border_type: BorderType,
+    ) {
+        if let Some(ref res) = self.export_result {
+            let w = 72u16.min(area.width.saturating_sub(4));
+            let h = 10u16.min(area.height.saturating_sub(2));
+            let rect = Rect::new(
+                area.width.saturating_sub(w) / 2,
+                area.height.saturating_sub(h) / 2,
+                w,
+                h,
+            );
+            f.render_widget(Clear, rect);
+
+            let (title, border_col, lines) = match res {
+                ExportFeedback::Saved {
+                    path,
+                    count,
+                    format,
+                } => (
+                    " EXPORT SAVED ",
+                    colors.down,
+                    vec![
+                        Line::from(Span::styled(
+                            to_ascii(&format!(
+                                "✓ Saved {count} row(s) as {}",
+                                format.label()
+                            )),
+                            Style::default()
+                                .fg(colors.down)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            path.display().to_string(),
+                            Style::default().fg(colors.white),
+                        )),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            to_ascii("[Y] Copy path   [O] Open folder   [Enter]/[Esc] Done"),
+                            Style::default().fg(colors.muted),
+                        )),
+                    ],
+                ),
+                ExportFeedback::Copied { count, format } => (
+                    " EXPORT COPIED ",
+                    colors.down,
+                    vec![
+                        Line::from(Span::styled(
+                            to_ascii(&format!(
+                                "✓ Copied {} ({count} row(s)) to clipboard",
+                                format.label()
+                            )),
+                            Style::default()
+                                .fg(colors.down)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            to_ascii("[Enter]/[Esc] Done"),
+                            Style::default().fg(colors.muted),
+                        )),
+                    ],
+                ),
+                ExportFeedback::Error(msg) => (
+                    " EXPORT FAILED ",
+                    colors.warn,
+                    vec![
+                        Line::from(Span::styled(
+                            to_ascii("✖ Export failed"),
+                            Style::default()
+                                .fg(colors.warn)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(""),
+                        Line::from(Span::styled(msg.clone(), Style::default().fg(colors.white))),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            to_ascii("[B] Back to preview   [Enter]/[Esc] Close"),
+                            Style::default().fg(colors.muted),
+                        )),
+                    ],
+                ),
+            };
+
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .padding(Padding::new(2, 2, 1, 1))
+                .border_style(Style::default().fg(border_col))
+                .title(Span::styled(
+                    title,
+                    Style::default()
+                        .fg(border_col)
+                        .add_modifier(Modifier::BOLD),
+                ));
+
+            f.render_widget(
+                Paragraph::new(lines)
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .block(block),
+                rect,
+            );
+            return;
+        }
+
+        let w = (area.width.saturating_sub(6)).clamp(60, 108);
+        let h = (area.height.saturating_sub(4)).clamp(14, 28);
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+
+        let rows = self.export_rows();
+        let vis_count = self.visible_row_indices().len();
+        let all_count = self.rows.len();
+        let priv_txt = if self.privacy { "ON" } else { "OFF" };
+        let title = format!(
+            " EXPORT PREVIEW · {} · {} ({}) · Privacy: {priv_txt} ",
+            self.export_format.label(),
+            self.export_scope.label(),
+            rows.len(),
+        );
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .padding(Padding::horizontal(1))
+            .border_style(Style::default().fg(colors.accent))
+            .title(Span::styled(
+                to_ascii(&title),
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.height < 5 {
+            return;
+        }
+
+        let style_opt = |active: bool| -> Style {
+            if active {
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(colors.muted)
+            }
+        };
+
+        let controls = Line::from(vec![
+            Span::styled(
+                "[1] Sel",
+                style_opt(self.export_scope == ExportScope::Selected),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("[2] Vis({vis_count})"),
+                style_opt(self.export_scope == ExportScope::Visible),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("[3] All({all_count})"),
+                style_opt(self.export_scope == ExportScope::All),
+            ),
+            Span::styled(
+                to_ascii("  │  "),
+                Style::default().fg(colors.muted),
+            ),
+            Span::styled(
+                "[C] CSV",
+                style_opt(self.export_format == ExportFormat::Csv),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                "[J] JSON",
+                style_opt(self.export_format == ExportFormat::Json),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                "[M] MD",
+                style_opt(self.export_format == ExportFormat::Markdown),
+            ),
+            Span::styled(
+                to_ascii("  │  "),
+                Style::default().fg(colors.muted),
+            ),
+            Span::styled(
+                format!("[P] Priv:{priv_txt}"),
+                if self.privacy {
+                    Style::default()
+                        .fg(colors.warn)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(colors.muted)
+                },
+            ),
+        ]);
+        f.render_widget(
+            Paragraph::new(controls),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+
+        let sep = to_ascii(&"─".repeat(inner.width as usize));
+        f.render_widget(
+            Paragraph::new(Span::styled(sep.clone(), Style::default().fg(colors.muted))),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        );
+
+        let preview_h = inner.height.saturating_sub(4) as usize;
+        let full_content = render_export(&rows, self.export_format, self.privacy);
+        let all_lines: Vec<&str> = full_content.lines().collect();
+        let cap = 400usize;
+        let mut display_lines: Vec<String> = all_lines
+            .iter()
+            .take(cap)
+            .map(|l| (*l).to_string())
+            .collect();
+        if all_lines.len() > cap {
+            display_lines.push(format!(
+                "... (+{} more lines in full export)",
+                all_lines.len() - cap
+            ));
+        }
+
+        let max_scroll = display_lines.len().saturating_sub(preview_h);
+        let scroll = self.export_scroll.min(max_scroll);
+        let slice_lines: Vec<Line<'static>> = display_lines
+            .into_iter()
+            .enumerate()
+            .skip(scroll)
+            .take(preview_h)
+            .map(|(idx, l)| {
+                if all_lines.len() > cap && idx == cap {
+                    Line::from(Span::styled(l, Style::default().fg(colors.muted)))
+                } else {
+                    style_export_preview_line(&l, idx, self.export_format, colors)
+                }
+            })
+            .collect();
+
+        f.render_widget(
+            Paragraph::new(slice_lines),
+            Rect::new(inner.x, inner.y + 2, inner.width, preview_h as u16),
+        );
+
+        f.render_widget(
+            Paragraph::new(Span::styled(sep, Style::default().fg(colors.muted))),
+            Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                to_ascii("[S] Save file   [Y] Copy content   ↑/↓ Scroll   Esc Close"),
+                Style::default().fg(colors.muted),
+            )))
+            .centered(),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
         );
     }
 

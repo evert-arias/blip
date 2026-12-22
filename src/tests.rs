@@ -1134,7 +1134,7 @@ fn test_export_formats_privacy_and_atomic_write() {
     assert!(data_line.contains("203.0.113.42"));
     assert!(data_line.contains(",B,"));
 
-    // JSON (privacy ON) masks all PII while keeping numeric metrics
+    // JSON (privacy ON) uses null for redacted PII while keeping media type & metrics
     let json = render_export(&[&row], ExportFormat::Json, true);
     assert!(!json.contains("Acme Fiber"));
     assert!(!json.contains("203.0.113.42"));
@@ -1142,16 +1142,30 @@ fn test_export_formats_privacy_and_atomic_write() {
     assert!(!json.contains("utun9"));
     assert!(!json.contains("en0"));
     assert!(!json.contains("DFW"));
-    assert!(json.contains("Wi-Fi (░░░)"));
+    assert!(json.contains("\"isp\": null"));
+    assert!(json.contains("\"ip\": null"));
+    assert!(json.contains("\"edge\": null"));
+    assert!(json.contains("\"server\": null"));
+    assert!(json.contains("\"iface\": \"Wi-Fi\""));
     assert!(json.contains("\"privacy_mode\": true"));
     assert!(json.contains("\"blip_score\": \"B\""));
 
-    // Markdown (privacy ON) renders valid table with masked ISP/edge
+    // CSV (privacy ON) leaves redacted PII fields blank
+    let csv_priv = render_export(&[&row], ExportFormat::Csv, true);
+    let data_priv = csv_priv.lines().nth(1).unwrap();
+    assert!(!data_priv.contains("Acme Fiber"));
+    assert!(!data_priv.contains("203.0.113.42"));
+    assert!(!data_priv.contains("░"));
+    assert!(data_priv.ends_with(",,,,Wi-Fi,,,"));
+
+    // Markdown (privacy ON) renders valid table with ****** masking
     let md = render_export(&[&row], ExportFormat::Markdown, true);
     assert!(md.contains("# `blip` Speed Test Export"));
     assert!(md.contains("| 42 |"));
     assert!(md.contains("312.55 Mbps"));
     assert!(md.contains("Upstream"));
+    assert!(md.contains("`******` · `******`"));
+    assert!(!md.contains("░"));
     assert!(!md.contains("Acme Fiber"));
 
     // Filename & extension inference

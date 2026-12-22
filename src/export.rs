@@ -9,8 +9,10 @@ use serde::Serialize;
 
 use crate::bufferbloat::compute_blip_score;
 use crate::cli::csv_escape;
-use crate::constants::{format_edge_node, mask_iface, split_legacy_iface_vpn};
+use crate::constants::{format_edge_node, split_legacy_iface_vpn};
 use crate::history::HistoryRow;
+
+const MD_MASK: &str = "`******`";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -91,13 +93,13 @@ pub struct ExportRow {
     pub gw_down_ms: Option<f64>,
     pub gw_up_ms: Option<f64>,
     pub diagnosis: Option<String>,
-    pub isp: String,
-    pub location: String,
-    pub ip: String,
-    pub iface: String,
-    pub vpn: String,
-    pub edge: String,
-    pub server: String,
+    pub isp: Option<String>,
+    pub location: Option<String>,
+    pub ip: Option<String>,
+    pub iface: Option<String>,
+    pub vpn: Option<String>,
+    pub edge: Option<String>,
+    pub server: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +112,14 @@ struct ExportPayload {
 }
 
 const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,iface,vpn,edge,server";
+
+fn iface_media_type(iface: &str) -> String {
+    if let Some((prefix, _)) = iface.split_once('(') {
+        prefix.trim().to_string()
+    } else {
+        String::new()
+    }
+}
 
 pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
     let score_obj = compute_blip_score(
@@ -128,28 +138,25 @@ pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
 
     let (ci, cv) = split_legacy_iface_vpn(&row.iface, &row.vpn);
     let (isp, location, ip, iface, vpn, edge, server) = if privacy {
+        let media = iface_media_type(&ci);
         (
-            "░░░░░░░░░░░░".to_string(),
-            "░░░░░░░░░░░░".to_string(),
-            "░░░.░░░.░░░.░░░".to_string(),
-            mask_iface(&ci),
-            if cv.is_empty() {
-                String::new()
-            } else {
-                "░░░".to_string()
-            },
-            "░░░ (░░░░░░░░░░)".to_string(),
-            "░░░░░░░░░░░░".to_string(),
+            None,
+            None,
+            None,
+            if media.is_empty() { None } else { Some(media) },
+            None,
+            None,
+            None,
         )
     } else {
         (
-            row.isp.clone(),
-            row.location.clone(),
-            row.ip.clone(),
-            ci,
-            cv,
-            format_edge_node(&row.edge, false),
-            row.server.clone(),
+            Some(row.isp.clone()),
+            Some(row.location.clone()),
+            Some(row.ip.clone()),
+            Some(ci),
+            if cv.is_empty() { None } else { Some(cv) },
+            Some(format_edge_node(&row.edge, false)),
+            Some(row.server.clone()),
         )
     };
 
@@ -225,13 +232,13 @@ fn render_csv(rows: &[ExportRow]) -> String {
             fmt_opt_f64(r.gw_down_ms, 1),
             fmt_opt_f64(r.gw_up_ms, 1),
             csv_escape(r.diagnosis.as_deref().unwrap_or("")),
-            csv_escape(&r.isp),
-            csv_escape(&r.location),
-            csv_escape(&r.ip),
-            csv_escape(&r.iface),
-            csv_escape(&r.vpn),
-            csv_escape(&r.edge),
-            csv_escape(&r.server),
+            csv_escape(r.isp.as_deref().unwrap_or("")),
+            csv_escape(r.location.as_deref().unwrap_or("")),
+            csv_escape(r.ip.as_deref().unwrap_or("")),
+            csv_escape(r.iface.as_deref().unwrap_or("")),
+            csv_escape(r.vpn.as_deref().unwrap_or("")),
+            csv_escape(r.edge.as_deref().unwrap_or("")),
+            csv_escape(r.server.as_deref().unwrap_or("")),
         );
         out.push_str(&line);
         out.push('\n');
@@ -290,7 +297,9 @@ fn render_markdown(rows: &[ExportRow], privacy: bool) -> String {
             Some(d) if d.contains("Mixed") => "Mixed",
             _ => "—",
         };
-        let isp_edge = format!("{} · {}", md_escape(&r.isp), md_escape(&r.edge));
+        let isp_str = r.isp.as_deref().unwrap_or(MD_MASK);
+        let edge_str = r.edge.as_deref().unwrap_or(MD_MASK);
+        let isp_edge = format!("{} · {}", md_escape(isp_str), md_escape(edge_str));
         out.push_str(&format!(
             "| {} | {} | {:.1} ms | {} | {:.2} Mbps | {:.2} Mbps | {} | {} | {} | {} | {} |\n",
             r.id,
