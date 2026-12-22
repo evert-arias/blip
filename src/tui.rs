@@ -64,6 +64,13 @@ enum ExportFeedback {
     Error(String),
 }
 
+#[derive(Debug, Clone)]
+struct LiveRunRow {
+    started_at: String,
+    is_bloat: bool,
+    failed: Option<(String, Instant)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrendsMode {
     Speed,
@@ -184,6 +191,7 @@ pub struct BlipTuiApp {
     help_tab: u8,
     help_scroll: usize,
     text_weight: u8,
+    live_row: Option<LiveRunRow>,
 }
 
 const SCOPED_FILTER_FIELDS: &[&str] = &[
@@ -652,6 +660,7 @@ impl BlipTuiApp {
             help_tab: 0,
             help_scroll: 0,
             text_weight,
+            live_row: None,
         })
     }
 
@@ -855,6 +864,11 @@ impl BlipTuiApp {
         }
         self.testing = true;
         self.test_started_at = Some(Instant::now());
+        self.live_row = Some(LiveRunRow {
+            started_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            is_bloat: bufferbloat_mode,
+            failed: None,
+        });
         self.runner.reset_cancel();
         {
             let mut st = self.runner.state.lock().unwrap();
@@ -957,8 +971,43 @@ impl BlipTuiApp {
                             &metrics,
                         );
                         self.rows = self.store.fetch_all().unwrap_or_default();
+                        self.live_row = None;
+                        self.hist_sort = HistorySort::Id;
+                        self.hist_desc = true;
                         self.selected_idx = 0;
                         self.scroll_offset = 0;
+
+                        let done_status = if let Some(ref sc) = score {
+                            let bloat_pair = match (sc.down_bloat_ms, sc.up_bloat_ms) {
+                                (Some(d), Some(u)) => format!(" (+{d:.0}/+{u:.0} ms)"),
+                                (Some(d), None) => format!(" (+{d:.0} ms)"),
+                                (None, Some(u)) => format!(" (+{u:.0} ms)"),
+                                (None, None) => String::new(),
+                            };
+                            let diag_short = metrics
+                                .diagnosis
+                                .as_deref()
+                                .map(|d| {
+                                    if d.contains("Clean") {
+                                        " · Clean"
+                                    } else if d.contains("local") {
+                                        " · Likely local"
+                                    } else if d.contains("upstream") {
+                                        " · Likely upstream"
+                                    } else if d.contains("Mixed") {
+                                        " · Mixed lag"
+                                    } else {
+                                        ""
+                                    }
+                                })
+                                .unwrap_or("");
+                            to_ascii(&format!(
+                                "Done · Score {}{bloat_pair}{diag_short} · [Enter] Details",
+                                sc.grade
+                            ))
+                        } else {
+                            to_ascii("Test complete · [Enter] Details · [R] Run again")
+                        };
 
                         let mut st = self.runner.state.lock().unwrap();
                         st.phase = TestPhase::Done;
@@ -966,19 +1015,32 @@ impl BlipTuiApp {
                         st.ping_val = format!("{:.1}", r.ping_ms);
                         st.down_val = format!("{:.2}", r.down_mbps);
                         st.up_val = format!("{:.2}", r.up_mbps);
-                        st.status = "Test complete — Press [r] to run again".to_string();
+                        st.status = done_status;
                     }
                     Err(TestError::Cancelled) => {
+                        self.live_row = None;
                         let mut st = self.runner.state.lock().unwrap();
                         st.phase = TestPhase::Idle;
                         st.progress = 0.0;
                         st.status = "Test cancelled — Press [r] to run speed test".to_string();
                     }
                     Err(e) => {
+                        let err_str = e.to_string();
+                        if let Some(ref mut lr) = self.live_row {
+                            lr.failed = Some((err_str.clone(), Instant::now()));
+                        } else {
+                            self.live_row = Some(LiveRunRow {
+                                started_at: chrono::Local::now()
+                                    .format("%Y-%m-%d %H:%M")
+                                    .to_string(),
+                                is_bloat: false,
+                                failed: Some((err_str.clone(), Instant::now())),
+                            });
+                        }
                         let mut st = self.runner.state.lock().unwrap();
                         st.phase = TestPhase::Error;
                         st.progress = 0.0;
-                        st.status = format!("Error: {e}");
+                        st.status = format!("Error: {err_str}");
                     }
                 }
             }
@@ -1016,6 +1078,13 @@ impl BlipTuiApp {
         if let Some((_, at)) = self.clipboard_msg {
             if at.elapsed() > Duration::from_secs(3) {
                 self.clipboard_msg = None;
+            }
+        }
+        if let Some(ref lr) = self.live_row {
+            if let Some((_, at)) = lr.failed {
+                if at.elapsed() > Duration::from_secs(12) {
+                    self.live_row = None;
+                }
             }
         }
     }
@@ -1406,6 +1475,8 @@ impl BlipTuiApp {
                     if let Ok(mut st) = self.runner.state.lock() {
                         st.status = "Cancelling test...".to_string();
                     }
+                } else if self.live_row.as_ref().is_some_and(|lr| lr.failed.is_some()) {
+                    self.live_row = None;
                 }
             }
             KeyCode::Char('r' | 'R') => {
@@ -3177,23 +3248,192 @@ impl BlipTuiApp {
         let list_h = inner
             .height
             .saturating_sub(if show_preview { 2 } else { 1 }) as usize;
+        let has_live_row = self.live_row.is_some() && list_h > 0;
+        let saved_list_h = list_h.saturating_sub(usize::from(has_live_row));
         if self.selected_idx < self.scroll_offset {
             self.scroll_offset = self.selected_idx;
-        } else if list_h > 0 && self.selected_idx >= self.scroll_offset + list_h {
-            self.scroll_offset = self.selected_idx + 1 - list_h;
+        } else if saved_list_h > 0 && self.selected_idx >= self.scroll_offset + saved_list_h {
+            self.scroll_offset = self.selected_idx + 1 - saved_list_h;
+        }
+
+        if let Some(ref lr) = self.live_row {
+            if list_h > 0 {
+                let uni = use_unicode();
+                let st_snap = self.runner.snapshot();
+                let is_failed = lr.failed.is_some();
+                let rose = ratatui::style::Color::Indexed(174);
+                let pill_bg = ratatui::style::Color::Indexed(235);
+                let row_rect = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+
+                let (prefix, prefix_col) = if is_failed {
+                    (if uni { "✖ " } else { "x " }.to_string(), rose)
+                } else {
+                    let frames: &[&str] = if uni {
+                        &["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ "]
+                    } else {
+                        &["| ", "/ ", "- ", "\\ "]
+                    };
+                    let idx = self.tick % frames.len();
+                    let col = if lr.is_bloat {
+                        colors.warn
+                    } else {
+                        match st_snap.phase {
+                            TestPhase::Download => colors.down,
+                            TestPhase::Upload => colors.up,
+                            _ => colors.accent,
+                        }
+                    };
+                    (frames[idx].to_string(), col)
+                };
+
+                let base_fg = if is_failed { rose } else { colors.muted };
+                let fmt_live_num = |raw: &str, unit: &str, width: usize, active_fg: ratatui::style::Color| -> (String, Style) {
+                    if raw == "--" || raw.is_empty() {
+                        let placeholder = if is_failed { "—" } else { "…" };
+                        (format!("{placeholder:>width$}"), Style::default().fg(base_fg))
+                    } else {
+                        let txt = format!("{raw}{unit}");
+                        let fg = if is_failed { rose } else { active_fg };
+                        (format!("{txt:>width$}"), Style::default().fg(fg))
+                    }
+                };
+                let disp_dt = if let Some((d, t)) = lr.started_at.split_once(' ') {
+                    let short_d = if compact && d.len() >= 10 { &d[5..] } else { d };
+                    format!("{short_d} {t}")
+                } else if compact {
+                    format!("{:<11}", lr.started_at)
+                } else {
+                    format!("{:<16}", lr.started_at)
+                };
+                let id_txt = if uni { "···" } else { "..." };
+                let (ping_s, ping_st) = fmt_live_num(&st_snap.ping_val, " ms", 8, colors.warn);
+                let (jit_s, jit_st) = fmt_live_num(&st_snap.jitter_val, " ms", 8, colors.accent);
+                let (down_s, down_st) = if compact {
+                    fmt_live_num(&st_snap.down_val, " M", 8, colors.down)
+                } else {
+                    fmt_live_num(&st_snap.down_val, " Mbps", 12, colors.down)
+                };
+                let (up_s, up_st) = if compact {
+                    fmt_live_num(&st_snap.up_val, " M", 8, colors.up)
+                } else {
+                    fmt_live_num(&st_snap.up_val, " Mbps", 12, colors.up)
+                };
+                let (loss_s, loss_st) = fmt_live_num(&st_snap.loss_val, "%", 6, colors.warn);
+                let badge = if is_failed {
+                    let st = if self.no_color {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                            .fg(rose)
+                            .bg(pill_bg)
+                            .add_modifier(Modifier::BOLD)
+                    };
+                    (" FAIL ".to_string(), st)
+                } else {
+                    let txt = if uni { "  …   " } else { " ...  " };
+                    (txt.to_string(), Style::default().fg(colors.muted))
+                };
+
+                let mut live_cols: Vec<(String, Style)> = vec![
+                    (prefix, Style::default().fg(prefix_col)),
+                    (format!("{id_txt:>3}{gap_str}"), Style::default().fg(base_fg)),
+                    (format!("{disp_dt}{gap_str}"), Style::default().fg(base_fg)),
+                    (format!("{ping_s}{gap_str}"), ping_st),
+                    (format!("{jit_s}{gap_str}"), jit_st),
+                    (format!("{down_s}{gap_str}"), down_st),
+                    (format!("{up_s}{gap_str}"), up_st),
+                ];
+                if compact {
+                    if show_mb {
+                        let ph = if is_failed { "—" } else { "…" };
+                        live_cols.push((format!("{ph:>7}{gap_str}"), Style::default().fg(base_fg)));
+                    }
+                    if show_bloat {
+                        let ph = if is_failed { "—" } else { "…" };
+                        live_cols.push((format!("{ph:>11}{gap_str}"), Style::default().fg(base_fg)));
+                    }
+                    live_cols.push((loss_s, loss_st));
+                    if show_hint {
+                        let h = if is_failed {
+                            "Failed"
+                        } else if lr.is_bloat {
+                            "Bloat…"
+                        } else {
+                            "Testing…"
+                        };
+                        live_cols.push((format!("{gap_str}{h:<9}"), Style::default().fg(if is_failed { rose } else { prefix_col })));
+                    }
+                } else {
+                    let ph = if is_failed { "—" } else { "…" };
+                    live_cols.push((format!("{ph:>7}{gap_str}"), Style::default().fg(base_fg)));
+                    live_cols.push((format!("{ph:>11}{gap_str}"), Style::default().fg(base_fg)));
+                    live_cols.push((format!("{loss_s}{gap_str}"), loss_st));
+                    let h = if is_failed {
+                        "Failed"
+                    } else if lr.is_bloat {
+                        "Bloat…"
+                    } else {
+                        "Testing…"
+                    };
+                    live_cols.push((
+                        format!("{h:<9}"),
+                        Style::default().fg(if is_failed { rose } else { prefix_col }),
+                    ));
+                    if show_p95 {
+                        live_cols.push((format!("{gap_str}{ph:>9}"), Style::default().fg(base_fg)));
+                    }
+                    if show_server {
+                        live_cols.push((
+                            format!("{gap_str}{:<width$}", ph, width = server_w),
+                            Style::default().fg(base_fg),
+                        ));
+                    }
+                    if show_edge {
+                        live_cols.push((
+                            format!("{gap_str}{:<width$}", ph, width = edge_w),
+                            Style::default().fg(base_fg),
+                        ));
+                    }
+                    if show_iface {
+                        live_cols.push((
+                            format!("{gap_str}{:<width$}", ph, width = iface_w),
+                            Style::default().fg(base_fg),
+                        ));
+                    }
+                    if show_isp {
+                        live_cols.push((
+                            format!("{gap_str}{:<width$}", ph, width = isp_w),
+                            Style::default().fg(base_fg),
+                        ));
+                    }
+                }
+                live_cols.push((score_gap_str.clone(), Style::default().fg(base_fg)));
+                live_cols.push(badge);
+
+                let spans: Vec<Span<'static>> = live_cols
+                    .into_iter()
+                    .map(|(s, st)| Span::styled(to_ascii(&s), st))
+                    .collect();
+                f.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+            }
         }
 
         for (vis_idx, &real_idx) in visible
             .iter()
             .skip(self.scroll_offset)
-            .take(list_h)
+            .take(saved_list_h)
             .enumerate()
         {
             let row = &self.rows[real_idx];
             let actual_idx = self.scroll_offset + vis_idx;
             let selected = actual_idx == self.selected_idx;
             let is_peak = peak_id == Some(row.id) && self.rows.len() > 1;
-            let row_rect = Rect::new(inner.x, inner.y + 1 + vis_idx as u16, inner.width, 1);
+            let row_rect = Rect::new(
+                inner.x,
+                inner.y + 1 + usize::from(has_live_row) as u16 + vis_idx as u16,
+                inner.width,
+                1,
+            );
             let (prefix, prefix_col) = if selected {
                 (to_ascii("▸ "), colors.accent)
             } else if is_peak {
@@ -3504,7 +3744,7 @@ impl BlipTuiApp {
             f.render_widget(Paragraph::new(Line::from(spans)), row_rect);
         }
 
-        if visible.is_empty() && list_h > 0 {
+        if visible.is_empty() && !has_live_row && list_h > 0 {
             let empty_y = inner.y + 1 + (list_h as u16 / 2);
             let empty_msg = if self.rows.is_empty() {
                 "No speed tests recorded yet — press [R] to start"
