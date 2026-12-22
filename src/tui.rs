@@ -18,10 +18,10 @@ use ratatui::{Frame, Terminal};
 use crate::bufferbloat::{compute_blip_score, compute_suitability, Rating};
 use crate::config::CustomServerEntry;
 use crate::constants::{
-    build_logo_lines, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars, render_sparkline,
-    render_sparkline_live, render_thick_bar, size_preset_for_mb, split_legacy_iface_vpn, to_ascii,
-    use_unicode, MASK_VISUAL, MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP,
-    MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
+    build_logo_lines, cycle_glyph_mode, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars,
+    render_sparkline, render_sparkline_live, render_thick_bar, set_nerd_font, set_unicode,
+    size_preset_for_mb, split_legacy_iface_vpn, to_ascii, use_unicode, MASK_VISUAL,
+    MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP, MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase, TestResult};
 use crate::export::{
@@ -183,6 +183,7 @@ pub struct BlipTuiApp {
     export_result: Option<ExportFeedback>,
     help_tab: u8,
     help_scroll: usize,
+    text_weight: u8,
 }
 
 const SCOPED_FILTER_FIELDS: &[&str] = &[
@@ -539,6 +540,24 @@ impl BlipTuiApp {
             Some("latency") => TrendsMode::Latency,
             _ => TrendsMode::Speed,
         };
+        if use_unicode() {
+            match store.get_pref("glyphs").as_deref() {
+                Some("nerd") => {
+                    set_unicode(true);
+                    set_nerd_font(true);
+                }
+                Some("ascii") => {
+                    set_unicode(false);
+                    set_nerd_font(false);
+                }
+                _ => {}
+            }
+        }
+        let text_weight = match store.get_pref("text_weight").as_deref() {
+            Some("soft") => 1,
+            Some("light") => 2,
+            _ => 0,
+        };
         let server = if !explicit.server {
             store
                 .get_pref("server")
@@ -626,6 +645,7 @@ impl BlipTuiApp {
             export_result: None,
             help_tab: 0,
             help_scroll: 0,
+            text_weight,
         })
     }
 
@@ -1420,6 +1440,37 @@ impl BlipTuiApp {
                     }
                 }
             }
+            KeyCode::Char('n' | 'N') => {
+                let mode = cycle_glyph_mode();
+                let _ = self.store.set_pref("glyphs", mode);
+                if !self.testing {
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = match mode {
+                            "nerd" => "Glyphs: Nerd Font (requires a Nerd Font)".to_string(),
+                            "ascii" => "Glyphs: ASCII".to_string(),
+                            _ => "Glyphs: Unicode".to_string(),
+                        };
+                    }
+                }
+            }
+            KeyCode::Char('w' | 'W') => {
+                self.text_weight = (self.text_weight + 1) % 3;
+                let pref = match self.text_weight {
+                    1 => "soft",
+                    2 => "light",
+                    _ => "crisp",
+                };
+                let _ = self.store.set_pref("text_weight", pref);
+                if !self.testing {
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = match self.text_weight {
+                            1 => "Text weight: Soft (no bold)".to_string(),
+                            2 => "Text weight: Light (no bold + dim muted)".to_string(),
+                            _ => "Text weight: Crisp (default bold)".to_string(),
+                        };
+                    }
+                }
+            }
             KeyCode::Char('t' | 'T') => {
                 self.trends_mode = match self.trends_mode {
                     TrendsMode::Speed => TrendsMode::Latency,
@@ -1700,6 +1751,16 @@ impl BlipTuiApp {
             ModalKind::Explain => self.render_explain_modal(f, area, &colors, border_type),
             ModalKind::Export => self.render_export_modal(f, area, &colors, border_type),
             ModalKind::None => {}
+        }
+
+        if self.text_weight > 0 {
+            let buf = f.buffer_mut();
+            for cell in buf.content.iter_mut() {
+                cell.modifier.remove(Modifier::BOLD);
+                if self.text_weight == 2 && cell.fg == colors.muted {
+                    cell.modifier.insert(Modifier::DIM);
+                }
+            }
         }
     }
 
@@ -3173,38 +3234,38 @@ impl BlipTuiApp {
                 .clone()
                 .or_else(|| score_obj.as_ref().map(|b| b.grade.to_string()));
             let uni = use_unicode();
-            let (score_cell, score_fg, score_bg) = match score_opt.as_deref() {
+            let (score_inner, score_fg, score_bg) = match score_opt.as_deref() {
                 Some("A+") => (
-                    if uni { " ★ A+ " } else { " * A+ " }.to_string(),
+                    if uni { "★ A+" } else { "* A+" },
                     colors.down,
-                    ratatui::style::Color::Indexed(22),
+                    ratatui::style::Color::Indexed(235),
                 ),
                 Some("A") => (
-                    if uni { " ● A  " } else { " o A  " }.to_string(),
+                    if uni { "● A " } else { "o A " },
                     colors.down,
-                    ratatui::style::Color::Indexed(22),
+                    ratatui::style::Color::Indexed(235),
                 ),
                 Some("B") => (
-                    if uni { " ◐ B  " } else { " ~ B  " }.to_string(),
+                    if uni { "◐ B " } else { "~ B " },
                     colors.accent,
-                    ratatui::style::Color::Indexed(23),
+                    ratatui::style::Color::Indexed(235),
                 ),
                 Some("C") => (
-                    if uni { " ▲ C  " } else { " ! C  " }.to_string(),
+                    if uni { "▲ C " } else { "! C " },
                     colors.warn,
-                    ratatui::style::Color::Indexed(58),
+                    ratatui::style::Color::Indexed(235),
                 ),
                 Some("D") => (
-                    if uni { " ▲ D  " } else { " ! D  " }.to_string(),
+                    if uni { "▲ D " } else { "! D " },
                     colors.warn,
-                    ratatui::style::Color::Indexed(58),
+                    ratatui::style::Color::Indexed(235),
                 ),
                 Some("F") => (
-                    if uni { " ✖ F  " } else { " x F  " }.to_string(),
-                    colors.white,
-                    ratatui::style::Color::Indexed(52),
+                    if uni { "✖ F " } else { "x F " },
+                    ratatui::style::Color::Indexed(174),
+                    ratatui::style::Color::Indexed(235),
                 ),
-                _ => ("  —   ".to_string(), colors.muted, ratatui::style::Color::Reset),
+                _ => (" —  ", colors.muted, ratatui::style::Color::Reset),
             };
             let score_style = if self.no_color {
                 style_cell(colors.select_fg, score_opt.is_some())
@@ -3216,6 +3277,7 @@ impl BlipTuiApp {
             } else {
                 style_cell(colors.muted, false)
             };
+            let score_spans: Vec<(String, Style)> = vec![(format!(" {score_inner} "), score_style)];
 
             let loss_str = row
                 .packet_loss_pct
@@ -3301,7 +3363,7 @@ impl BlipTuiApp {
                     ));
                 }
                 cols_data.push((score_gap_str.clone(), style_cell(colors.muted, false)));
-                cols_data.push((score_cell, score_style));
+                cols_data.extend(score_spans);
             } else {
                 cols_data.push((
                     format!("{:>3.0}/{:<3.0}{gap_str}", row.down_mb, row.up_mb),
@@ -3410,7 +3472,7 @@ impl BlipTuiApp {
                     ));
                 }
                 cols_data.push((score_gap_str.clone(), style_cell(colors.muted, false)));
-                cols_data.push((score_cell, score_style));
+                cols_data.extend(score_spans);
             }
 
             let used_w: usize = cols_data.iter().map(|(s, _)| s.chars().count()).sum();
@@ -3820,13 +3882,32 @@ impl BlipTuiApp {
             inner.width,
             1,
         );
-        let hint_text: Option<(String, ratatui::style::Color)> = if let Some(ref diag) = row.diagnosis {
-            Some((format!("Hint: {diag}"), colors.accent))
-        } else {
-            blip_score
-                .as_ref()
-                .map(|bs| (bs.summary.to_string(), colors.muted))
-        };
+        let hint_text: Option<(String, ratatui::style::Color)> =
+            if let Some(ref diag) = row.diagnosis {
+                let uni = use_unicode();
+                let (icon, col) = if diag.contains("Clean") {
+                    (if uni { "● " } else { "* " }, colors.down)
+                } else if diag.contains("local")
+                    || diag.contains("upstream")
+                    || diag.contains("Mixed")
+                {
+                    (if uni { "▲ " } else { "! " }, colors.warn)
+                } else {
+                    ("", colors.muted)
+                };
+                Some((format!("{icon}{diag}"), col))
+            } else {
+                blip_score.as_ref().map(|bs| match bs.grade {
+                    "A+" | "A" | "B" => (
+                        "Smooth under load — no action needed".to_string(),
+                        colors.down,
+                    ),
+                    _ => (
+                        "Added lag under load — run [B] to check router/Wi-Fi vs. ISP".to_string(),
+                        colors.muted,
+                    ),
+                })
+            };
         let has_hint = hint_text.is_some() && inner.height >= 6;
         let content_h = inner.height.saturating_sub(if has_hint { 5 } else { 3 });
         let content_y = inner.y + 1;
@@ -3957,7 +4038,7 @@ impl BlipTuiApp {
             );
         }
 
-        if let Some((htxt, hcol)) = hint_text {
+        if let Some((hbody, hcol)) = hint_text {
             if inner.height >= 6 {
                 let hint_sep_area = Rect::new(
                     inner.x,
@@ -3978,9 +4059,10 @@ impl BlipTuiApp {
                 );
                 f.render_widget(
                     Paragraph::new(Line::from(Span::styled(
-                        to_ascii(&htxt),
+                        to_ascii(&hbody),
                         Style::default().fg(hcol),
-                    ))),
+                    )))
+                    .centered(),
                     hint_area,
                 );
             }
@@ -4061,16 +4143,17 @@ impl BlipTuiApp {
             0 => {
                 let pair = |lk: &str, ld: &str, rk: &str, rd: &str| -> Line<'static> {
                     Line::from(vec![
-                        Span::styled(format!("  {lk:<11}"), key_st),
-                        Span::styled(format!("{ld:<23}"), desc_st),
-                        Span::styled(format!("{rk:<13}"), key_st),
+                        Span::styled(format!("  {lk:<6}"), key_st),
+                        Span::styled(format!("{ld:<27}"), desc_st),
+                        Span::raw("    "),
+                        Span::styled(format!("{rk:<12}"), key_st),
                         Span::styled(rd.to_string(), desc_st),
                     ])
                 };
                 vec![
                     Line::from(vec![
                         Span::styled("  TESTS & VIEW", head_st),
-                        Span::raw("                      "),
+                        Span::raw("                         "),
                         Span::styled("HISTORY & ACTIONS", head_st),
                     ]),
                     pair("R", "Run speed test", "↑ / ↓", "Select run"),
@@ -4079,8 +4162,10 @@ impl BlipTuiApp {
                     pair("G", "Choose test server", "f / / / ^F", "Filter history"),
                     pair("T", "Trends (Speed / Latency)", "E", "Export preview modal"),
                     pair("C", "Cycle color theme", "D", "Delete selected run"),
-                    pair("P", "Toggle Privacy Mode", "?", "Open / close this help"),
-                    pair("U", "Check for updates", "Q", "Quit blip"),
+                    pair("N", "Glyphs (Uni/Nerd/ASCII)", "?", "Open / close this help"),
+                    pair("W", "Weight (Crisp/Soft/Light)", "Q", "Quit blip"),
+                    pair("P", "Toggle Privacy Mode", "", ""),
+                    pair("U", "Check for updates", "", ""),
                     pair("Esc", "Cancel running test", "", ""),
                     Line::from(""),
                     Line::from(Span::styled("  FILTER SYNTAX", head_st)),
@@ -4125,22 +4210,22 @@ impl BlipTuiApp {
                 };
                 vec![
                     Line::from(Span::styled(
-                        "  BLIP SCORE  (Waveform-aligned added latency under load)",
+                        "  BLIP SCORE  (Added latency under load · A+ best, F worst)",
                         head_st,
                     )),
                     Line::from(vec![
                         Span::raw("  "),
-                        pill(if uni { " ★ A+ " } else { " * A+ " }, colors.down, ratatui::style::Color::Indexed(22)),
+                        pill(if uni { " ★ A+ " } else { " * A+ " }, colors.down, ratatui::style::Color::Indexed(235)),
                         Span::styled(" <5ms  ", muted_st),
-                        pill(if uni { " ● A " } else { " o A " }, colors.down, ratatui::style::Color::Indexed(22)),
+                        pill(if uni { " ● A  " } else { " o A  " }, colors.down, ratatui::style::Color::Indexed(235)),
                         Span::styled(" <30ms  ", muted_st),
-                        pill(if uni { " ◐ B " } else { " ~ B " }, colors.accent, ratatui::style::Color::Indexed(23)),
+                        pill(if uni { " ◐ B  " } else { " ~ B  " }, colors.accent, ratatui::style::Color::Indexed(235)),
                         Span::styled(" <60ms  ", muted_st),
-                        pill(if uni { " ▲ C " } else { " ! C " }, colors.warn, ratatui::style::Color::Indexed(58)),
+                        pill(if uni { " ▲ C  " } else { " ! C  " }, colors.warn, ratatui::style::Color::Indexed(235)),
                         Span::styled(" <200ms  ", muted_st),
-                        pill(if uni { " ▲ D " } else { " ! D " }, colors.warn, ratatui::style::Color::Indexed(58)),
+                        pill(if uni { " ▲ D  " } else { " ! D  " }, colors.warn, ratatui::style::Color::Indexed(235)),
                         Span::styled(" <400ms  ", muted_st),
-                        pill(if uni { " ✖ F " } else { " x F " }, colors.white, ratatui::style::Color::Indexed(52)),
+                        pill(if uni { " ✖ F  " } else { " x F  " }, ratatui::style::Color::Indexed(174), ratatui::style::Color::Indexed(235)),
                         Span::styled(" >=400", muted_st),
                     ]),
                     Line::from(""),
@@ -4166,17 +4251,21 @@ impl BlipTuiApp {
                     ])
                 };
                 vec![
-                    Line::from(Span::styled("  GRADE IS C / D / F — WHAT NOW?", head_st)),
+                    Line::from(Span::styled("  POOR GRADE (C / D / F) — WHAT TO DO", head_st)),
                     Line::from(Span::styled(
-                        "  1. Check Hint in Details: 'Local' = router/Wi-Fi, 'Upstream' = modem/ISP.",
+                        "  1. Open Details [Enter] on a [B] bloat run and check Hint:",
                         muted_st,
                     )),
                     Line::from(Span::styled(
-                        "  2. Retest on Ethernet to rule out Wi-Fi interference and retries.",
+                        "     'Local' = your router/Wi-Fi is lagging  ·  'Upstream' = your modem/ISP.",
                         muted_st,
                     )),
                     Line::from(Span::styled(
-                        "  3. Enable SQM (CAKE / fq_codel) on your router at ~85-95% line rate.",
+                        "  2. Plug in an Ethernet cable and retest to rule out Wi-Fi lag.",
+                        muted_st,
+                    )),
+                    Line::from(Span::styled(
+                        "  3. Restart your router/modem, then enable SQM (CAKE / fq_codel) if available.",
                         muted_st,
                     )),
                     Line::from(""),

@@ -52,6 +52,7 @@ pub const LOGO_ASCII: [&str; 5] = [
 ];
 
 static USE_UNICODE: AtomicBool = AtomicBool::new(true);
+static USE_NERD_FONT: AtomicBool = AtomicBool::new(false);
 
 pub fn use_unicode() -> bool {
     USE_UNICODE.load(Ordering::Relaxed)
@@ -59,6 +60,34 @@ pub fn use_unicode() -> bool {
 
 pub fn set_unicode(enabled: bool) {
     USE_UNICODE.store(enabled, Ordering::Relaxed);
+}
+
+pub fn use_nerd_font() -> bool {
+    USE_NERD_FONT.load(Ordering::Relaxed)
+}
+
+pub fn set_nerd_font(enabled: bool) {
+    USE_NERD_FONT.store(enabled, Ordering::Relaxed);
+}
+
+pub fn cycle_glyph_mode() -> &'static str {
+    match (use_unicode(), use_nerd_font()) {
+        (true, false) => {
+            set_unicode(true);
+            set_nerd_font(true);
+            "nerd"
+        }
+        (true, true) => {
+            set_unicode(false);
+            set_nerd_font(false);
+            "ascii"
+        }
+        _ => {
+            set_unicode(true);
+            set_nerd_font(false);
+            "unicode"
+        }
+    }
 }
 
 pub fn logo_dots() -> &'static [&'static str; 4] {
@@ -121,7 +150,14 @@ pub fn to_ascii(text: &str) -> String {
 }
 
 pub fn glyph(name: &str) -> &'static str {
-    if use_unicode() {
+    if use_unicode() && use_nerd_font() {
+        match name {
+            "heart" => "\u{f004}",   // nf-fa-heart
+            "lock" => "\u{f033e}",   // nf-md-lock
+            "theme" => "\u{f03d8}",  // nf-md-palette
+            _ => "",
+        }
+    } else if use_unicode() {
         match name {
             "heart" => "♥",
             "lock" => "🔒",

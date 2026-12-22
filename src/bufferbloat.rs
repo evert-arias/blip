@@ -424,13 +424,13 @@ pub fn diagnose_bufferbloat(
     is_wifi: bool,
 ) -> String {
     let Some(inet_bloat) = inet_bloat_ms else {
-        return "Inconclusive (no loaded internet latency)".to_string();
+        return "Inconclusive — run [B] to check router/Wi-Fi vs. ISP".to_string();
     };
     if inet_bloat < 30.0 {
-        return "Clean queue end-to-end".to_string();
+        return "Clean — neither your router nor ISP added lag under load".to_string();
     }
     let Some(gw_idle) = gw_idle_ms else {
-        return "Inconclusive (gateway ICMP unavailable)".to_string();
+        return "Router didn't reply to ping — can't tell local vs. ISP".to_string();
     };
     let gw_d = gw_down_ms.map(|v| (v - gw_idle).max(0.0));
     let gw_u = gw_up_ms.map(|v| (v - gw_idle).max(0.0));
@@ -443,16 +443,16 @@ pub fn diagnose_bufferbloat(
     match gw_bloat {
         Some(gb) if gb >= 30.0 => {
             if is_wifi {
-                format!("Likely local (router/Wi-Fi +{gb:.0} ms) — re-test on Ethernet")
+                format!("Likely local — Wi-Fi/router (+{gb:.0} ms); ISP looks fine, try Ethernet")
             } else {
-                format!("Likely local (router queue +{gb:.0} ms)")
+                format!("Likely local — router queue (+{gb:.0} ms); ISP looks fine, try SQM")
             }
         }
         Some(gb) if gb < 15.0 => {
-            format!("Likely upstream (modem/ISP; LAN +{gb:.0} ms flat)")
+            format!("Likely upstream — ISP/modem lag; router stayed fast (+{gb:.0} ms)")
         }
-        Some(gb) => format!("Mixed local & upstream (LAN +{gb:.0} ms)"),
-        None => "Inconclusive (gateway ICMP unavailable)".to_string(),
+        Some(gb) => format!("Mixed — both router (+{gb:.0} ms) and ISP added lag"),
+        None => "Router didn't reply to ping — can't tell local vs. ISP".to_string(),
     }
 }
 

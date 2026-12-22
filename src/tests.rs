@@ -1076,10 +1076,10 @@ fn test_gateway_parsers_ping_rtt_and_diagnosis() {
     assert_eq!(parse_ping_rtt_ms("Reply from 192.168.1.1: bytes=32 time<1ms TTL=64"), Some(1.0));
 
     assert!(diagnose_bufferbloat(Some(1.5), Some(2.0), Some(2.5), Some(12.0), true).contains("Clean"));
-    assert!(diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), true).contains("router/Wi-Fi"));
+    assert!(diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), true).contains("Wi-Fi/router"));
     assert!(diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), false).contains("router queue"));
     assert!(diagnose_bufferbloat(Some(1.5), Some(3.0), Some(4.0), Some(120.0), false).contains("upstream"));
-    assert!(diagnose_bufferbloat(None, None, None, Some(120.0), false).contains("Inconclusive"));
+    assert!(diagnose_bufferbloat(None, None, None, Some(120.0), false).contains("didn't reply"));
 }
 
 #[test]
