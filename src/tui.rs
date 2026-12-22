@@ -187,9 +187,13 @@ pub struct BlipTuiApp {
 }
 
 const SCOPED_FILTER_FIELDS: &[&str] = &[
-    "id", "date", "ping", "jitter", "down", "up", "mb", "bloat", "p95", "loss", "score", "hint",
-    "isp", "loc", "server", "edge", "iface", "vpn",
+    "id", "date", "type", "ping", "jitter", "down", "up", "mb", "bloat", "p95", "loss", "score",
+    "hint", "isp", "loc", "server", "edge", "iface", "vpn",
 ];
+
+fn is_bloat_run(r: &HistoryRow) -> bool {
+    r.diagnosis.is_some() || r.gw_idle_ms.is_some()
+}
 
 const SCOPED_SEPARATORS: &[char] = &[':', '=', ';', ' '];
 
@@ -208,6 +212,8 @@ fn is_known_filter_field(field: &str) -> bool {
             | "date"
             | "dt"
             | "time"
+            | "type"
+            | "mode"
             | "ping"
             | "jit"
             | "jitter"
@@ -714,6 +720,10 @@ impl BlipTuiApp {
                     return match field {
                         "#" | "id" => r.id.to_string().contains(val),
                         "date" | "dt" | "time" => r.tested_at.to_lowercase().contains(val),
+                        "type" | "mode" => {
+                            let label = if is_bloat_run(r) { "bloat" } else { "normal" };
+                            label.contains(val)
+                        }
                         "ping" => format!("{:.1}", r.ping_ms).contains(val),
                         "jit" | "jitter" => r
                             .jitter_ms
@@ -3191,6 +3201,11 @@ impl BlipTuiApp {
                     if use_unicode() { "★ " } else { "* " }.to_string(),
                     colors.warn,
                 )
+            } else if is_bloat_run(row) {
+                (
+                    if use_unicode() { "◆ " } else { "B " }.to_string(),
+                    colors.warn,
+                )
             } else {
                 ("  ".to_string(), colors.muted)
             };
@@ -3572,7 +3587,11 @@ impl BlipTuiApp {
             keys.push(("[Esc]", "Cancel".to_string(), colors.warn));
         } else {
             keys.push(("[R]", "Run".to_string(), colors.accent));
-            keys.push(("[B]", "Bloat".to_string(), colors.warn));
+            keys.push((
+                "[B]",
+                if use_unicode() { "◆ Bloat" } else { "Bloat" }.to_string(),
+                colors.warn,
+            ));
             keys.push((
                 "[S]",
                 if inner_w < 116 {
@@ -3724,13 +3743,22 @@ impl BlipTuiApp {
             _ => colors.warn,
         };
 
+        let mode_tag = if is_bloat_run(row) {
+            if use_unicode() {
+                " · ◆ Bloat Test"
+            } else {
+                " | B Bloat Test"
+            }
+        } else {
+            ""
+        };
         let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
             .border_style(Style::default().fg(colors.accent))
             .title(Span::styled(
                 format!(
-                    " RUN #{} DETAILS ({}/{}) ",
+                    " RUN #{} DETAILS{mode_tag} ({}/{}) ",
                     row.id,
                     self.selected_idx + 1,
                     self.rows.len()
