@@ -99,7 +99,7 @@ blip --cli
 
 - **Lightweight & native.** Written in Rust (`ratatui`, `crossterm`, `clap`, `ureq`, `rusqlite`) for fast startup and a small footprint.
 - **Real-time dashboard.** Watch latency, download, and upload update live with smooth eighth-block progress bars, color-coded metric cards, and `btop`-style braille trends (live waveforms during tests, plus `[T]` for latency & jitter).
-- **Color themes.** Built-in presets (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) via `--theme`, `BLIP_THEME`, `config.json`, or `[C]` in the TUI.
+- **Color themes.** 10 built-in presets (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `rose-pine`, `kanagawa`, `gruvbox`, `solarized-dark`, `solarized-light`) via `--theme`, `BLIP_THEME`, `config.json`, or `[C]` in the TUI, plus `[N]` glyph modes (`Unicode` / `Nerd Font` / `ASCII`) and `[W]` text weight (`Crisp` / `Soft` / `Light`).
 - **Browsable & private history.** Local SQLite storage with zero telemetry or accounts, a run-detail modal, and one-key Privacy Mode (`[P]` / `--privacy`).
 - **Connection awareness.** Reports ISP and ASN, location, public and LAN IP, edge node, TLS version, physical interface, and active VPN.
 - **Resilient engine.** Uses `speed.cloudflare.com` and automatically falls back to alternative endpoints if Cloudflare blocks the request.
@@ -442,14 +442,21 @@ metadata, and exits non-zero if a check fails.
 | `R` | Start a new speed test; remind about this release on next launch in the update popup |
 | `S` | Cycle duration preset (`Quick (4s)` → `Standard (8s)` → `Extended (12s)`) |
 | `↑` / `↓` | Browse test history rows |
-| `Enter` | Open run details modal (`Esc`, `Enter`, `Q`, or `C` to close; `←`/`→` or `↑`/`↓` to step runs) |
+| `Enter` | Open run details modal (`Esc`, `Enter`, `Q`, or `C` to close; `←`/`→` or `↑`/`↓` to step runs; `E` to export) |
+| `B` | Start bufferbloat soak test (`◆` icon + local router vs. ISP diagnosis) |
+| `o` / `O` | Cycle sort column / reverse sort direction in `HISTORY` |
+| `f` / `/` / `Ctrl+F` | Filter `HISTORY` (free text, `#id` jump, `@field:value` with `Tab` autocomplete, `@type:bloat`/`normal`) |
+| `E` | Open two-step Export Preview modal (`CSV`, `JSON`, `Markdown` tabs, live preview, save/copy) |
 | `Esc` | Cancel a running test (also closes a modal) |
 | `U` | Show the upgrade command when a newer release is available |
 | `T` | Toggle Trends box between Speed (`↓`/`↑`) and Latency & Jitter (`P`/`J`) |
 | `C` | Cycle color theme in main view; copy upgrade command in update popup |
+| `N` | Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`) |
+| `W` | Cycle text weight (`Crisp` / `Soft` / `Light`) |
 | `G` | Open Server / Country picker modal |
 | `P` | Toggle Privacy Mode |
 | `D` | Delete the selected run from SQLite history |
+| `?` | Open tabbed Help & Guide modal (`Keys`, `Metrics`, `Tips & CLI`) |
 | `Q` | Quit `blip` |
 
 ### CLI flags
@@ -469,6 +476,10 @@ metadata, and exits non-zero if a check fails.
 | `--json` | `false` | Output the CLI test result as JSON (implies `--cli`) |
 | `--format FMT` | `pretty` | Output format for CLI mode (`pretty`, `simple`, `json`, or `csv`) |
 | `--history [N]` | `20` | Print saved test history from SQLite to `stdout` (`0` for all runs) |
+| `--export PATH` | — | Export saved history atomically to `PATH` (`.csv`, `.json`, or `.md`; respects `--history`, `--server`, `--privacy`, `--db`) |
+| `--md` | `false` | Output history as a Markdown table (use with `--history` or `--export`) |
+| `--bufferbloat` | `false` | Run full bufferbloat soak test with gateway diagnosis (router/Wi-Fi vs. ISP) |
+| `--explain` | `false` | Print metrics, `blip Score`, and formula glossary to `stdout` and exit |
 | `-s`, `--size {25,50,100}` | `50` | Test preset (legacy MB alias: `25` = Quick 4s, `50` = Standard 8s, `100` = Extended 12s) |
 | `--duration SECS` | preset | Target duration per transfer phase in seconds (`2`–`60`) |
 | `--streams N` | `auto` | Parallel TCP streams per phase (`1`–`16`; default: adaptive auto) |
@@ -477,7 +488,7 @@ metadata, and exits non-zero if a check fails.
 | `--no-privacy` | — | Disable Privacy Mode even when the config file enables it |
 | `--no-save` | `false` | Do not save the CLI test result to SQLite history (CLI mode only) |
 | `--db PATH` | `~/.blip/history.db` | Custom path to the SQLite history database |
-| `--theme NAME` | `default` | Color theme (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) |
+| `--theme NAME` | `default` | Color theme (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `rose-pine`, `kanagawa`, `gruvbox`, `solarized-dark`, `solarized-light`) |
 | `--no-color` / `--color` | auto | Force ANSI colors off or on |
 | `--no-unicode` / `--unicode` | auto | Force ASCII or Unicode boxes, bars, and glyphs |
 | `--server VALUE` | `cloudflare` | Test server name, hostname, ID, or URL (`https://...`) |

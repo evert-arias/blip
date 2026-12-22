@@ -13,7 +13,9 @@
 - **Modular `src/` Architecture:**
   - `src/main.rs` — CLI entrypoint, config resolution, mode dispatch
   - `src/constants.rs` — Logos, glyphs, Unicode/ASCII translation, `SIZE_PRESETS`, `IATA_CITIES`, sparkline/progress bar renderers, `colo`/interface helpers
-  - `src/theme.rs` — 8 built-in 256-color palettes + `no_color` fallback
+  - `src/theme.rs` — 10 built-in 256-color palettes + `no_color` fallback
+  - `src/bufferbloat.rs` — `blip Score`, suitability ratings, gateway diagnosis, and glossary
+  - `src/export.rs` — CSV/JSON/Markdown export formatters, privacy masking, and atomic writes
   - `src/config.rs` — `~/.blip/config.json` (`BLIP_CONFIG`) loader and `CLI > env > config > default` precedence
   - `src/history.rs` — Thread-safe SQLite `HistoryStore` with idempotent migrations
   - `src/engine.rs` — `SpeedTestRunner`, Cloudflare/fallback speed test pipeline, macOS/Linux/Windows interface & VPN detection
@@ -37,13 +39,13 @@
 
 | Role | Default 256-Color | Semantic Role |
 | :--- | :---: | :--- |
-| `accent` | `39` (Electric Sky Blue) | Interface, VPN, Edge Node, borders, active UI accents, signature URL |
-| `down` | `42` (Emerald Green) | Download card, download throughput, download sparkline, active download phase |
-| `up` | `141` (Soft Violet) | Upload card, upload throughput, upload sparkline, active upload phase |
-| `warn` | `214` (Warm Amber) | Latency/Ping card, active ping phase, Privacy Mode alerts, terminal-too-small header, signature heart (`♥`) |
-| `muted` | `244` (Slate Gray) | Field labels, inactive bars, secondary metadata, borders/headers |
-| `select_fg` / `select_bg` | `255` on `237` | Selected row highlight in `TEST HISTORY` |
-| `white` | `255` (Platinum White) | Idle logo, `CONNECTION PROFILE` box border, ISP/Location text |
+| `accent` | `74` (Slate Sky) | Interface, VPN, Edge Node, borders, active UI accents, signature URL |
+| `down` | `114` (Soft Mint) | Download card, download throughput, download sparkline, active download phase |
+| `up` | `140` (Dusty Violet) | Upload card, upload throughput, upload sparkline, active upload phase |
+| `warn` | `179` (Muted Amber) | Latency/Ping card, active ping phase, Privacy Mode alerts, `[B] ◆ Bloat` badges |
+| `muted` | `246` (Slate Gray) | Field labels, inactive bars, secondary metadata, borders/headers |
+| `select_fg` / `select_bg` | `254` on `237` | Selected row highlight in `HISTORY` |
+| `white` | `252` (Soft White) | Idle logo, `CONNECTION PROFILE` box border, ISP/Location text |
 
 ### Branding & Header Signature
 - **Logo:** Compact 5-row ANSI Shadow wordmark (`██╗`, `██║`, `██████╗`, `╚═════╝`) at top-left.
@@ -144,24 +146,30 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
 ---
 
 ## 5. Privacy Mode & Keybindings
-- **Privacy Mode (`[P]`):** Must redact PII across **all** surfaces (header, profile boxes, history table, selected-run footer, detail modal, CLI logs, and `--json`):
-  - ISP → `░░░░░░░░░░░░` / `░░░░░░░░░░░░ (AS░░░░░)`
-  - Location → `░░░░░░░░░░░░`
-  - Public IP & LAN IP → `░░░.░░░.░░░.░░░`
-  - Interface → Keep media type (`Wi-Fi`, `Ethernet`), mask device name as `(░░░)`
-  - VPN → `░░░` (only if a VPN was active; otherwise remain blank)
-  - Edge Node → `░░░ (░░░░░░░░░░)`
+- **Privacy Mode (`[P]`):** Must redact PII across **all** surfaces (centralized in `src/constants.rs`):
+  - TUI visual: `░░░░░░░░░░░░` / `░░░░░░░░░░░░ (AS░░░░░)` / `░░░.░░░.░░░.░░░` / `Wi-Fi (░░░)` / `░░░` (active VPN only) / `░░░ (░░░░░░░░░░)` (ASCII fallback maps `░` → `*`).
+  - JSON (`--json`, `.json`): `null` for redacted PII fields; keeps media type in `iface` (e.g. `"Wi-Fi"`).
+  - CSV (`--csv`, `.csv`): blank `""` for redacted PII fields; keeps media type in `iface`.
+  - Markdown (`.md`): `` `******` `` (backtick-wrapped to avoid CommonMark emphasis issues).
+  - Pretty CLI text: `******` (and `Wi-Fi (******)`).
 - **Keybindings:**
   - `R`: Start speed test (ignored if already running)
+  - `B`: Start bufferbloat soak test (`◆` icon + gateway diagnosis)
   - `S`: Cycle duration preset (`Quick (4s)` → `Standard (8s)` → `Extended (12s)`)
-  - `Enter`: Open run details modal (`Esc`, `Enter`, `Q`, `C` to close)
+  - `Enter`: Open run details modal (`Esc`, `Enter`, `Q`, `C` to close; `E` to export run)
   - `↑` / `↓`: Browse history rows (`←` / `→` also step runs inside modal)
-  - `Esc`: Cancel a running test (`SpeedTestRunner::cancel()`); also closes modals
+  - `o` / `O`: Cycle sort column / reverse sort direction in `HISTORY`
+  - `f` / `F` / `/` / `Ctrl+F`: Filter `HISTORY` (free text, `#id` jump, `@field:value` with `Tab` autocomplete & `: = ; space` separators, `@type:bloat`/`normal`)
+  - `E`: Open two-step Export Preview modal (`CSV` / `JSON` / `Markdown` tabs, scope `1-3`, `[S]` save, `[Y]` copy, `[P]` privacy)
+  - `Esc`: Cancel a running test (`SpeedTestRunner::cancel()`); closes modals; dismisses failed live row
   - `U`: Open the update modal when an update is available, or show status when up-to-date / unavailable
   - `T`: Toggle Trends between Speed (`↓`/`↑`) and Latency & Jitter (`P`/`J`)
-  - `C`: Cycle color theme (`THEME_ORDER`)
+  - `C`: Cycle color theme (`THEME_ORDER`, 10 themes)
+  - `N`: Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`, persisted in `preferences`)
+  - `W`: Cycle text weight (`Crisp` / `Soft` / `Light`, persisted in `preferences`)
   - `P`: Toggle Privacy Mode
   - `D`: Delete selected run from SQLite
+  - `?`: Open tabbed Help & Guide modal (`Keys`, `Metrics`, `Tips & CLI`)
   - `Q`: Quit application
 
 ---
