@@ -4,6 +4,7 @@ mod config;
 mod constants;
 mod doctor;
 mod engine;
+mod export;
 mod history;
 mod servers;
 mod theme;

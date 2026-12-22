@@ -1081,3 +1081,93 @@ fn test_gateway_parsers_ping_rtt_and_diagnosis() {
     assert!(diagnose_bufferbloat(Some(1.5), Some(3.0), Some(4.0), Some(120.0), false).contains("upstream"));
     assert!(diagnose_bufferbloat(None, None, None, Some(120.0), false).contains("Inconclusive"));
 }
+
+#[test]
+fn test_export_formats_privacy_and_atomic_write() {
+    use crate::export::{
+        atomic_write_file, default_export_filename, render_export, ExportFormat, ExportScope,
+    };
+    use crate::history::HistoryRow;
+    use std::path::Path;
+
+    let row = HistoryRow {
+        id: 42,
+        tested_at: "2026-12-23 01:50".to_string(),
+        ping_ms: 18.4,
+        download_mbps: 312.55,
+        upload_mbps: 98.12,
+        isp: "Acme Fiber, Inc.".to_string(),
+        location: "Austin, TX, US".to_string(),
+        ip: "203.0.113.42".to_string(),
+        iface: "Wi-Fi (en0)".to_string(),
+        vpn: "utun9".to_string(),
+        down_mb: 250.0,
+        up_mb: 80.0,
+        edge: "DFW (Dallas, US)".to_string(),
+        server: "cloudflare".to_string(),
+        jitter_ms: Some(2.3),
+        packet_loss_pct: Some(0.0),
+        ping_min_ms: Some(15.0),
+        ping_max_ms: Some(25.0),
+        loss_source: Some("icmp".to_string()),
+        down_latency_ms: Some(32.4),
+        up_latency_ms: Some(68.4),
+        bufferbloat_grade: Some("B".to_string()),
+        down_lat_mean_ms: Some(34.0),
+        down_lat_p95_ms: Some(50.0),
+        down_lat_max_ms: Some(65.0),
+        up_lat_mean_ms: Some(70.0),
+        up_lat_p95_ms: Some(95.0),
+        up_lat_max_ms: Some(110.0),
+        gw_idle_ms: Some(2.1),
+        gw_down_ms: Some(3.0),
+        gw_up_ms: Some(4.5),
+        diagnosis: Some("Likely upstream (modem/ISP; LAN +2 ms flat)".to_string()),
+    };
+
+    // CSV (unmasked) checks escaping of comma in ISP name
+    let csv = render_export(&[&row], ExportFormat::Csv, false);
+    let mut lines = csv.lines();
+    assert!(lines.next().unwrap().starts_with("id,tested_at,ping_ms,"));
+    let data_line = lines.next().unwrap();
+    assert!(data_line.contains("\"Acme Fiber, Inc.\""));
+    assert!(data_line.contains("203.0.113.42"));
+    assert!(data_line.contains(",B,"));
+
+    // JSON (privacy ON) masks all PII while keeping numeric metrics
+    let json = render_export(&[&row], ExportFormat::Json, true);
+    assert!(!json.contains("Acme Fiber"));
+    assert!(!json.contains("203.0.113.42"));
+    assert!(!json.contains("Austin"));
+    assert!(!json.contains("utun9"));
+    assert!(!json.contains("en0"));
+    assert!(!json.contains("DFW"));
+    assert!(json.contains("Wi-Fi (░░░)"));
+    assert!(json.contains("\"privacy_mode\": true"));
+    assert!(json.contains("\"blip_score\": \"B\""));
+
+    // Markdown (privacy ON) renders valid table with masked ISP/edge
+    let md = render_export(&[&row], ExportFormat::Markdown, true);
+    assert!(md.contains("# `blip` Speed Test Export"));
+    assert!(md.contains("| 42 |"));
+    assert!(md.contains("312.55 Mbps"));
+    assert!(md.contains("Upstream"));
+    assert!(!md.contains("Acme Fiber"));
+
+    // Filename & extension inference
+    let fname = default_export_filename(ExportScope::Selected, Some(42), ExportFormat::Csv);
+    assert!(fname.starts_with("blip-run-42-") && fname.ends_with(".csv"));
+    let hname = default_export_filename(ExportScope::Visible, Some(42), ExportFormat::Markdown);
+    assert!(hname.starts_with("blip-history-") && hname.ends_with(".md"));
+    assert_eq!(ExportFormat::from_extension(Path::new("out.json")), Some(ExportFormat::Json));
+    assert_eq!(ExportFormat::from_extension(Path::new("out.CSV")), Some(ExportFormat::Csv));
+    assert_eq!(ExportFormat::from_extension(Path::new("out.md")), Some(ExportFormat::Markdown));
+    assert_eq!(ExportFormat::from_extension(Path::new("out.txt")), None);
+
+    // Atomic write in isolated temp directory
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("nested").join("export.csv");
+    atomic_write_file(&dest, &csv).unwrap();
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), csv);
+    assert!(!dest.with_file_name("export.csv.tmp").exists());
+}

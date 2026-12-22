@@ -387,7 +387,7 @@ pub fn format_simple_result(ping_ms: f64, down_mbps: f64, up_mbps: f64) -> Strin
     )
 }
 
-fn csv_escape(field: &str) -> String {
+pub(crate) fn csv_escape(field: &str) -> String {
     if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
