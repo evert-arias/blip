@@ -43,11 +43,21 @@ Print version information and exit.
 .B \-\-man
 Print this roff manual page to standard output and exit.
 .TP
+.B \-\-changelog
+Print the release changelog (supports
+.BR \-\-json )
+and exit.
+.TP
 .B \-\-check\-update
-Check GitHub Releases for a newer stable version and exit.
+Check GitHub Releases for a newer stable version, show release notes when
+available, and exit.
 .TP
 .BR \-c ", " \-\-copy
 Copy the upgrade command to the clipboard (implies
+.BR \-\-check\-update ).
+.TP
+.B \-\-open
+Open the GitHub Release page in the default browser (implies
 .BR \-\-check\-update ).
 .TP
 .B \-\-no\-update\-check

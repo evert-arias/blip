@@ -368,18 +368,25 @@ History queries return `total_runs`, `shown_runs`, aggregate `stats` (average an
 
 `blip` checks GitHub Releases for a newer stable version in the background and
 shows a badge in the TUI when one is available. A popup opens once for a new
-version; press `C` to copy the upgrade command, `R` to be reminded again on the
-next launch, or `Esc` to close. It stays quiet afterwards unless you ask for a
-reminder, while the badge (and `U`) remain available. The result is cached for
-24 hours; `blip` never downloads or replaces anything on its own. Source
-checkouts skip the automatic check; use `blip --check-update` there.
+version (with scrollable release notes); press `C` to copy the upgrade command,
+`O` (or `Enter`) to open the GitHub Release page in your browser, `R` to be
+reminded again on the next launch, or `Esc` to close. Pressing `U` at any time
+opens the release & changelog modal. The result is cached for 24 hours; `blip`
+never downloads or replaces anything on its own. Source checkouts skip the
+automatic check; use `blip --check-update` there.
 
 ```bash
-# Check from the CLI (scripts, cron, CI)
+# Check from the CLI (scripts, cron, CI) — includes release notes when available
 blip --check-update
 
 # Check and copy the upgrade command to the clipboard
 blip --check-update --copy
+
+# Open the GitHub Release page in your browser
+blip --check-update --open
+
+# Print the bundled changelog (supports --json)
+blip --changelog
 
 # Machine-readable
 blip --check-update --json
@@ -390,20 +397,24 @@ blip --no-update-check
 
 | Installed with | Upgrade command |
 | :--- | :--- |
-| Quick Install | `curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh \| bash` |
+| Quick Install (macOS / Linux) | `curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh \| bash` |
+| Quick Install (Windows) | `irm https://github.com/picogeeks/blip/releases/latest/download/install.ps1 \| iex` |
 | Cargo (crates.io) | `cargo install blip-speedtest --force` |
 | Cargo (git) | `cargo install --git https://github.com/picogeeks/blip --force` |
 | Source checkout | `git pull && cargo build --release` |
-| PyPI | `python3 -m pip install --user --upgrade blip-speedtest` |
+| PyPI (`pip`) | `python3 -m pip install --upgrade blip-speedtest` |
 | pipx | `pipx upgrade blip-speedtest` |
+| uv tool | `uv tool upgrade blip-speedtest` |
 | npm | `npm install -g @picogeeks/blip-speedtest@latest` |
 | Homebrew | `brew upgrade blip-speedtest` |
+| Scoop (Windows) | `scoop update blip` |
 | AUR (planned) | `yay -Syu blip-speedtest-bin` |
 
 Set `BLIP_NO_UPDATE_CHECK=1` to disable the check permanently. During
 development, `BLIP_UPDATE_INTERVAL=0` forces a check on every launch and
-`BLIP_UPDATE_FAKE_LATEST=v9.9.9` simulates a newer release without publishing
-one. `BLIP_UPDATE_INTERVAL` accepts `30s`, `15m`, `24h`, `7d`, or raw seconds.
+`BLIP_UPDATE_FAKE_LATEST=v9.9.9` (plus optional `BLIP_UPDATE_FAKE_CHANNEL` and
+`BLIP_UPDATE_FAKE_NOTES`) simulates a newer release without publishing one.
+`BLIP_UPDATE_INTERVAL` accepts `30s`, `15m`, `24h`, `7d`, or raw seconds.
 
 ---
 
@@ -465,8 +476,10 @@ metadata, and exits non-zero if a check fails.
 | :--- | :--- | :--- |
 | `-v`, `--version` | — | Show `blip` version and exit |
 | `--man` | `false` | Print the roff manual page (`blip(1)`) to `stdout` and exit |
-| `--check-update` | `false` | Check GitHub Releases for a newer version and exit |
+| `--changelog` | `false` | Print the bundled release changelog (supports `--json`) and exit |
+| `--check-update` | `false` | Check GitHub Releases for a newer version (with release notes) and exit |
 | `-c`, `--copy` | `false` | Copy the upgrade command to the clipboard (implies `--check-update`) |
+| `--open` | `false` | Open the GitHub Release page in your browser (implies `--check-update`) |
 | `--no-update-check` | `false` | Skip the passive update notice for this run |
 | `--doctor` | `false` | Diagnose runtime, terminal, TLS, DNS, endpoint, SQLite, and config; exit |
 | `--offline` | `false` | Skip network checks in `--doctor` |

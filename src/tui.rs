@@ -35,9 +35,9 @@ use crate::servers::{
 use crate::theme::{next_theme, normalize_theme_name, TuiColors};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
-    current_version_changelog, default_update_cache_path, detect_install_channel, open_url,
-    remember_update_prompt, should_auto_prompt_update, update_badge_text, upgrade_command,
-    UpdateInfo, RELEASES_URL,
+    current_version_changelog, default_update_cache_path, detect_install_channel,
+    effective_release_notes_and_url, open_url, remember_update_prompt, should_auto_prompt_update,
+    update_badge_text, upgrade_command, UpdateInfo, RELEASES_URL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1024,7 +1024,7 @@ impl BlipTuiApp {
                             r.actual_down_mb,
                             r.actual_up_mb,
                             &st_snap.colo_display,
-                            &self.server.id,
+                            &r.server_id,
                             &metrics,
                         );
                         self.rows = self.store.fetch_all().unwrap_or_default();
@@ -1452,7 +1452,7 @@ impl BlipTuiApp {
                 let url = app
                     .update_info
                     .as_ref()
-                    .and_then(|u| u.url.clone())
+                    .map(|u| effective_release_notes_and_url(u).1)
                     .unwrap_or_else(|| format!("{RELEASES_URL}/latest"));
                 let msg = if open_url(&url) {
                     "Opened release page in browser!".to_string()
@@ -1700,10 +1700,14 @@ impl BlipTuiApp {
                 }
             }
             KeyCode::Char('u' | 'U') => {
-                // Non-blocking: spawn background check if not already loaded or in flight,
-                // and always open the Update / Release Notes modal so users can read
-                // changelog notes or open the GitHub Release page anytime.
-                if self.check_updates && self.update_info.is_none() && self.update_rx.is_none() {
+                // Non-blocking: spawn background check if enabled and not yet loaded (or prior check failed),
+                // and always open the Update / Release Notes modal so users can read changelog notes
+                // or open the GitHub Release page anytime.
+                let needs_fetch = self
+                    .update_info
+                    .as_ref()
+                    .is_none_or(|i| i.latest.is_none());
+                if self.check_updates && needs_fetch && self.update_rx.is_none() {
                     let (tx, rx) = mpsc::channel();
                     std::thread::spawn(move || {
                         let info =
@@ -5021,21 +5025,11 @@ impl BlipTuiApp {
         let (is_update_avail, release_url, notes_heading, raw_notes) = match &self.update_info {
             Some(info) if info.update_available => {
                 let tag = info.latest.as_deref().unwrap_or("latest");
-                (
-                    true,
-                    info.url
-                        .clone()
-                        .unwrap_or_else(|| format!("{RELEASES_URL}/tag/{tag}")),
-                    format!("What's New in {tag}"),
-                    info.notes.clone(),
-                )
+                let (notes, url) = effective_release_notes_and_url(info);
+                (true, url, format!("What's New in {tag}"), notes)
             }
             Some(info) => {
-                let url = info
-                    .url
-                    .clone()
-                    .unwrap_or_else(|| format!("{RELEASES_URL}/tag/v{VERSION}"));
-                let notes = info.notes.clone().or(current_notes);
+                let (notes, url) = effective_release_notes_and_url(info);
                 (false, url, format!("Changelog (v{VERSION})"), notes)
             }
             None => (
@@ -5083,7 +5077,12 @@ impl BlipTuiApp {
         let cmd = upgrade_command(&channel);
 
         let mut header_lines = Vec::new();
-        if let Some(ref info) = self.update_info {
+        if self.update_rx.is_some() {
+            header_lines.push(Line::from(Span::styled(
+                "Checking GitHub Releases for updates...",
+                Style::default().fg(colors.muted),
+            )));
+        } else if let Some(ref info) = self.update_info {
             if info.update_available {
                 header_lines.push(Line::from(Span::styled(
                     to_ascii(&format!(
@@ -5109,7 +5108,7 @@ impl BlipTuiApp {
             }
         } else {
             header_lines.push(Line::from(Span::styled(
-                "Checking GitHub Releases for updates...",
+                "Update checks disabled (--no-update-check).",
                 Style::default().fg(colors.muted),
             )));
         }
@@ -5316,8 +5315,8 @@ impl BlipTuiApp {
 
         let selected_cross_up = filtered
             .get(self.server_selected_idx)
-            .is_some_and(|s| s.up_url.contains("postman-echo.com"));
-        let reserved_bottom: u16 = if selected_cross_up && inner.height >= 6 {
+            .and_then(|s| s.cross_host_upload_host());
+        let reserved_bottom: u16 = if selected_cross_up.is_some() && inner.height >= 6 {
             3
         } else {
             2
@@ -5409,14 +5408,18 @@ impl BlipTuiApp {
             }
         }
 
-        if selected_cross_up && inner.height >= 6 {
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    to_ascii("Note: static HTTP node — upload uses postman-echo.com fallback"),
-                    Style::default().fg(colors.warn),
-                )),
-                Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
-            );
+        if let Some(ref up_host) = selected_cross_up {
+            if inner.height >= 6 {
+                f.render_widget(
+                    Paragraph::new(Span::styled(
+                        to_ascii(&format!(
+                            "Note: static HTTP node — upload uses {up_host}"
+                        )),
+                        Style::default().fg(colors.warn),
+                    )),
+                    Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+                );
+            }
         }
 
         f.render_widget(

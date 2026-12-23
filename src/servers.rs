@@ -75,6 +75,17 @@ impl ServerSpec {
             format!("{} ({})", self.country, self.location)
         }
     }
+
+    pub fn cross_host_upload_host(&self) -> Option<String> {
+        let down_host = url_host(&self.down_url);
+        let up_host = url_host(&self.up_url);
+        if !down_host.is_empty() && !up_host.is_empty() && !down_host.eq_ignore_ascii_case(&up_host)
+        {
+            Some(up_host)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,7 +155,6 @@ pub fn builtin_servers() -> Vec<ServerSpec> {
 
     let mut out = vec![ServerSpec::cloudflare()];
     for (id, name, country, location, host) in static_nodes {
-        let bin_url = format!("https://{host}/100MB.bin");
         out.push(ServerSpec {
             id: id.to_string(),
             name: name.to_string(),
@@ -152,9 +162,10 @@ pub fn builtin_servers() -> Vec<ServerSpec> {
             location: location.to_string(),
             provider: ProviderKind::StaticHttp,
             host: host.to_string(),
-            ping_url: bin_url.clone(),
-            down_url: bin_url,
-            up_url: "https://postman-echo.com/post".to_string(),
+            // Root index has no nginx limit_req (unlike *.bin), keeping idle & loaded probes clean.
+            ping_url: format!("https://{host}/"),
+            down_url: format!("https://{host}/1GB.bin"),
+            up_url: "https://speed.cloudflare.com/__up".to_string(),
         });
     }
     out
@@ -432,18 +443,28 @@ fn is_static_file_url(url: &str) -> bool {
 
 pub fn custom_entries_to_specs(entries: &[CustomServerEntry]) -> Vec<ServerSpec> {
     let mut out = Vec::new();
-    for entry in entries {
+    for (idx, entry) in entries.iter().enumerate() {
         let primary_url = entry
             .down_url
             .as_deref()
             .or(entry.url.as_deref())
             .unwrap_or("");
         let host = url_host(primary_url);
-        let id = entry
+        let raw_id = entry
             .id
             .clone()
             .unwrap_or_else(|| slugify(&entry.name))
             .to_ascii_lowercase();
+        let id = if raw_id.is_empty() {
+            let host_slug = slugify(&host);
+            if host_slug.is_empty() {
+                format!("custom-{}", idx + 1)
+            } else {
+                host_slug
+            }
+        } else {
+            raw_id
+        };
         let country = normalize_country_input(&entry.country)
             .unwrap_or_else(|| entry.country.trim().to_ascii_uppercase());
         let location = entry.location.clone().unwrap_or_else(|| host.clone());

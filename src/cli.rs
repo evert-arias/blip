@@ -19,8 +19,8 @@ use crate::servers::{filter_servers, normalize_country_input, ServerSpec};
 use crate::theme::{get_theme, THEME_ORDER};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
-    current_version_changelog, default_update_cache_path, detect_install_channel, open_url,
-    upgrade_command, EMBEDDED_CHANGELOG, RELEASES_URL,
+    current_version_changelog, default_update_cache_path, detect_install_channel,
+    effective_release_notes_and_url, open_url, upgrade_command, EMBEDDED_CHANGELOG, RELEASES_URL,
 };
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -615,6 +615,11 @@ pub fn run_cli_test(
         st.edge_server = server.edge_label();
         st.colo_code = server.country.clone();
         st.colo_display = server.colo_label();
+        st.tls_version = if server.down_url.starts_with("http://") {
+            "Plaintext".to_string()
+        } else {
+            "TLS (rustls)".to_string()
+        };
     }
     let meta = format_profile_fields(&runner, privacy);
 
@@ -851,7 +856,7 @@ pub fn run_cli_test(
                 res.actual_down_mb,
                 res.actual_up_mb,
                 &st.colo_display,
-                &server.id,
+                &res.server_id,
                 &metrics,
             );
         }
@@ -1188,22 +1193,13 @@ pub fn run_cli_check_update(
     let channel = detect_install_channel();
     let command = upgrade_command(&channel);
     let latest = info.latest.clone();
-    let release_url = info
-        .url
-        .clone()
-        .unwrap_or_else(|| format!("{RELEASES_URL}/latest"));
+    let (effective_notes, release_url) = effective_release_notes_and_url(&info);
     let copied = if copy && latest.is_some() {
         copy_to_clipboard(&command)
     } else {
         false
     };
     let opened = if open { open_url(&release_url) } else { false };
-
-    let effective_notes = if info.update_available {
-        info.notes.clone()
-    } else {
-        info.notes.clone().or_else(current_version_changelog)
-    };
 
     if as_json {
         let mut payload = serde_json::json!({

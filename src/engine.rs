@@ -150,6 +150,7 @@ pub struct TestResult {
     pub gateway: Option<GatewayReport>,
     pub down_streams: Option<usize>,
     pub up_streams: Option<usize>,
+    pub server_id: String,
     pub upload_server: Option<String>,
     pub timings: PhaseTimings,
 }
@@ -423,8 +424,8 @@ impl SpeedTestRunner {
                         location: "Nuremberg, DE".to_string(),
                         provider: ProviderKind::StaticHttp,
                         host: "nbg1-speed.hetzner.com".to_string(),
-                        ping_url: "https://nbg1-speed.hetzner.com/100MB.bin".to_string(),
-                        down_url: "https://nbg1-speed.hetzner.com/100MB.bin".to_string(),
+                        ping_url: "https://nbg1-speed.hetzner.com/".to_string(),
+                        down_url: "https://nbg1-speed.hetzner.com/1GB.bin".to_string(),
                         up_url: "https://postman-echo.com/post".to_string(),
                     };
                     self.run_server_test(&fallback, opts)
@@ -685,7 +686,22 @@ impl SpeedTestRunner {
         let gw_up_probe = gw_ip
             .as_deref()
             .map(|ip| GatewayProbe::start(ip, self.clone()));
-        let up_res = self.run_upload_phase(server, opts);
+        let mut effective_up_url = server.up_url.clone();
+        let up_res = match self.run_upload_phase(server, opts) {
+            Ok(ok) => Ok(ok),
+            Err(TestError::Cancelled) => Err(TestError::Cancelled),
+            Err(e)
+                if server.provider == ProviderKind::StaticHttp
+                    && server.up_url.contains("speed.cloudflare.com")
+                    && (matches!(e, TestError::Permission(_)) || e.to_string().contains("403")) =>
+            {
+                let mut fb_srv = server.clone();
+                fb_srv.up_url = "https://postman-echo.com/post".to_string();
+                effective_up_url = fb_srv.up_url.clone();
+                self.run_upload_phase(&fb_srv, opts)
+            }
+            Err(e) => Err(e),
+        };
         let up_latency_stats = up_probe.stop_and_stats();
         let gw_up_ms = gw_up_probe.and_then(|p| p.stop_and_median());
         let up_latency_ms = up_latency_stats.as_ref().map(|s| s.median_ms);
@@ -731,7 +747,7 @@ impl SpeedTestRunner {
 
         let upload_server = {
             let dh = extract_ping_host(&server.down_url);
-            let uh = extract_ping_host(&server.up_url);
+            let uh = extract_ping_host(&effective_up_url);
             if dh != uh { uh } else { None }
         };
 
@@ -753,6 +769,7 @@ impl SpeedTestRunner {
             gateway,
             down_streams: Some(down_streams),
             up_streams: Some(up_streams),
+            server_id: server.id.clone(),
             upload_server,
             timings: PhaseTimings {
                 ping_http_ms,
@@ -778,7 +795,7 @@ impl SpeedTestRunner {
         let active_workers = Arc::new(AtomicUsize::new(0));
         let first_err: Arc<Mutex<Option<TestError>>> = Arc::new(Mutex::new(None));
 
-        let spawn_worker = |handles: &mut Vec<std::thread::JoinHandle<()>>, worker_idx: usize| {
+        let spawn_worker = |handles: &mut Vec<std::thread::JoinHandle<()>>| {
             let runner = self.clone();
             let srv = server.clone();
             let total = total_bytes.clone();
@@ -790,8 +807,6 @@ impl SpeedTestRunner {
             handles.push(std::thread::spawn(move || {
                 let ag = SpeedTestRunner::build_agent(6);
                 let mut buf = vec![0u8; 262_144];
-                let mut use_range = srv.provider == ProviderKind::StaticHttp;
-                let mut range_offset: u64 = (worker_idx as u64) * 25_000_000;
 
                 while !stop.load(Ordering::Relaxed) && !runner.is_cancelled() {
                     let cur = total.load(Ordering::Relaxed);
@@ -807,28 +822,17 @@ impl SpeedTestRunner {
                             ag.get(&format!("{}{}ckSize=50", srv.down_url, sep))
                                 .set("User-Agent", USER_AGENT_BROWSER)
                         }
-                        ProviderKind::StaticHttp => {
-                            let mut r = ag
-                                .get(&srv.down_url)
-                                .set("User-Agent", &format!("blip/{VERSION}"));
-                            if use_range {
-                                let end = range_offset + 25_000_000 - 1;
-                                r = r.set("Range", &format!("bytes={range_offset}-{end}"));
-                            }
-                            r
-                        }
+                        // Plain streaming GET avoids both HTTP 416 range overflows on high stream
+                        // counts / smaller files and HTTP 429 limit_req bursts from small slices.
+                        ProviderKind::StaticHttp => ag
+                            .get(&srv.down_url)
+                            .set("User-Agent", &format!("blip/{VERSION}")),
                     };
 
                     match req.call() {
                         Ok(resp) => {
                             if srv.is_cloudflare() {
                                 runner.update_cf_ray_colo(resp.header("cf-ray"));
-                            }
-                            if use_range && resp.status() == 200 {
-                                // Server ignored Range and returned full resource; avoid looping Range headers.
-                                use_range = false;
-                            } else if use_range {
-                                range_offset = (range_offset + 25_000_000) % 100_000_000;
                             }
                             let mut reader = resp.into_reader();
                             loop {
@@ -879,8 +883,8 @@ impl SpeedTestRunner {
         };
 
         let mut handles = Vec::new();
-        for idx in 0..initial_streams {
-            spawn_worker(&mut handles, idx);
+        for _ in 0..initial_streams {
+            spawn_worker(&mut handles);
         }
 
         // Wait briefly for first payload byte (up to 15s) so handshake isn't counted.
@@ -908,6 +912,13 @@ impl SpeedTestRunner {
         let mut slices: Vec<(f64, f64)> = Vec::new();
         let mut warmup_secs: f64 = 1.2;
         let mut scale_stage: u8 = if opts.streams.is_some() { 2 } else { 0 };
+        // Static HTTP file mirrors (e.g. Hetzner nginx) often enforce per-IP connection/request
+        // bursts; cap auto-scaled download streams at 4 (2 + 2) unless user passed --streams.
+        let auto_max_streams: usize = if server.provider == ProviderKind::StaticHttp {
+            4
+        } else {
+            8
+        };
 
         loop {
             if self.is_cancelled() {
@@ -947,19 +958,19 @@ impl SpeedTestRunner {
 
             if scale_stage == 0 && elapsed_secs >= 0.6 {
                 scale_stage = 1;
-                let target = adaptive_target_streams(live_mbps);
+                let target = adaptive_target_streams(live_mbps).min(auto_max_streams);
                 if target > handles.len() {
-                    for idx in handles.len()..target {
-                        spawn_worker(&mut handles, idx);
+                    for _ in handles.len()..target {
+                        spawn_worker(&mut handles);
                     }
                 }
             } else if scale_stage == 1 && elapsed_secs >= 1.6 {
                 scale_stage = 2;
                 if duration >= Duration::from_secs(6) {
-                    let target = adaptive_target_streams(live_mbps);
+                    let target = adaptive_target_streams(live_mbps).min(auto_max_streams);
                     if target > handles.len() {
-                        for idx in handles.len()..target {
-                            spawn_worker(&mut handles, idx);
+                        for _ in handles.len()..target {
+                            spawn_worker(&mut handles);
                         }
                         warmup_secs = 2.2;
                     }
@@ -1028,7 +1039,9 @@ impl SpeedTestRunner {
 
         let total_bytes = Arc::new(AtomicU64::new(0));
         let acked_bytes = Arc::new(AtomicU64::new(0));
-        let shared_chunk_bytes = Arc::new(AtomicU64::new(512_000));
+        let initial_chunk: u64 = if is_postman { 65_536 } else { 512_000 };
+        let min_chunk: u64 = if is_postman { 65_536 } else { 262_144 };
+        let shared_chunk_bytes = Arc::new(AtomicU64::new(initial_chunk));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let first_byte = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(0));
@@ -1054,7 +1067,7 @@ impl SpeedTestRunner {
                     if cur >= max_bytes {
                         break;
                     }
-                    let target_chunk = chunk_cfg.load(Ordering::Relaxed).max(262_144);
+                    let target_chunk = chunk_cfg.load(Ordering::Relaxed).max(min_chunk);
                     let this_chunk = target_chunk.min(max_bytes - cur);
                     if this_chunk == 0 {
                         break;
@@ -1067,13 +1080,13 @@ impl SpeedTestRunner {
                         fb.clone(),
                         fbuf.clone(),
                     );
-                    let mut req = match srv.provider {
-                        ProviderKind::Cloudflare => {
-                            SpeedTestRunner::apply_browser_headers(ag.post(&srv.up_url))
-                        }
-                        _ => ag
-                            .post(&srv.up_url)
-                            .set("User-Agent", USER_AGENT_BROWSER),
+                    let mut req = if srv.provider == ProviderKind::Cloudflare
+                        || srv.up_url.contains("speed.cloudflare.com")
+                    {
+                        SpeedTestRunner::apply_browser_headers(ag.post(&srv.up_url))
+                    } else {
+                        ag.post(&srv.up_url)
+                            .set("User-Agent", USER_AGENT_BROWSER)
                     };
                     req = req
                         .set("Content-Type", "application/octet-stream")
@@ -1315,7 +1328,7 @@ pub fn adaptive_target_streams(mbps: f64) -> usize {
 /// so slow links stay responsive without read-timeouts and gigabit links avoid RTT stalls.
 pub fn adaptive_upload_chunk_bytes(mbps: f64, is_postman: bool) -> u64 {
     if is_postman {
-        return 1_000_000;
+        return 65_536;
     }
     if mbps >= 600.0 {
         16_000_000

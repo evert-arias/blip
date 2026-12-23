@@ -161,6 +161,13 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
+pub fn is_same_version(a: &str, b: &str) -> bool {
+    match (parse_version(a), parse_version(b)) {
+        (Some(va), Some(vb)) => va == vb,
+        _ => false,
+    }
+}
+
 pub fn parse_update_interval(raw: Option<&str>) -> u64 {
     let Some(raw) = raw else {
         return DEFAULT_UPDATE_INTERVAL;
@@ -194,6 +201,12 @@ pub fn updates_disabled() -> bool {
 pub fn auto_update_check_enabled() -> bool {
     if updates_disabled() {
         return false;
+    }
+    if std::env::var(UPDATE_FAKE_LATEST_ENV)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
     }
     detect_install_channel() != "source"
 }
@@ -248,17 +261,37 @@ pub fn fetch_release_notes(tag: &str, timeout_secs: u64) -> Option<String> {
     if let Ok(fake) = std::env::var(UPDATE_FAKE_NOTES_ENV) {
         return sanitize_notes(&fake);
     }
+    fetch_release_notes_from(
+        RELEASES_URL,
+        &format!("https://raw.githubusercontent.com/{REPO}"),
+        &format!("https://api.github.com/repos/{REPO}"),
+        tag,
+        timeout_secs,
+    )
+}
+
+pub fn fetch_release_notes_from(
+    releases_base: &str,
+    raw_repo_base: &str,
+    api_repo_base: &str,
+    tag: &str,
+    timeout_secs: u64,
+) -> Option<String> {
     let tag = tag.trim();
     if tag.is_empty() {
         return None;
     }
+    let releases_base = releases_base.trim_end_matches('/');
+    let raw_repo_base = raw_repo_base.trim_end_matches('/');
+    let api_repo_base = api_repo_base.trim_end_matches('/');
+
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(timeout_secs))
         .redirects(5)
         .user_agent(&format!("blip/{VERSION}"))
         .build();
 
-    let asset_url = format!("{RELEASES_URL}/download/{tag}/RELEASE_NOTES.md");
+    let asset_url = format!("{releases_base}/download/{tag}/RELEASE_NOTES.md");
     if let Ok(resp) = agent.get(&asset_url).call() {
         if resp.status() == 200 {
             if let Ok(body) = resp.into_string() {
@@ -269,7 +302,7 @@ pub fn fetch_release_notes(tag: &str, timeout_secs: u64) -> Option<String> {
         }
     }
 
-    let raw_cl_url = format!("https://raw.githubusercontent.com/{REPO}/{tag}/CHANGELOG.md");
+    let raw_cl_url = format!("{raw_repo_base}/{tag}/CHANGELOG.md");
     if let Ok(resp) = agent.get(&raw_cl_url).call() {
         if resp.status() == 200 {
             if let Ok(body) = resp.into_string() {
@@ -282,7 +315,7 @@ pub fn fetch_release_notes(tag: &str, timeout_secs: u64) -> Option<String> {
         }
     }
 
-    let api_url = format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}");
+    let api_url = format!("{api_repo_base}/releases/tags/{tag}");
     if let Ok(resp) = agent
         .get(&api_url)
         .set("Accept", "application/vnd.github+json")
@@ -317,6 +350,21 @@ pub fn fetch_latest_release(timeout_secs: u64) -> Option<(String, String, Option
         }
     }
 
+    fetch_latest_release_from(
+        RELEASES_URL,
+        &format!("https://api.github.com/repos/{REPO}"),
+        timeout_secs,
+    )
+}
+
+pub fn fetch_latest_release_from(
+    releases_base: &str,
+    api_repo_base: &str,
+    timeout_secs: u64,
+) -> Option<(String, String, Option<String>)> {
+    let releases_base = releases_base.trim_end_matches('/');
+    let api_repo_base = api_repo_base.trim_end_matches('/');
+
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(timeout_secs))
         .redirects(0)
@@ -324,7 +372,7 @@ pub fn fetch_latest_release(timeout_secs: u64) -> Option<(String, String, Option
         .build();
 
     if let Ok(resp) = agent
-        .get(&format!("https://github.com/{REPO}/releases/latest"))
+        .get(&format!("{releases_base}/latest"))
         .set("Accept", "text/html")
         .call()
     {
@@ -332,11 +380,12 @@ pub fn fetch_latest_release(timeout_secs: u64) -> Option<(String, String, Option
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = resp.header("Location") {
                 if location.contains("/releases/tag/") {
-                    if let Some(tag) = location.trim_end_matches('/').rsplit('/').next() {
+                    if let Some(raw_tag) = location.trim_end_matches('/').rsplit('/').next() {
+                        let tag = raw_tag.split(['?', '#']).next().unwrap_or(raw_tag);
                         if parse_version(tag).is_some() {
                             return Some((
                                 tag.to_string(),
-                                format!("{RELEASES_URL}/tag/{tag}"),
+                                format!("{releases_base}/tag/{tag}"),
                                 None,
                             ));
                         }
@@ -347,9 +396,7 @@ pub fn fetch_latest_release(timeout_secs: u64) -> Option<(String, String, Option
     }
 
     if let Ok(resp) = agent
-        .get(&format!(
-            "https://api.github.com/repos/{REPO}/releases/latest"
-        ))
+        .get(&format!("{api_repo_base}/releases/latest"))
         .set("Accept", "application/vnd.github+json")
         .call()
     {
@@ -361,7 +408,7 @@ pub fn fetch_latest_release(timeout_secs: u64) -> Option<(String, String, Option
                             .get("html_url")
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("{RELEASES_URL}/tag/{tag}"));
+                            .unwrap_or_else(|| format!("{releases_base}/tag/{tag}"));
                         let notes = data
                             .get("body")
                             .and_then(|v| v.as_str())
@@ -450,15 +497,16 @@ pub fn check_for_update(
                 .as_ref()
                 .filter(|c| c.latest == tag)
                 .and_then(|c| c.notes.clone());
-            // Fetch release notes when an update is available or forced, reusing cached notes if same tag.
-            let notes = if api_notes.is_some() {
+            // Fetch release notes for a newer or matching tag (never waste requests for older tags).
+            let relevant_tag = is_newer(&tag, VERSION) || is_same_version(&tag, VERSION);
+            let notes = if !relevant_tag {
+                None
+            } else if api_notes.is_some() {
                 api_notes
             } else if prev_notes.is_some() && !force {
                 prev_notes
-            } else if is_newer(&tag, VERSION) || force {
-                fetch_release_notes(&tag, 4).or(prev_notes)
             } else {
-                prev_notes
+                fetch_release_notes(&tag, 4).or(prev_notes)
             };
             let new_cache = UpdateCache {
                 checked_at: now,
@@ -515,6 +563,38 @@ pub fn check_for_update(
     info
 }
 
+/// Resolve the release notes and release URL to display for an `UpdateInfo`,
+/// ensuring we never display an older release's notes under the installed version heading.
+pub fn effective_release_notes_and_url(info: &UpdateInfo) -> (Option<String>, String) {
+    if info.update_available {
+        let tag = info.latest.as_deref().unwrap_or("latest");
+        let url = info
+            .url
+            .clone()
+            .unwrap_or_else(|| format!("{RELEASES_URL}/tag/{tag}"));
+        return (info.notes.clone(), url);
+    }
+    let same_as_installed = info
+        .latest
+        .as_deref()
+        .is_some_and(|l| is_same_version(l, &info.installed));
+    if same_as_installed {
+        let url = info
+            .url
+            .clone()
+            .unwrap_or_else(|| format!("{RELEASES_URL}/tag/v{}", info.installed));
+        return (info.notes.clone().or_else(current_version_changelog), url);
+    }
+    let url = if info.latest.is_some() {
+        info.url
+            .clone()
+            .unwrap_or_else(|| format!("{RELEASES_URL}/latest"))
+    } else {
+        format!("{RELEASES_URL}/latest")
+    };
+    (current_version_changelog(), url)
+}
+
 pub fn channel_label(channel: &str) -> &'static str {
     match channel {
         "standalone" => "standalone binary",
@@ -542,9 +622,10 @@ fn has_pip_dist_info(exe: &Path) -> bool {
     if prefix.join("pyvenv.cfg").is_file() {
         return true;
     }
-    // Windows pip user/global install: <prefix>/Scripts/blip.exe + <prefix>/Lib/site-packages/blip_speedtest-*.dist-info
-    let win_site = prefix.join("Lib").join("site-packages");
-    if dir_has_blip_dist_info(&win_site) {
+    // Windows pip installs: <prefix>/Scripts/blip.exe + <prefix>/Lib/site-packages or <prefix>/site-packages
+    if dir_has_blip_dist_info(&prefix.join("Lib").join("site-packages"))
+        || dir_has_blip_dist_info(&prefix.join("site-packages"))
+    {
         return true;
     }
     // Unix pip user/global install: <prefix>/bin/blip + <prefix>/lib/python3.*/site-packages/blip_speedtest-*.dist-info
@@ -666,9 +747,9 @@ pub fn upgrade_command_for_os(channel: &str, is_windows: bool) -> String {
         "aur" => "yay -Syu blip-speedtest-bin".to_string(),
         "pip" => {
             if is_windows {
-                "py -m pip install --user --upgrade blip-speedtest".to_string()
+                "py -m pip install --upgrade blip-speedtest".to_string()
             } else {
-                "python3 -m pip install --user --upgrade blip-speedtest".to_string()
+                "python3 -m pip install --upgrade blip-speedtest".to_string()
             }
         }
         "npm" => "npm install -g @picogeeks/blip-speedtest@latest".to_string(),
@@ -769,12 +850,38 @@ pub fn open_url(url: &str) -> bool {
             .spawn()
             .is_ok();
     }
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    Command::new(opener)
+    if cfg!(target_os = "macos") {
+        return Command::new("open")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+    }
+    // Linux / WSL: handle WSL openers first, and avoid false-positive success over headless SSH.
+    if std::env::var_os("WSL_DISTRO_NAME").is_some() {
+        if Command::new("wslview")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+        return Command::new("cmd.exe")
+            .args(["/C", "start", "", url])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+    }
+    let has_gui = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if !has_gui {
+        return false;
+    }
+    Command::new("xdg-open")
         .arg(url)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
