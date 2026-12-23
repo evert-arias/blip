@@ -1295,11 +1295,13 @@ fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
     let stop_srv = Arc::new(AtomicBool::new(false));
     let idle_ping_tcp_conns = Arc::new(AtomicUsize::new(0));
     let idle_ping_reqs = Arc::new(AtomicUsize::new(0));
+    let idle_srv_sleeps_ms = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
 
     let stop_bg = stop_srv.clone();
     let state_bg = runner.state.clone();
     let conns_bg = idle_ping_tcp_conns.clone();
     let reqs_bg = idle_ping_reqs.clone();
+    let sleeps_bg = idle_srv_sleeps_ms.clone();
 
     let srv_handle = std::thread::spawn(move || {
         let payload = Arc::new(vec![b'a'; 131_072]);
@@ -1310,8 +1312,10 @@ fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
                     let state_bg = state_bg.clone();
                     let conns_bg = conns_bg.clone();
                     let reqs_bg = reqs_bg.clone();
+                    let sleeps_bg = sleeps_bg.clone();
                     std::thread::spawn(move || {
                         let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut first_on_conn = true;
                         let mut hdr_buf = [0u8; 4096];
@@ -1325,21 +1329,27 @@ fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
                             if first_line.starts_with("GET /empty") {
                                 let in_idle_ping =
                                     state_bg.lock().unwrap().phase == TestPhase::Ping;
-                                if in_idle_ping {
+                                let reported_srv_ms = if in_idle_ping {
                                     if first_on_conn {
                                         conns_bg.fetch_add(1, Ordering::Relaxed);
                                     }
                                     reqs_bg.fetch_add(1, Ordering::Relaxed);
-                                    // Simulate 14ms server processing reported via Server-Timing
-                                    std::thread::sleep(Duration::from_millis(14));
-                                }
+                                    // Simulate >=60ms server processing and report the actual
+                                    // elapsed duration (minus 2ms) via Server-Timing so CI
+                                    // thread::sleep oversleep does not inflate subtracted RTT.
+                                    let t_srv = std::time::Instant::now();
+                                    std::thread::sleep(Duration::from_millis(60));
+                                    let actual_ms = t_srv.elapsed().as_secs_f64() * 1000.0;
+                                    sleeps_bg.lock().unwrap().push(actual_ms);
+                                    (actual_ms - 2.0).max(0.0)
+                                } else {
+                                    0.0
+                                };
                                 first_on_conn = false;
-                                if stream
-                                    .write_all(
-                                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nServer-Timing: cfRequestDuration;dur=12.0\r\nConnection: keep-alive\r\n\r\n",
-                                    )
-                                    .is_err()
-                                {
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nServer-Timing: cfRequestDuration;dur={reported_srv_ms:.2}\r\nConnection: keep-alive\r\n\r\n"
+                                );
+                                if stream.write_all(resp.as_bytes()).is_err() {
                                     break;
                                 }
                             } else if first_line.starts_with("GET /down") {
@@ -1416,10 +1426,22 @@ fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
     // Warmup + 10 timed probes = 11 requests all reusing a single warm keep-alive socket!
     assert_eq!(idle_ping_reqs.load(Ordering::Relaxed), 11);
     assert_eq!(idle_ping_tcp_conns.load(Ordering::Relaxed), 1);
-    // 14ms simulated server sleep minus 12ms Server-Timing -> ~2ms network RTT (< 10ms)
+    let min_srv_ms = idle_srv_sleeps_ms
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
     assert!(
-        res.ping_ms < 10.0,
-        "expected Server-Timing subtraction to keep ping_ms < 10ms, got {}",
+        min_srv_ms >= 50.0,
+        "expected >=50ms simulated server delay, got {min_srv_ms}"
+    );
+    // Subtracted RTT should be ~2ms + loopback overhead, far below half of the >=60ms server sleep.
+    assert!(
+        res.ping_ms < min_srv_ms * 0.5,
+        "expected Server-Timing subtraction to keep ping_ms < {:.1}ms (min_srv={:.1}ms), got {:.2}ms",
+        min_srv_ms * 0.5,
+        min_srv_ms,
         res.ping_ms
     );
     // Honest TLS reporting for plain http://
