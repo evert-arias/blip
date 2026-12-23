@@ -1,0 +1,9 @@
+# Default owner for all files in this repository.
+# Last matching pattern takes precedence.
+* @pattnaik-soumitri
+
+# As the project grows, area-specific co-reviewers can be added below, e.g.:
+# /src/engine.rs        @pattnaik-soumitri @networking-maintainer
+# /src/tui.rs           @pattnaik-soumitri @tui-maintainer
+# /packaging/           @pattnaik-soumitri @packaging-maintainer
+# /.github/workflows/   @pattnaik-soumitri
