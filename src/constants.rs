@@ -106,33 +106,20 @@ pub fn pulse_bars() -> &'static [[&'static str; 3]; 4] {
     }
 }
 
-/// Returns the 3-cell glyphs and the index (`0..3`) of the highlighted cell for a
-/// calm, unidirectional left-to-right status-line pulse wave paced at ~480 ms per frame (`80 ms` tick × 6).
-/// `phase_key` is one of `"ping"`, `"download"`, `"upload"`, `"detecting"`, or `"cancelling"`.
-pub fn status_pulse_wave_for(
-    phase_key: &str,
-    tick: usize,
-    unicode: bool,
-) -> ([&'static str; 3], usize) {
-    let active = (tick / 6) % 3;
-    let glyphs = if unicode {
-        match phase_key {
-            "download" => ["↓", "↓", "↓"],
-            "upload" => ["↑", "↑", "↑"],
-            _ => ["●", "●", "●"],
-        }
+/// Shared braille/ASCII spinner frame used by both the TUI status line and the
+/// in-memory live history row so both animate consistently at the exact same speed.
+pub fn spinner_frame_for(tick: usize, unicode: bool) -> &'static str {
+    if unicode {
+        const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+        FRAMES[tick % FRAMES.len()]
     } else {
-        match phase_key {
-            "download" => ["v", "v", "v"],
-            "upload" => ["^", "^", "^"],
-            _ => ["*", "*", "*"],
-        }
-    };
-    (glyphs, active)
+        const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+        FRAMES[tick % FRAMES.len()]
+    }
 }
 
-pub fn status_pulse_wave(phase_key: &str, tick: usize) -> ([&'static str; 3], usize) {
-    status_pulse_wave_for(phase_key, tick, use_unicode())
+pub fn spinner_frame(tick: usize) -> &'static str {
+    spinner_frame_for(tick, use_unicode())
 }
 
 /// Split a trailing `"..."` from a loading status message and return an animated
