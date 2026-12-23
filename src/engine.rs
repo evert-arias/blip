@@ -1857,6 +1857,9 @@ pub fn extract_ping_host(host_or_url: &str) -> Option<String> {
         .or_else(|| s.strip_prefix("http://"))
         .unwrap_or(s);
     let authority = s.split('/').next().unwrap_or(s);
+    if authority.contains('@') {
+        return None;
+    }
     let host = if authority.starts_with('[') {
         authority
             .split(']')
@@ -1868,6 +1871,9 @@ pub fn extract_ping_host(host_or_url: &str) -> Option<String> {
     };
     let host = host.trim();
     if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('-')
+        || host.ends_with('-')
         || !host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':')
@@ -1976,7 +1982,20 @@ fn run_command_cancellable(
     }
 }
 
+fn is_safe_ping_target(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('-')
+        && !host.starts_with('/')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':' || c == '%')
+}
+
 fn measure_icmp_loss(host: &str, count: u32, cancel: &AtomicBool) -> Option<f64> {
+    if !is_safe_ping_target(host) {
+        return None;
+    }
     let count_str = count.to_string();
     let mut cmd = Command::new("ping");
     if cfg!(target_os = "windows") {
@@ -1988,7 +2007,7 @@ fn measure_icmp_loss(host: &str, count: u32, cancel: &AtomicBool) -> Option<f64>
             "1"
         };
         cmd.env("LC_ALL", "C")
-            .args(["-n", "-c", &count_str, "-i", "0.2", "-W", wait_val, host]);
+            .args(["-n", "-c", &count_str, "-i", "0.2", "-W", wait_val, "--", host]);
     }
     let (stdout, stderr) = run_command_cancellable(&mut cmd, cancel, None)?;
     parse_icmp_packet_loss(&stdout).or_else(|| parse_icmp_packet_loss(&stderr))
@@ -2175,7 +2194,10 @@ pub fn parse_macos_gateway(output: &str) -> Option<String> {
     for line in output.lines() {
         if let Some(rest) = line.trim().strip_prefix("gateway:") {
             let gw = rest.trim();
-            if !gw.is_empty() && gw.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':')
+            let ip_part = gw.split('%').next().unwrap_or("");
+            if !gw.is_empty()
+                && ip_part.parse::<std::net::IpAddr>().is_ok()
+                && is_safe_ping_target(gw)
             {
                 return Some(gw.to_string());
             }
@@ -2255,7 +2277,7 @@ fn detect_default_gateway() -> Option<String> {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() >= 3 && cols[0] == "0.0.0.0" && cols[1] == "0.0.0.0" {
                 let gw = cols[2];
-                if gw.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                if gw.parse::<std::net::IpAddr>().is_ok() {
                     return Some(gw.to_string());
                 }
             }
@@ -2272,6 +2294,9 @@ fn ping_single_rtt_ms(
     cancel: &AtomicBool,
     stop: Option<&AtomicBool>,
 ) -> Option<f64> {
+    if !is_safe_ping_target(host) {
+        return None;
+    }
     let mut cmd = Command::new("ping");
     if cfg!(target_os = "windows") {
         cmd.args(["-n", "1", "-w", &timeout_ms.to_string(), host]);
@@ -2282,7 +2307,7 @@ fn ping_single_rtt_ms(
             ((timeout_ms / 1000).max(1)).to_string()
         };
         cmd.env("LC_ALL", "C")
-            .args(["-n", "-c", "1", "-W", &wait_val, host]);
+            .args(["-n", "-c", "1", "-W", &wait_val, "--", host]);
     }
     let (stdout, _) = run_command_cancellable(&mut cmd, cancel, stop)?;
     parse_ping_rtt_ms(&stdout)
@@ -2291,6 +2316,9 @@ fn ping_single_rtt_ms(
 /// Measure idle RTT to the local default gateway using the median of 5 rapid pings
 /// (4 on Windows), avoiding single-ping ARP or Wi-Fi power-save wakeup skew.
 fn measure_gateway_idle_ms(host: &str, cancel: &AtomicBool) -> Option<f64> {
+    if !is_safe_ping_target(host) {
+        return None;
+    }
     let mut cmd = Command::new("ping");
     if cfg!(target_os = "windows") {
         cmd.args(["-n", "4", "-w", "500", host]);
@@ -2301,7 +2329,7 @@ fn measure_gateway_idle_ms(host: &str, cancel: &AtomicBool) -> Option<f64> {
             "1"
         };
         cmd.env("LC_ALL", "C")
-            .args(["-n", "-c", "5", "-i", "0.2", "-W", wait_val, host]);
+            .args(["-n", "-c", "5", "-i", "0.2", "-W", wait_val, "--", host]);
     }
     if let Some((stdout, _)) = run_command_cancellable(&mut cmd, cancel, None) {
         let mut rtts = parse_all_ping_rtts(&stdout);

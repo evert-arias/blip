@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Only the latest stable release (`0.6.x`) receives security fixes.
+Only the latest stable release (`0.10.x`) receives security fixes.
 
 ## Reporting a Vulnerability
 

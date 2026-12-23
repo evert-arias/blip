@@ -339,8 +339,12 @@ fn test_desktop_entry_install_and_uninstall() {
     let quoted = render_desktop_entry(Path::new("/tmp/my dir/blip"));
     assert!(quoted.contains("Exec=\"/tmp/my dir/blip\""));
 
+    let special = render_desktop_entry(Path::new("/tmp/a$b`c%f/blip"));
+    assert!(special.contains(r#"Exec="/tmp/a\$b\`c%%f/blip""#));
+
     let dir = TempDir::new().unwrap();
     let app_dir = dir.path().join("applications");
+    assert!(install_desktop_entry(Some(&app_dir), Some(Path::new("/tmp/bad\nExec=id/blip"))).is_err());
     let installed =
         install_desktop_entry(Some(&app_dir), Some(Path::new("/usr/local/bin/blip"))).unwrap();
     assert_eq!(installed, app_dir.join("blip.desktop"));
@@ -523,6 +527,11 @@ fn test_extract_ping_host_and_parse_icmp_loss() {
         Some("::1")
     );
     assert_eq!(extract_ping_host("   "), None);
+    assert_eq!(extract_ping_host("-f"), None);
+    assert_eq!(extract_ping_host("https://-i0/ping"), None);
+    assert_eq!(extract_ping_host("https://user@127.0.0.1/ping"), None);
+    assert_eq!(extract_ping_host(&"a".repeat(254)), None);
+    assert!(extract_ping_host(&"a".repeat(253)).is_some());
 
     // macOS / FreeBSD format
     let mac_out = "10 packets transmitted, 9 packets received, 10.0% packet loss\n";
