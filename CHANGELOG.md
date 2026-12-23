@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to `blip` are documented in this file.
+All notable changes to `blip` — including pre-releases — are documented in this file.
 
-## [v0.10.0]
+## [v0.10.0] - 2026-12-23
 
 ### Added
 - **Bufferbloat Soak Mode (`[B]` / `--bufferbloat`) & `blip Score` (`A+`–`F`):** Waveform-aligned grading on loaded latency delta (`+Δ ms`) with `p95` tail-spike alerts, local gateway probing (`Likely local`, `Likely upstream`, `Mixed`, `Clean`), and transparent App Readiness ratings (`Web/4K`, `Calls`, `Gaming`, `SSH/RDP`).
@@ -19,21 +19,204 @@ All notable changes to `blip` are documented in this file.
   - `5s` loaded latency probe timeout with timeout tracking, Hyndman & Fan Type 7 linear-interpolated `p95`, true even-length medians, directional/mixed gateway diagnosis, and persisted/displayed loaded jitter.
 - **Change Server Reliability:** Fixed Hetzner `StaticHttp` nodes (rate-limit-free `/` ping, `/1GB.bin` plain streaming download avoiding `416`/`429`, `speed.cloudflare.com/__up` upload with 64 KB `postman-echo.com` fallback), removed rate-limited `ovh-rbx`, fixed TUI server display race on startup and switching back to Cloudflare, persisted actual fallback `server_id`, and expanded country detection.
 - **Cross-Platform Update Channels & CLI Polish:** Fixed Windows path detection and PowerShell upgrade command (`install.ps1`), added symlink canonicalization for Homebrew, added `pip` (virtualenv-safe), `uv`, `pnpm`, and `scoop` install channel detection, guarded headless Linux browser opens, and enclosed all `BLIP SUMMARY` rows inside auto-sized rounded borders.
-- **Standalone Installer Hardening & Multi-Shell `PATH` Setup (`install.sh` / `install.ps1`):** Automatically and idempotently configures `PATH` across `bash`, `zsh`, `fish` (`conf.d/blip.fish`), and POSIX `sh` with `--no-modify-path` / `BLIP_NO_MODIFY_PATH` opt-out and clean `--uninstall` reversal ([#33](https://github.com/picogeeks/blip/issues/33)), plus single-quoted dotfile injection guards, atomic in-use binary upgrades, and hardened `wget`/TLS 1.2/`SHA256SUMS` verification.
+- **Standalone Installer Hardening & Multi-Shell `PATH` Setup (`install.sh` / `install.ps1`):** Automatically and idempotently configures `PATH` across `bash`, `zsh`, `fish` (`conf.d/blip.fish`), and POSIX `sh` with `--no-modify-path` / `BLIP_NO_MODIFY_PATH` opt-out and clean `--uninstall` reversal ([#33](https://github.com/picogeeks/blip/issues/33)), plus single-quoted dotfile guards, atomic in-use binary upgrades, and hardened `wget`/TLS 1.2/`SHA256SUMS` verification.
+- **Storage, Export, & Input Reliability:**
+  - Owner-only local state permissions (`0700` on `~/.blip/`, `0600` on `history.db`, `update.json`, and `servers.json` on Unix), unique `create_new` atomic temp files, and a `5s` SQLite busy timeout for safer concurrent CLI/TUI runs.
+  - Validated public LibreSpeed catalog endpoints, ping/gateway targets, and release URLs; bounded HTTP response reads; direct OS link and folder launchers; sanitized external metadata and release notes; spreadsheet-safe CSV formatting; and complete `--privacy` redaction of gateway IP and database paths in JSON output.
+  - Escaped Linux `.desktop` launcher entries and least-privilege CI/release workflow permissions.
 
-## [v0.9.0]
-
-### Added
-- **Adaptive Multi-Stream Engine:** Time-bounded transfers (`Quick 4s` / `Standard 8s` / `Extended 12s`) with dynamic `2`–`8` parallel streams, 100ms atomic sampling, warmup exclusion, and 10% trimmed mean.
-- **Static Linux `musl` Release Binaries:** Zero runtime glibc dependencies on Linux `x86_64` and `aarch64`.
-
-## [v0.8.1]
+## [v0.9.0] - 2026-12-22
 
 ### Added
-- **Server & Country Selection (`[G]` / `--server` / `--country` / `--list-servers`):** Choose built-in nodes, cached LibreSpeed servers, or custom endpoints in `~/.blip/config.json`, plus `--expect-edge` Anycast monitoring.
+- **Adaptive Multi-Stream Engine ([#29](https://github.com/picogeeks/blip/issues/29), [#30](https://github.com/picogeeks/blip/pull/30)):** Time-bounded transfers (`Quick 4s` / `Standard 8s` / `Extended 12s`) with dynamic `2`–`8` parallel streams, 100ms atomic sampling, warmup exclusion, and 10% trimmed mean.
+- **Static Linux `musl` Release Binaries ([#27](https://github.com/picogeeks/blip/issues/27), [#28](https://github.com/picogeeks/blip/pull/28)):** Zero runtime glibc dependencies on Linux `x86_64` and `aarch64`.
+- **Cross-Platform Benchmark Harness (`scripts/benchmark.py`):** Added interleaved benchmark script and manual GitHub Actions gigabit benchmark workflow comparing `blip` against `speedtest`, `networkQuality`, `fast`, and `librespeed-cli`.
 
-## [v0.8.0]
+### Fixed & Improved
+- Documented multi-gigabit safety cap behavior and `<v0.9.0` single-stream limitations in `README.md` ([#31](https://github.com/picogeeks/blip/pull/31)).
+
+## [v0.9.0-alpha.2] - 2026-12-21 *(Pre-release)*
+
+### Fixed
+- Resolved a 100% CPU spin in the TUI after upload completion by returning `ConnectionAborted` instead of `Interrupted` when stopping upload workers.
+
+## [v0.9.0-alpha.1] - 2026-12-21 *(Pre-release)*
 
 ### Added
-- **Latency Distribution, Jitter, Packet Loss, & Loaded Latency:** Added min/max RTT, intra-run jitter, ICMP/HTTP packet loss, and concurrent loaded latency measurements across TUI, CLI, and SQLite.
-- **Windows Support:** Native `x86_64` Windows binary, PowerShell installer (`install.ps1`), and Windows interface/ping detection.
+- First pre-release of the adaptive multi-stream engine, duration-based presets (`4s`/`8s`/`12s`), and `scripts/benchmark.py` resource/accuracy harness.
+- Fixed upload burst skew, bounded loaded-latency probe cleanup, and added phase timing instrumentation.
+
+## [v0.8.2-rc.1] - 2026-12-21 *(Pre-release)*
+
+### Fixed
+- Switched Linux release binaries to static `musl` builds (`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`) for compatibility with older glibc distributions ([#27](https://github.com/picogeeks/blip/issues/27)).
+
+## [v0.8.1] - 2026-12-21
+
+### Fixed
+- Fixed Homebrew formula binary permissions (`chmod 0755`) and shipped static pre-rendered `blip.1` man pages in release archives ([#26](https://github.com/picogeeks/blip/pull/26)).
+- Updated Quick Start documentation and demo GIFs for macOS, Linux, and Windows installers.
+
+## [v0.8.0] - 2026-12-20
+
+### Added
+- **Native Windows Support ([#22](https://github.com/picogeeks/blip/issues/22), [#24](https://github.com/picogeeks/blip/pull/24)):** Prebuilt `blip-windows-x86_64.exe` binaries, native `windows-latest` CI, PowerShell installer (`install.ps1`), and native Windows `ping`, `netsh` interface/VPN detection, `clip` clipboard copy, and browser launcher.
+- **Connection Quality Metrics ([#18](https://github.com/picogeeks/blip/issues/18), [#19](https://github.com/picogeeks/blip/pull/19)):** Expanded idle HTTP latency probes to 10 (min/median/max RTT and intra-run jitter), hybrid ICMP/HTTP packet loss, and concurrent loaded latency probes during download and upload with automatic SQLite schema migration.
+- **Cron & Edge-Node Consistency ([#20](https://github.com/picogeeks/blip/issues/20), [#21](https://github.com/picogeeks/blip/pull/21)):** Added `--expect-edge <IATA>` Anycast drift checks and `--history --server <id-or-IATA>` filtering, plus cron documentation and `blip(1)` man page updates.
+
+### Fixed & Improved
+- Embedded exact git tag versions into release binaries via `BLIP_BUILD_VERSION`.
+
+## [v0.8.0-rc.3] - 2026-12-20 *(Pre-release)*
+
+### Added
+- Added native Windows support, Windows CI/release pipeline jobs, `install.ps1`, and ASCII translations for `🎨` and `★` ([#22](https://github.com/picogeeks/blip/issues/22)).
+
+## [v0.8.0-rc.2] - 2026-12-20 *(Pre-release)*
+
+### Added
+- Added `--expect-edge`, `--history --server`, and cron/man page documentation ([#20](https://github.com/picogeeks/blip/issues/20), [#21](https://github.com/picogeeks/blip/pull/21)).
+
+## [v0.8.0-rc.1] - 2026-12-20 *(Pre-release)*
+
+### Added
+- First pre-release of idle latency distribution, jitter, loaded latency, hybrid ICMP/HTTP packet loss, and exact tag version embedding ([#18](https://github.com/picogeeks/blip/issues/18)).
+
+## [v0.7.5] - 2026-12-19
+
+### Changed
+- Configured dedicated GitHub Actions deployment environments for crates.io, npm, and Homebrew releases.
+
+## [v0.7.4] - 2026-12-19
+
+### Fixed
+- Switched HTTP transfer timeouts to idle read/write timeouts so slower links can complete tests cleanly ([#15](https://github.com/picogeeks/blip/pull/15), thanks `@evert-arias`).
+- Expanded package manager installation documentation in `README.md`.
+
+## [v0.7.3] - 2026-12-19
+
+### Fixed
+- Included `assets/blip.svg` in the crates.io package manifest and fixed relative `./` package paths during npm publishing.
+
+## [v0.7.2] - 2026-12-19
+
+### Added
+- Added multi-channel distribution packaging for crates.io (`cargo install blip-speedtest`), npm (`@picogeeks/blip-speedtest`), and Homebrew (`picogeeks/tap/blip-speedtest`).
+
+## [v0.7.1] - 2026-12-19
+
+### Added
+- Added flexible country name/code matching (`--country`), custom server definitions in `~/.blip/config.json`, and direct `--server <url>` endpoint resolution.
+
+## [v0.7.0] - 2026-12-18
+
+### Added
+- **Multi-Server & Country Selection:** Added built-in nodes, cached LibreSpeed catalog, `[G]` server picker modal, `--server`, `--country`, and `--list-servers`.
+- **Compact `80×24` Terminal Support:** Lowered minimum terminal guard to `80×24` with a `btop`-style undersized warning screen.
+- **Linux Desktop Integration:** Added custom SVG icon and `--install-desktop` / `--uninstall-desktop` `.desktop` launcher support.
+
+### Fixed
+- Reserved equalizer column width in the TUI header to prevent horizontal layout shifts during tests.
+
+## [v0.6.3] - 2026-12-17
+
+### Added
+- Persisted TUI preferences (payload size, theme, privacy mode, trends mode) in SQLite (`preferences` table).
+
+### Changed
+- Changed default payload preset to Medium (`50 MB`) and muted history timestamp styling.
+
+## [v0.6.2] - 2026-12-17
+
+### Added
+- Added `CONTRIBUTING.md`, `SECURITY.md`, GitHub issue templates, and static TUI preview assets.
+
+### Fixed & Improved
+- General TUI visual polish and refreshed README demo GIFs.
+
+## [v0.6.1] - 2026-12-16
+
+### Fixed
+- Made the GitHub Actions release workflow idempotent when re-running tags.
+
+## [v0.6.0] - 2026-12-16
+
+### Added
+- **Complete Rust Rewrite:** Rewrote `blip` from Python to a fast, self-contained Rust binary (`ratatui` + `crossterm` + `ureq`/`rustls` + bundled `rusqlite`) with zero runtime system library dependencies.
+- **CLI Formats & Man Page:** Replaced `--run` with `--cli`, `--simple`, `--csv`, `--json`, and `--format`, and added the `blip(1)` man page (`--man` and `install.sh` support).
+- **Theme Presets & Braille Trends:** Added built-in color themes (`[C]` / `--theme`), `btop`-style braille trend sparklines, and centered theme-aware terminal-size guard.
+- **Maturin PyPI Wheels:** Switched Python packaging to `maturin` binary wheels.
+
+## [v0.5.4] - 2026-12-15
+
+### Changed
+- Replaced asterisks with shaded redaction bars (`░`) in TUI Privacy Mode (`[P]`).
+
+## [v0.5.3] - 2026-12-15
+
+### Added
+- Upgraded `SPEED TRENDS` to `btop`-style 2-samples-per-cell braille sparklines, live trend updates while testing, and `[T]` Latency & Jitter view toggle with relative min-max scaling.
+
+### Fixed
+- Fixed TUI layout alignment and preserved `db_path` for post-test history reloads.
+
+## [v0.5.2] - 2026-12-08
+
+### Changed
+- Refined the update popup to gate release notes cleanly and invert reminder opt-in behavior.
+
+## [v0.5.1] - 2026-12-07
+
+### Fixed
+- Unified ANSI Shadow logo rendering and automatic Unicode capability detection across TUI and CLI modes.
+
+## [v0.5.0] - 2026-12-06
+
+### Added
+- Added interactive TUI update popup (`[U]`) with one-key copy upgrade command and open release page actions.
+
+## [v0.4.0] - 2026-12-04
+
+### Added
+- Added `--doctor` runtime, terminal, TLS, DNS, endpoint, SQLite, and config diagnostics ([#5](https://github.com/picogeeks/blip/pull/5)).
+- Added `~/.blip/config.json` configuration support, `--no-unicode` ASCII mode, and in-flight test cancellation (`Esc` / `Ctrl+C`) ([#4](https://github.com/picogeeks/blip/pull/4)).
+
+## [v0.3.0] - 2026-12-04
+
+### Added
+- Added background GitHub Releases update checker with 24h local cache (`~/.blip/update.json`), `--check-update`, and automatic skip for source checkouts ([#3](https://github.com/picogeeks/blip/pull/3)).
+
+## [v0.2.0] - 2026-12-03
+
+### Added
+- Added automated PyPI publishing for stable releases and fenced README wordmark formatting.
+
+## [v0.1.2] - 2026-12-03
+
+### Improved
+- Added branded `install.sh` output, post-install guidance, uninstall documentation, and a linked table of contents in `README.md`.
+
+## [v0.1.1] - 2026-12-03
+
+### Fixed
+- Fixed TLS certificate bundle verification in frozen standalone binaries.
+
+## [v0.1.0] - 2026-12-03
+
+### Added
+- Initial public release of `blip` (Python TUI + CLI internet speed test and SQLite history monitor with Cloudflare backend, Privacy Mode, standalone installer, and `--history` CLI mode).
+
+## [v0.1.0-rc3] - 2026-12-03 *(Pre-release)*
+
+### Changed
+- Folded `install.sh` verification into the release verification pipeline.
+
+## [v0.1.0-rc2] - 2026-12-03 *(Pre-release)*
+
+### Fixed
+- Fixed executable permission bit in the standalone installer and lowered Linux `aarch64` glibc baseline for frozen builds.
+
+## [v0.1.0-rc1] - 2026-12-03 *(Pre-release)*
+
+### Added
+- Initial release candidate with interactive terminal dashboard, ANSI Shadow logo, CLI mode (`--run`, `--history`, `--version`, `--help`), VHS demo GIFs, MIT license, and automated release pipeline.
