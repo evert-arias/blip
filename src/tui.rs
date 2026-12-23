@@ -49,6 +49,7 @@ enum ModalKind {
     Servers,
     Explain,
     Export,
+    ConfirmDelete,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +197,7 @@ pub struct BlipTuiApp {
     help_scroll: usize,
     text_weight: u8,
     live_row: Option<LiveRunRow>,
+    pending_delete_id: Option<i64>,
 }
 
 const SCOPED_FILTER_FIELDS: &[&str] = &[
@@ -680,6 +682,7 @@ impl BlipTuiApp {
             help_scroll: 0,
             text_weight,
             live_row: None,
+            pending_delete_id: None,
         })
     }
 
@@ -1224,6 +1227,33 @@ impl BlipTuiApp {
             return false;
         }
 
+        if self.modal == ModalKind::ConfirmDelete {
+            match code {
+                KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q' | 'Q') => {
+                    self.pending_delete_id = None;
+                    self.modal = ModalKind::None;
+                }
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                    if let Some(id) = self.pending_delete_id.take() {
+                        let _ = self.store.delete(id);
+                        self.rows = self.store.fetch_all().unwrap_or_default();
+                        let new_len = self.visible_row_indices().len();
+                        if self.selected_idx >= new_len && new_len > 0 {
+                            self.selected_idx = new_len - 1;
+                        }
+                        if !self.testing {
+                            if let Ok(mut st) = self.runner.state.lock() {
+                                st.status = format!("Deleted run #{id} from history.");
+                            }
+                        }
+                    }
+                    self.modal = ModalKind::None;
+                }
+                _ => {}
+            }
+            return false;
+        }
+
         if self.modal == ModalKind::Detail {
             match code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q' | 'c' | 'C') => {
@@ -1753,18 +1783,8 @@ impl BlipTuiApp {
             KeyCode::Char('d' | 'D') => {
                 let vis = self.visible_row_indices();
                 if let Some(&real_idx) = vis.get(self.selected_idx) {
-                    let id = self.rows[real_idx].id;
-                    let _ = self.store.delete(id);
-                    self.rows = self.store.fetch_all().unwrap_or_default();
-                    let new_len = self.visible_row_indices().len();
-                    if self.selected_idx >= new_len && new_len > 0 {
-                        self.selected_idx = new_len - 1;
-                    }
-                    if !self.testing {
-                        if let Ok(mut st) = self.runner.state.lock() {
-                            st.status = format!("Deleted run #{id} from history.");
-                        }
-                    }
+                    self.pending_delete_id = Some(self.rows[real_idx].id);
+                    self.modal = ModalKind::ConfirmDelete;
                 }
             }
             KeyCode::Up => {
@@ -1940,6 +1960,9 @@ impl BlipTuiApp {
             ModalKind::Servers => self.render_servers_modal(f, area, &colors, border_type),
             ModalKind::Explain => self.render_explain_modal(f, area, &colors, border_type),
             ModalKind::Export => self.render_export_modal(f, area, &colors, border_type),
+            ModalKind::ConfirmDelete => {
+                self.render_delete_confirm_modal(f, area, &colors, border_type)
+            }
             ModalKind::None => {}
         }
 
@@ -4062,6 +4085,114 @@ impl BlipTuiApp {
             spans.push(Span::raw("  "));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn render_delete_confirm_modal(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        colors: &TuiColors,
+        border_type: BorderType,
+    ) {
+        let Some(target_id) = self.pending_delete_id else {
+            return;
+        };
+        let row = self.rows.iter().find(|r| r.id == target_id);
+        let w = 62u16.min(area.width.saturating_sub(4));
+        let h = 10u16.min(area.height.saturating_sub(2));
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .border_style(Style::default().fg(colors.warn))
+            .title(Span::styled(
+                format!(" DELETE RUN #{target_id} "),
+                Style::default()
+                    .fg(colors.warn)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .padding(Padding::horizontal(2));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+
+        let mut lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "Delete this run from history?",
+                Style::default()
+                    .fg(colors.white)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "This cannot be undone.",
+                Style::default().fg(colors.muted),
+            )),
+            Line::from(""),
+        ];
+
+        if let Some(r) = row {
+            let sep = to_ascii("  •  ");
+            lines.push(Line::from(vec![
+                Span::styled(&r.tested_at, Style::default().fg(colors.white)),
+                Span::styled(sep.clone(), Style::default().fg(colors.muted)),
+                Span::styled(
+                    format!("{:.1} ms", r.ping_ms),
+                    Style::default().fg(colors.warn),
+                ),
+                Span::styled(sep.clone(), Style::default().fg(colors.muted)),
+                Span::styled(
+                    to_ascii(&format!("↓ {:.1}", r.download_mbps)),
+                    Style::default().fg(colors.down),
+                ),
+                Span::styled(sep.clone(), Style::default().fg(colors.muted)),
+                Span::styled(
+                    to_ascii(&format!("↑ {:.1}", r.upload_mbps)),
+                    Style::default().fg(colors.up),
+                ),
+            ]));
+            let edge_disp = if self.privacy {
+                to_ascii(MASK_VISUAL_EDGE)
+            } else {
+                to_ascii(&format_edge_node(&r.edge, false))
+            };
+            let srv_label = if r.server.trim().is_empty() {
+                "cloudflare"
+            } else {
+                r.server.as_str()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(srv_label, Style::default().fg(colors.accent)),
+                Span::styled(sep, Style::default().fg(colors.muted)),
+                Span::styled(edge_disp, Style::default().fg(colors.muted)),
+            ]));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "[Y / Enter]",
+                Style::default()
+                    .fg(colors.warn)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Delete    ", Style::default().fg(colors.white)),
+            Span::styled(
+                "[N / Esc]",
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Cancel", Style::default().fg(colors.muted)),
+        ]));
+
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     fn render_detail_modal(
