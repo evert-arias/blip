@@ -107,27 +107,28 @@ pub fn pulse_bars() -> &'static [[&'static str; 3]; 4] {
 }
 
 /// Returns the 3-cell glyphs and the index (`0..3`) of the highlighted cell for a
-/// calm status-line pulse wave paced at ~320 ms per frame (`80 ms` tick × 4).
+/// calm, unidirectional left-to-right status-line pulse wave paced at ~480 ms per frame (`80 ms` tick × 6).
 /// `phase_key` is one of `"ping"`, `"download"`, `"upload"`, `"detecting"`, or `"cancelling"`.
 pub fn status_pulse_wave_for(
     phase_key: &str,
     tick: usize,
     unicode: bool,
 ) -> ([&'static str; 3], usize) {
-    let step = tick / 4;
-    if unicode {
+    let active = (tick / 6) % 3;
+    let glyphs = if unicode {
         match phase_key {
-            "download" => (["↓", "↓", "↓"], step % 3),
-            "upload" => (["↑", "↑", "↑"], 2 - (step % 3)),
-            _ => (["●", "●", "●"], [0, 1, 2, 1][step % 4]),
+            "download" => ["↓", "↓", "↓"],
+            "upload" => ["↑", "↑", "↑"],
+            _ => ["●", "●", "●"],
         }
     } else {
         match phase_key {
-            "download" => (["v", "v", "v"], step % 3),
-            "upload" => (["^", "^", "^"], 2 - (step % 3)),
-            _ => (["*", "*", "*"], [0, 1, 2, 1][step % 4]),
+            "download" => ["v", "v", "v"],
+            "upload" => ["^", "^", "^"],
+            _ => ["*", "*", "*"],
         }
-    }
+    };
+    (glyphs, active)
 }
 
 pub fn status_pulse_wave(phase_key: &str, tick: usize) -> ([&'static str; 3], usize) {

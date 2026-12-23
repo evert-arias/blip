@@ -2871,18 +2871,20 @@ fn test_status_line_animation_and_ellipsis() {
     }
 
     assert_eq!(status_pulse_wave_for("download", 0, true), (["↓", "↓", "↓"], 0));
-    assert_eq!(status_pulse_wave_for("download", 4, true), (["↓", "↓", "↓"], 1));
-    assert_eq!(status_pulse_wave_for("download", 8, true), (["↓", "↓", "↓"], 2));
-    assert_eq!(status_pulse_wave_for("upload", 0, true), (["↑", "↑", "↑"], 2));
-    assert_eq!(status_pulse_wave_for("upload", 4, true), (["↑", "↑", "↑"], 1));
-    assert_eq!(status_pulse_wave_for("upload", 8, true), (["↑", "↑", "↑"], 0));
+    assert_eq!(status_pulse_wave_for("download", 6, true), (["↓", "↓", "↓"], 1));
+    assert_eq!(status_pulse_wave_for("download", 12, true), (["↓", "↓", "↓"], 2));
+    assert_eq!(status_pulse_wave_for("download", 18, true), (["↓", "↓", "↓"], 0));
+    assert_eq!(status_pulse_wave_for("upload", 0, true), (["↑", "↑", "↑"], 0));
+    assert_eq!(status_pulse_wave_for("upload", 6, true), (["↑", "↑", "↑"], 1));
+    assert_eq!(status_pulse_wave_for("upload", 12, true), (["↑", "↑", "↑"], 2));
+    assert_eq!(status_pulse_wave_for("upload", 18, true), (["↑", "↑", "↑"], 0));
     assert_eq!(status_pulse_wave_for("ping", 0, true), (["●", "●", "●"], 0));
-    assert_eq!(status_pulse_wave_for("ping", 4, true), (["●", "●", "●"], 1));
-    assert_eq!(status_pulse_wave_for("ping", 8, true), (["●", "●", "●"], 2));
-    assert_eq!(status_pulse_wave_for("ping", 12, true), (["●", "●", "●"], 1));
+    assert_eq!(status_pulse_wave_for("ping", 6, true), (["●", "●", "●"], 1));
+    assert_eq!(status_pulse_wave_for("ping", 12, true), (["●", "●", "●"], 2));
+    assert_eq!(status_pulse_wave_for("ping", 18, true), (["●", "●", "●"], 0));
     assert_eq!(status_pulse_wave_for("download", 0, false), (["v", "v", "v"], 0));
-    assert_eq!(status_pulse_wave_for("upload", 0, false), (["^", "^", "^"], 2));
-    assert_eq!(status_pulse_wave_for("cancelling", 4, false), (["*", "*", "*"], 1));
+    assert_eq!(status_pulse_wave_for("upload", 6, false), (["^", "^", "^"], 1));
+    assert_eq!(status_pulse_wave_for("cancelling", 12, false), (["*", "*", "*"], 2));
 
     assert_eq!(animate_ellipsis("Testing download...", 0), ("Testing download", "."));
     assert_eq!(animate_ellipsis("Testing download...", 6), ("Testing download", ".."));
