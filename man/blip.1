@@ -43,11 +43,21 @@ Print version information and exit.
 .B \-\-man
 Print this roff manual page to standard output and exit.
 .TP
+.B \-\-changelog
+Print the release changelog (supports
+.BR \-\-json )
+and exit.
+.TP
 .B \-\-check\-update
-Check GitHub Releases for a newer stable version and exit.
+Check GitHub Releases for a newer stable version, show release notes when
+available, and exit.
 .TP
 .BR \-c ", " \-\-copy
 Copy the upgrade command to the clipboard (implies
+.BR \-\-check\-update ).
+.TP
+.B \-\-open
+Open the GitHub Release page in the default browser (implies
 .BR \-\-check\-update ).
 .TP
 .B \-\-no\-update\-check
@@ -195,20 +205,40 @@ characters.
 Start a new speed test (ignored if a test is already running); in the update
 popup, remind on next launch.
 .TP
+.B B
+Start a bufferbloat soak test with local gateway diagnosis (marked with a
+diamond icon in history and run details).
+.TP
 .B S
 Cycle test duration preset
 .RB ( Quick\ (4s) " -> " Standard\ (8s) " -> " Extended\ (12s) ).
 .TP
 .B Up / Down
-Browse saved runs in the test history table.
+Browse saved runs in the HISTORY table.
+.TP
+.B o / O
+Cycle the active sort column or reverse sort direction in HISTORY.
+.TP
+.B f / / / Ctrl+F
+Filter HISTORY (free text,
+.B #id
+jump, or scoped
+.B @field:value
+with Tab autocomplete and
+.B : = ; space
+separators).
+.TP
+.B E
+Open the two-step Export Preview modal (CSV, JSON, or Markdown tabs with
+syntax coloring, scope selector, privacy toggle, save, and clipboard copy).
 .TP
 .B Enter
 Open the full run-details modal
 .RB ( Esc ", " Enter ", " Q ", or " C " to close; "
-.BR Left / Right " or " Up / Down " to step between runs)."
+.BR Left / Right " or " Up / Down " to step between runs; " E " to export)."
 .TP
 .B Esc
-Cancel a running test, or close an open modal.
+Cancel a running test, close an open modal, or dismiss a failed live row.
 .TP
 .B U
 Open the upgrade modal when a newer release is available, or show update
@@ -221,8 +251,16 @@ and Latency & Jitter
 .RB ( P / J ).
 .TP
 .B C
-Cycle the active color theme in the main view; copy the upgrade command in the
-update popup.
+Cycle the active color theme in the main view (10 built-in themes); copy the
+upgrade command in the update popup.
+.TP
+.B N
+Cycle glyph mode
+.RB ( Unicode " / " Nerd\ Font " / " ASCII ).
+.TP
+.B W
+Cycle text weight
+.RB ( Crisp " / " Soft " / " Light ).
 .TP
 .B G
 Open the Server / Country picker modal.
@@ -232,6 +270,9 @@ Toggle Privacy Mode.
 .TP
 .B D
 Delete the selected run from SQLite history.
+.TP
+.B ?
+Open the tabbed Help & Guide modal (Keys, Metrics, Tips & CLI).
 .TP
 .B Q
 Quit

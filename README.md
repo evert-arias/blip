@@ -91,7 +91,7 @@ blip --cli
 
 ![blip output formats demo](assets/demo-formats.gif)
 
-> Recordings run in **Privacy Mode** (`--privacy`) with the **Catppuccin** theme, so ISP, location, IPs, interface, VPN, and edge node are redacted. Regenerate them locally with [`./assets/record.sh`](assets/record.sh) (requires [VHS](https://github.com/charmbracelet/vhs)).
+> Recordings run in **Privacy Mode** (`--privacy`) with the default **`blip-dark`** theme, so ISP, location, IPs, interface, VPN, and edge node are redacted. Regenerate them locally with [`./assets/record.sh`](assets/record.sh) (requires [VHS](https://github.com/charmbracelet/vhs)).
 
 ---
 
@@ -99,7 +99,7 @@ blip --cli
 
 - **Lightweight & native.** Written in Rust (`ratatui`, `crossterm`, `clap`, `ureq`, `rusqlite`) for fast startup and a small footprint.
 - **Real-time dashboard.** Watch latency, download, and upload update live with smooth eighth-block progress bars, color-coded metric cards, and `btop`-style braille trends (live waveforms during tests, plus `[T]` for latency & jitter).
-- **Color themes.** Built-in presets (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) via `--theme`, `BLIP_THEME`, `config.json`, or `[C]` in the TUI.
+- **Color themes.** 10 built-in presets (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `rose-pine`, `kanagawa`, `gruvbox`, `solarized-dark`, `solarized-light`) via `--theme`, `BLIP_THEME`, `config.json`, or `[C]` in the TUI, plus `[N]` glyph modes (`Unicode` / `Nerd Font` / `ASCII`) and `[W]` text weight (`Crisp` / `Soft` / `Light`).
 - **Browsable & private history.** Local SQLite storage with zero telemetry or accounts, a run-detail modal, and one-key Privacy Mode (`[P]` / `--privacy`).
 - **Connection awareness.** Reports ISP and ASN, location, public and LAN IP, edge node, TLS version, physical interface, and active VPN.
 - **Resilient engine.** Uses `speed.cloudflare.com` and automatically falls back to alternative endpoints if Cloudflare blocks the request.
@@ -368,18 +368,25 @@ History queries return `total_runs`, `shown_runs`, aggregate `stats` (average an
 
 `blip` checks GitHub Releases for a newer stable version in the background and
 shows a badge in the TUI when one is available. A popup opens once for a new
-version; press `C` to copy the upgrade command, `R` to be reminded again on the
-next launch, or `Esc` to close. It stays quiet afterwards unless you ask for a
-reminder, while the badge (and `U`) remain available. The result is cached for
-24 hours; `blip` never downloads or replaces anything on its own. Source
-checkouts skip the automatic check; use `blip --check-update` there.
+version (with scrollable release notes); press `C` to copy the upgrade command,
+`O` (or `Enter`) to open the GitHub Release page in your browser, `R` to be
+reminded again on the next launch, or `Esc` to close. Pressing `U` at any time
+opens the release & changelog modal. The result is cached for 24 hours; `blip`
+never downloads or replaces anything on its own. Source checkouts skip the
+automatic check; use `blip --check-update` there.
 
 ```bash
-# Check from the CLI (scripts, cron, CI)
+# Check from the CLI (scripts, cron, CI) — includes release notes when available
 blip --check-update
 
 # Check and copy the upgrade command to the clipboard
 blip --check-update --copy
+
+# Open the GitHub Release page in your browser
+blip --check-update --open
+
+# Print the bundled changelog (supports --json)
+blip --changelog
 
 # Machine-readable
 blip --check-update --json
@@ -390,20 +397,24 @@ blip --no-update-check
 
 | Installed with | Upgrade command |
 | :--- | :--- |
-| Quick Install | `curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh \| bash` |
+| Quick Install (macOS / Linux) | `curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh \| bash` |
+| Quick Install (Windows) | `irm https://github.com/picogeeks/blip/releases/latest/download/install.ps1 \| iex` |
 | Cargo (crates.io) | `cargo install blip-speedtest --force` |
 | Cargo (git) | `cargo install --git https://github.com/picogeeks/blip --force` |
 | Source checkout | `git pull && cargo build --release` |
-| PyPI | `python3 -m pip install --user --upgrade blip-speedtest` |
+| PyPI (`pip`) | `python3 -m pip install --upgrade blip-speedtest` |
 | pipx | `pipx upgrade blip-speedtest` |
+| uv tool | `uv tool upgrade blip-speedtest` |
 | npm | `npm install -g @picogeeks/blip-speedtest@latest` |
 | Homebrew | `brew upgrade blip-speedtest` |
+| Scoop (Windows) | `scoop update blip` |
 | AUR (planned) | `yay -Syu blip-speedtest-bin` |
 
 Set `BLIP_NO_UPDATE_CHECK=1` to disable the check permanently. During
 development, `BLIP_UPDATE_INTERVAL=0` forces a check on every launch and
-`BLIP_UPDATE_FAKE_LATEST=v9.9.9` simulates a newer release without publishing
-one. `BLIP_UPDATE_INTERVAL` accepts `30s`, `15m`, `24h`, `7d`, or raw seconds.
+`BLIP_UPDATE_FAKE_LATEST=v9.9.9` (plus optional `BLIP_UPDATE_FAKE_CHANNEL` and
+`BLIP_UPDATE_FAKE_NOTES`) simulates a newer release without publishing one.
+`BLIP_UPDATE_INTERVAL` accepts `30s`, `15m`, `24h`, `7d`, or raw seconds.
 
 ---
 
@@ -442,14 +453,21 @@ metadata, and exits non-zero if a check fails.
 | `R` | Start a new speed test; remind about this release on next launch in the update popup |
 | `S` | Cycle duration preset (`Quick (4s)` → `Standard (8s)` → `Extended (12s)`) |
 | `↑` / `↓` | Browse test history rows |
-| `Enter` | Open run details modal (`Esc`, `Enter`, `Q`, or `C` to close; `←`/`→` or `↑`/`↓` to step runs) |
+| `Enter` | Open run details modal (`Esc`, `Enter`, `Q`, or `C` to close; `←`/`→` or `↑`/`↓` to step runs; `E` to export) |
+| `B` | Start bufferbloat soak test (`◆` icon + local router vs. ISP diagnosis) |
+| `o` / `O` | Cycle sort column / reverse sort direction in `HISTORY` |
+| `f` / `/` / `Ctrl+F` | Filter `HISTORY` (free text, `#id` jump, `@field:value` with `Tab` autocomplete, `@type:bloat`/`normal`) |
+| `E` | Open two-step Export Preview modal (`CSV`, `JSON`, `Markdown` tabs, live preview, save/copy) |
 | `Esc` | Cancel a running test (also closes a modal) |
-| `U` | Show the upgrade command when a newer release is available |
+| `U` | Open Update / Release Notes & Changelog modal (`[C]` copy command, `[O]` open release page) |
 | `T` | Toggle Trends box between Speed (`↓`/`↑`) and Latency & Jitter (`P`/`J`) |
 | `C` | Cycle color theme in main view; copy upgrade command in update popup |
+| `N` | Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`) |
+| `W` | Cycle text weight (`Crisp` / `Soft` / `Light`) |
 | `G` | Open Server / Country picker modal |
 | `P` | Toggle Privacy Mode |
 | `D` | Delete the selected run from SQLite history |
+| `?` | Open tabbed Help & Guide modal (`Keys`, `Metrics`, `Tips & CLI`) |
 | `Q` | Quit `blip` |
 
 ### CLI flags
@@ -458,8 +476,10 @@ metadata, and exits non-zero if a check fails.
 | :--- | :--- | :--- |
 | `-v`, `--version` | — | Show `blip` version and exit |
 | `--man` | `false` | Print the roff manual page (`blip(1)`) to `stdout` and exit |
-| `--check-update` | `false` | Check GitHub Releases for a newer version and exit |
+| `--changelog` | `false` | Print the bundled release changelog (supports `--json`) and exit |
+| `--check-update` | `false` | Check GitHub Releases for a newer version (with release notes) and exit |
 | `-c`, `--copy` | `false` | Copy the upgrade command to the clipboard (implies `--check-update`) |
+| `--open` | `false` | Open the GitHub Release page in your browser (implies `--check-update`) |
 | `--no-update-check` | `false` | Skip the passive update notice for this run |
 | `--doctor` | `false` | Diagnose runtime, terminal, TLS, DNS, endpoint, SQLite, and config; exit |
 | `--offline` | `false` | Skip network checks in `--doctor` |
@@ -469,6 +489,10 @@ metadata, and exits non-zero if a check fails.
 | `--json` | `false` | Output the CLI test result as JSON (implies `--cli`) |
 | `--format FMT` | `pretty` | Output format for CLI mode (`pretty`, `simple`, `json`, or `csv`) |
 | `--history [N]` | `20` | Print saved test history from SQLite to `stdout` (`0` for all runs) |
+| `--export PATH` | — | Export saved history atomically to `PATH` (`.csv`, `.json`, or `.md`; respects `--history`, `--server`, `--privacy`, `--db`) |
+| `--md` | `false` | Output history as a Markdown table (use with `--history` or `--export`) |
+| `--bufferbloat` | `false` | Run full bufferbloat soak test with gateway diagnosis (router/Wi-Fi vs. ISP) |
+| `--explain` | `false` | Print metrics, `blip Score`, and formula glossary to `stdout` and exit |
 | `-s`, `--size {25,50,100}` | `50` | Test preset (legacy MB alias: `25` = Quick 4s, `50` = Standard 8s, `100` = Extended 12s) |
 | `--duration SECS` | preset | Target duration per transfer phase in seconds (`2`–`60`) |
 | `--streams N` | `auto` | Parallel TCP streams per phase (`1`–`16`; default: adaptive auto) |
@@ -477,7 +501,7 @@ metadata, and exits non-zero if a check fails.
 | `--no-privacy` | — | Disable Privacy Mode even when the config file enables it |
 | `--no-save` | `false` | Do not save the CLI test result to SQLite history (CLI mode only) |
 | `--db PATH` | `~/.blip/history.db` | Custom path to the SQLite history database |
-| `--theme NAME` | `default` | Color theme (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `gruvbox`, `solarized-dark`, `solarized-light`) |
+| `--theme NAME` | `default` | Color theme (`default`, `catppuccin`, `dracula`, `tokyo-night`, `nord`, `rose-pine`, `kanagawa`, `gruvbox`, `solarized-dark`, `solarized-light`) |
 | `--no-color` / `--color` | auto | Force ANSI colors off or on |
 | `--no-unicode` / `--unicode` | auto | Force ASCII or Unicode boxes, bars, and glyphs |
 | `--server VALUE` | `cloudflare` | Test server name, hostname, ID, or URL (`https://...`) |
@@ -503,8 +527,9 @@ metadata, and exits non-zero if a check fails.
 - **Adaptive Multi-Stream Concurrency:** Each download and upload phase starts with `2` parallel TLS/HTTP streams and evaluates throughput after `0.6s`, scaling up to `4` (15–100 Mbps), `6` (100–500 Mbps), or `8` streams (>500 Mbps)—or keeping `1–2` streams on slow links to avoid self-congestion and timeouts. Override anytime with `--streams N`.
 - **Time-Bounded Steady-State Sampling:** Instead of fixed small payloads (which finish too quickly on gigabit links and too slowly on low-speed links), `blip` runs each phase for a target duration (`4s` / `8s` / `12s`, or `--duration SECS`) bounded by a safety byte ceiling (`--max-bytes`). Aggregate bytes are sampled every `100ms` via lock-free atomic counters.
 - **Safety Byte Cap on Multi-Gigabit Links:** Default presets cap transfers (`500 MB / 1 GB / 2 GB` down, `250 MB / 500 MB / 1 GB` up) so fast connections don't burn 10+ GB in a single test. On **2–10+ Gbps** links, hitting that cap early can slightly under-report peak speed compared to uncapped tools—pass `--max-bytes 5000` (up to `10000` MB) or set `"max_bytes"` in `~/.blip/config.json` to raise the ceiling.
-- **Warmup Exclusion & Trimmed Mean:** TCP/TLS handshake time is excluded (timing starts on the first payload byte). On sustained transfers, the initial `1.2s` TCP slow-start warmup is excluded and the final speed is computed as a **10% trimmed mean** (dropping the top 10% burst spikes and bottom 10% dips), falling back gracefully to active-transfer average on short or ultra-slow runs.
-- **Latency, Jitter, Packet Loss & Bufferbloat:** Idle latency and jitter use 10 HTTP probes; packet loss uses ICMP `ping` (with HTTP probe fallback); loaded latency probes run continuously during download and upload (after warming up their own connection) to capture true bufferbloat under saturation.
+- **Warmup Exclusion & Steady-State Aggregation:** TCP/TLS handshake time is excluded (timing starts on the first payload byte). On sustained downloads, the initial `1.2s` TCP slow-start warmup is excluded and final throughput uses a **10% trimmed mean** (dropping the top 10% burst spikes and bottom 10% dips); on sustained uploads, steady-state throughput is computed from post-warmup delta bytes over elapsed time so socket-buffer fill cancels out.
+- **Latency, Jitter, Packet Loss & Bufferbloat:** Idle latency and jitter use 10 HTTP probes on a warmed keep-alive TLS connection (subtracting Cloudflare `Server-Timing` processing overhead); packet loss uses OS ICMP `ping` (with automatic HTTP fallback when ICMP is blocked); loaded latency probes run continuously during download and upload (with a `5s` timeout so extreme spikes aren't dropped) to capture true bufferbloat under saturation.
+- **`blip Score` & App Readiness:** Computes a Waveform-aligned bufferbloat grade (`A+`–`F`, with `p95` tail-spike alerts) plus transparent `Good / Fair / Poor` ratings for Web/4K, Calls, Gaming, and SSH/RDP. See full formulas and glossary in [docs/methodology.md](docs/methodology.md), run `blip --explain`, or press `?` in the TUI.
 
 ---
 
@@ -524,7 +549,7 @@ blip --country BE
 blip --server nuremberg
 blip --server nbg1-speed.hetzner.com
 blip --server https://speed.example.org/          # LibreSpeed base URL
-blip --server https://mirror.example.org/100MB.bin # Static file (Range GET)
+blip --server https://mirror.example.org/100MB.bin # Static file (streaming GET)
 ```
 
 In the TUI, press `G` to open the **Server / Country Picker** modal (type to filter, `Enter` to select; saved in `~/.blip/history.db`).
@@ -646,10 +671,10 @@ Start with `blip --doctor`; it checks the runtime, TLS roots, DNS, endpoint reac
 ## How it works
 
 1. **Metadata** — `GET /meta` on `speed.cloudflare.com` returns ISP/ASN, location, public IP, and the edge `colo`.
-2. **Latency & Jitter** — one warmup request followed by 10 timed HTTP probes to the selected server; reports median, min, max RTT, and intra-run jitter (mean absolute difference between consecutive successful probes).
+2. **Latency & Jitter** — one warmup request followed by 10 timed HTTP probes on the same keep-alive TLS socket to the selected server (subtracting Cloudflare `Server-Timing` overhead); reports median, min, max RTT, and intra-run jitter (mean absolute difference between consecutive successful probes).
 3. **Packet Loss** — runs a short OS `ping` (ICMP, no root required) against the test host for true wire-level packet loss (`ICMP`). If ICMP is blocked, rate-limited, or `ping` is unavailable, it automatically falls back to HTTP probe loss (`HTTP`). Because TCP retransmits dropped packets underneath HTTP, small drops on a link usually appear as higher delay/jitter when using the HTTP fallback.
-4. **Download & Loaded Latency** — streams `GET /__down?bytes=N` in 64 KB chunks with live throughput updates while a lightweight background probe measures download loaded latency (bufferbloat).
-5. **Upload & Loaded Latency** — streams `POST /__up` in up to 128 KB chunks with live throughput updates while a background probe measures upload loaded latency (bufferbloat).
+4. **Download & Loaded Latency** — streams `GET /__down?bytes=N` in 256 KB read buffers across adaptive parallel streams with live throughput updates while a lightweight background probe measures download loaded latency (bufferbloat).
+5. **Upload & Loaded Latency** — streams `POST /__up` with incompressible pseudo-random payloads using throughput-scaled chunks (512 KB–16 MB) with live throughput updates while a background probe measures upload loaded latency (bufferbloat).
 6. **Fallback** — if Cloudflare returns an HTTP 403 or WAF block, metadata moves to `ipinfo.io`, download to `nbg1-speed.hetzner.com`, and upload to `postman-echo.com`.
 
 Interfaces and VPNs are detected separately: physical links (`en*`, `eth*`, `wl*`, `wwan*`) are reported as media type plus device, while tunnel interfaces (`utun`, `tun`, `tap`, `wg`, `tailscale`, `ppp`, `ipsec`, `zt`, `nordlynx`, `proton`, `mullvad`) are reported as the active VPN.

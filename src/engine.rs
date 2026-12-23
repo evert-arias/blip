@@ -1,12 +1,16 @@
 use std::io::Read;
 use std::net::UdpSocket;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::constants::{parse_colo_info, USER_AGENT_BROWSER, VPN_PREFIXES};
+use crate::bufferbloat::{
+    compute_blip_score, compute_loaded_stats, compute_loaded_stats_with_timeouts,
+    diagnose_bufferbloat_directional, median_sorted, GatewayReport, LoadedLatencyStats,
+};
+use crate::constants::{parse_colo_info, USER_AGENT_BROWSER, VERSION, VPN_PREFIXES};
 use crate::servers::{ProviderKind, ServerSpec};
 
 #[derive(Debug, Clone, Copy)]
@@ -15,6 +19,7 @@ pub struct TestOptions {
     pub streams: Option<usize>,
     pub max_down_bytes: u64,
     pub max_up_bytes: u64,
+    pub bufferbloat_mode: bool,
 }
 
 impl Default for TestOptions {
@@ -24,6 +29,7 @@ impl Default for TestOptions {
             streams: None,
             max_down_bytes: 1_000_000_000,
             max_up_bytes: 500_000_000,
+            bufferbloat_mode: false,
         }
     }
 }
@@ -73,6 +79,8 @@ pub struct RunnerState {
     pub ip: String,
     pub colo_code: String,
     pub colo_display: String,
+    pub cf_colo_code: String,
+    pub cf_colo_display: String,
     pub edge_server: String,
     pub tls_version: String,
     pub iface_summary: String,
@@ -103,6 +111,8 @@ impl Default for RunnerState {
             ip: "...".to_string(),
             colo_code: "--".to_string(),
             colo_display: "Detecting...".to_string(),
+            cf_colo_code: "--".to_string(),
+            cf_colo_display: "Detecting...".to_string(),
             edge_server: "speed.cloudflare.com (Anycast)".to_string(),
             tls_version: "TLS 1.3".to_string(),
             iface_summary: "Detecting...".to_string(),
@@ -135,8 +145,13 @@ pub struct TestResult {
     pub loss_source: Option<String>,
     pub down_latency_ms: Option<f64>,
     pub up_latency_ms: Option<f64>,
+    pub down_latency_stats: Option<LoadedLatencyStats>,
+    pub up_latency_stats: Option<LoadedLatencyStats>,
+    pub gateway: Option<GatewayReport>,
     pub down_streams: Option<usize>,
     pub up_streams: Option<usize>,
+    pub server_id: String,
+    pub upload_server: Option<String>,
     pub timings: PhaseTimings,
 }
 
@@ -202,6 +217,15 @@ impl SpeedTestRunner {
             .build()
     }
 
+    fn build_upload_agent() -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(6))
+            .timeout_write(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(15))
+            .user_agent(USER_AGENT_BROWSER)
+            .build()
+    }
+
     fn apply_browser_headers(req: ureq::Request) -> ureq::Request {
         req.set("Accept", "*/*")
             .set("Accept-Language", "en-US,en;q=0.9")
@@ -230,6 +254,8 @@ impl SpeedTestRunner {
         };
         if let Some((code, disp)) = parse_cf_ray_colo(raw) {
             let mut st = self.state.lock().unwrap();
+            st.cf_colo_code = code.clone();
+            st.cf_colo_display = disp.clone();
             st.colo_code = code;
             st.colo_display = disp;
         }
@@ -293,10 +319,14 @@ impl SpeedTestRunner {
                     st.asn = asn_str;
                     st.location = location;
                     st.ip = ip;
-                    st.colo_code = colo_code;
-                    st.colo_display = colo_disp;
-                    st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
-                    st.tls_version = "TLS 1.3".to_string();
+                    st.cf_colo_code = colo_code.clone();
+                    st.cf_colo_display = colo_disp.clone();
+                    if st.edge_server.starts_with("speed.cloudflare.com") {
+                        st.colo_code = colo_code;
+                        st.colo_display = colo_disp;
+                        st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
+                        st.tls_version = "TLS 1.3".to_string();
+                    }
                     return;
                 }
             }
@@ -341,9 +371,13 @@ impl SpeedTestRunner {
                     st.asn = asn_str;
                     st.location = location;
                     st.ip = ip;
-                    st.colo_code = colo_code;
-                    st.colo_display = colo_disp;
-                    st.tls_version = "TLS 1.3".to_string();
+                    st.cf_colo_code = colo_code.clone();
+                    st.cf_colo_display = colo_disp.clone();
+                    if st.edge_server.starts_with("speed.cloudflare.com") {
+                        st.colo_code = colo_code;
+                        st.colo_display = colo_disp;
+                        st.tls_version = "TLS 1.3".to_string();
+                    }
                     return;
                 }
             }
@@ -368,6 +402,7 @@ impl SpeedTestRunner {
             streams: None,
             max_down_bytes: down_bytes,
             max_up_bytes: up_bytes,
+            bufferbloat_mode: false,
         };
         self.run_test_with_options(server, opts)
     }
@@ -389,8 +424,8 @@ impl SpeedTestRunner {
                         location: "Nuremberg, DE".to_string(),
                         provider: ProviderKind::StaticHttp,
                         host: "nbg1-speed.hetzner.com".to_string(),
-                        ping_url: "https://nbg1-speed.hetzner.com/100MB.bin".to_string(),
-                        down_url: "https://nbg1-speed.hetzner.com/100MB.bin".to_string(),
+                        ping_url: "https://nbg1-speed.hetzner.com/".to_string(),
+                        down_url: "https://nbg1-speed.hetzner.com/1GB.bin".to_string(),
                         up_url: "https://postman-echo.com/post".to_string(),
                     };
                     self.run_server_test(&fallback, opts)
@@ -418,35 +453,78 @@ impl SpeedTestRunner {
             };
             st.progress = 0.12;
             st.edge_server = server.edge_label();
+            st.tls_version = if server.down_url.starts_with("http://") {
+                "Plaintext".to_string()
+            } else if server.is_cloudflare() {
+                "TLS 1.3".to_string()
+            } else {
+                "TLS (rustls)".to_string()
+            };
             if !server.is_cloudflare() {
                 st.colo_code = server.country.clone();
                 st.colo_display = server.colo_label();
             }
         }
 
-        let ping_agent = Self::build_agent(2);
-        let do_ping_req = |ag: &ureq::Agent| -> Result<Option<String>, TestError> {
-            let req = match server.provider {
-                ProviderKind::Cloudflare => Self::apply_browser_headers(ag.get(&server.ping_url)),
-                ProviderKind::LibreSpeed => ag
-                    .get(&server.ping_url)
-                    .set("User-Agent", USER_AGENT_BROWSER),
-                ProviderKind::StaticHttp => ag
-                    .head(&server.ping_url)
-                    .set("User-Agent", USER_AGENT_BROWSER),
+        let do_ping_req = |ag: &ureq::Agent,
+                           req_timeout: Option<Duration>|
+         -> Result<(Option<String>, Option<f64>), TestError> {
+            let call_req = |use_head: bool| -> Result<ureq::Response, Box<ureq::Error>> {
+                let mut req = match server.provider {
+                    ProviderKind::Cloudflare => {
+                        Self::apply_browser_headers(ag.get(&server.ping_url))
+                    }
+                    ProviderKind::LibreSpeed => ag
+                        .get(&server.ping_url)
+                        .set("User-Agent", USER_AGENT_BROWSER),
+                    ProviderKind::StaticHttp if use_head => ag
+                        .head(&server.ping_url)
+                        .set("User-Agent", &format!("blip/{VERSION}")),
+                    ProviderKind::StaticHttp => ag
+                        .get(&server.ping_url)
+                        .set("User-Agent", &format!("blip/{VERSION}"))
+                        .set("Range", "bytes=0-0"),
+                };
+                if let Some(t) = req_timeout {
+                    req = req.timeout(t);
+                }
+                req.call().map_err(Box::new)
             };
-            let resp = req.call().map_err(|e| match e {
-                ureq::Error::Status(403, _) => TestError::Permission("HTTP 403".to_string()),
-                ureq::Error::Status(code, _) => TestError::Other(format!("HTTP {code}")),
-                other => TestError::Other(other.to_string()),
-            })?;
+            let resp = match call_req(false) {
+                Ok(r) => r,
+                Err(e)
+                    if server.provider == ProviderKind::StaticHttp
+                        && matches!(*e, ureq::Error::Status(405 | 416 | 501, _)) =>
+                {
+                    call_req(true).map_err(|e| match *e {
+                        ureq::Error::Status(403, _) => TestError::Permission("HTTP 403".to_string()),
+                        ureq::Error::Status(code, _) => TestError::Other(format!("HTTP {code}")),
+                        other => TestError::Other(other.to_string()),
+                    })?
+                }
+                Err(e) => match *e {
+                    ureq::Error::Status(403, _) => {
+                        return Err(TestError::Permission("HTTP 403".to_string()));
+                    }
+                    ureq::Error::Status(code, _) => {
+                        return Err(TestError::Other(format!("HTTP {code}")));
+                    }
+                    other => return Err(TestError::Other(other.to_string())),
+                },
+            };
             let cf_ray = resp.header("cf-ray").map(|s| s.to_string());
-            let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
-            Ok(cf_ray)
+            let server_timing_ms = resp
+                .header("server-timing")
+                .and_then(parse_server_timing_ms);
+            // Bound drain to 4 KB so Range-ignoring static mirrors never pull full files on ping.
+            let _ = std::io::copy(&mut resp.into_reader().take(4096), &mut std::io::sink());
+            Ok((cf_ray, server_timing_ms))
         };
 
-        // Warmup (still propagates HTTP 403 for Hetzner fallback)
-        if let Some(ray) = do_ping_req(&agent)? {
+        // Warmup on the SAME agent so probe 0 reuses the warm HTTP/1.1 keep-alive TLS socket
+        // (and still propagates HTTP 403 for Hetzner fallback).
+        let (warmup_ray, _) = do_ping_req(&agent, None)?;
+        if let Some(ray) = warmup_ray {
             if server.is_cloudflare() {
                 self.update_cf_ray_colo(Some(&ray));
             }
@@ -463,9 +541,13 @@ impl SpeedTestRunner {
                 return Err(TestError::Cancelled);
             }
             let t0 = Instant::now();
-            match do_ping_req(&ping_agent) {
-                Ok(_) => {
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match do_ping_req(&agent, Some(Duration::from_secs(2))) {
+                Ok((_, server_ms)) => {
+                    let raw_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let ms = match server_ms {
+                        Some(srv) if srv >= 0.0 && srv < raw_ms => (raw_ms - srv).max(0.1),
+                        _ => raw_ms,
+                    };
                     pings.push(ms);
                     if let Some((med, _min, _max, jit, loss)) =
                         compute_latency_stats(&pings, failed_probes)
@@ -504,8 +586,16 @@ impl SpeedTestRunner {
         };
         let ping_http_ms = ping_http_t0.elapsed().as_millis() as u64;
 
-        // Prefer OS `ping` ICMP packet loss (true wire-level loss), falling back to HTTP probe loss.
+        // Prefer OS `ping` ICMP packet loss (true wire-level loss), falling back to HTTP probe
+        // loss if `ping` is unavailable OR if ICMP is 100% blocked while HTTP probes succeeded.
         let icmp_t0 = Instant::now();
+        let icmp_count: u32 = if cfg!(target_os = "windows") {
+            if opts.bufferbloat_mode { 10 } else { 5 }
+        } else if opts.bufferbloat_mode {
+            25
+        } else {
+            20
+        };
         let (packet_loss_pct, loss_source) = if self.is_cancelled() {
             return Err(TestError::Cancelled);
         } else if let Some(host) = extract_ping_host(&server.host)
@@ -516,11 +606,11 @@ impl SpeedTestRunner {
                 st.status = "Measuring packet loss (ICMP)...".to_string();
                 st.progress = 0.28;
             }
-            if let Some(icmp_loss) = measure_icmp_loss(&host, 10) {
-                (icmp_loss, "icmp".to_string())
-            } else {
-                (http_loss_pct, "http".to_string())
+            let icmp_loss = measure_icmp_loss(&host, icmp_count, &self.cancel_flag);
+            if self.is_cancelled() {
+                return Err(TestError::Cancelled);
             }
+            resolve_packet_loss(icmp_loss, http_loss_pct)
         } else {
             (http_loss_pct, "http".to_string())
         };
@@ -535,18 +625,41 @@ impl SpeedTestRunner {
             st.progress = 0.30;
         }
 
+        // Gateway baseline ping (bufferbloat mode only; multi-ping median avoids Wi-Fi wakeup skew)
+        let gw_ip = if opts.bufferbloat_mode {
+            detect_default_gateway()
+        } else {
+            None
+        };
+        let gw_idle_ms = gw_ip
+            .as_deref()
+            .and_then(|ip| measure_gateway_idle_ms(ip, &self.cancel_flag));
+        if self.is_cancelled() {
+            return Err(TestError::Cancelled);
+        }
+
         // Download phase
         let duration_secs = opts.duration_secs.clamp(2, 60);
+        let probe_interval_ms = if opts.bufferbloat_mode { 100 } else { 200 };
         {
             let mut st = self.state.lock().unwrap();
             st.phase = TestPhase::Download;
-            st.status = format!("Testing download throughput ({duration_secs}s)...");
+            st.status = if opts.bufferbloat_mode {
+                format!("Bufferbloat download soak ({duration_secs}s)...")
+            } else {
+                format!("Testing download throughput ({duration_secs}s)...")
+            };
         }
 
         let down_t0 = Instant::now();
-        let down_probe = LoadedLatencyProbe::start(server, self.clone(), true);
+        let down_probe = LoadedLatencyProbe::start(server, self.clone(), true, probe_interval_ms);
+        let gw_down_probe = gw_ip
+            .as_deref()
+            .map(|ip| GatewayProbe::start(ip, self.clone()));
         let down_res = self.run_download_phase(server, opts);
-        let down_latency_ms = down_probe.stop_and_median();
+        let down_latency_stats = down_probe.stop_and_stats();
+        let gw_down_ms = gw_down_probe.and_then(|p| p.stop_and_median());
+        let down_latency_ms = down_latency_stats.as_ref().map(|s| s.median_ms);
         let down_ms = down_t0.elapsed().as_millis() as u64;
         let (down_mbps, actual_down_mb, down_streams) = down_res?;
         if let Some(ms) = down_latency_ms {
@@ -561,19 +674,82 @@ impl SpeedTestRunner {
         {
             let mut st = self.state.lock().unwrap();
             st.phase = TestPhase::Upload;
-            st.status = format!("Testing upload throughput ({duration_secs}s)...");
+            st.status = if opts.bufferbloat_mode {
+                format!("Bufferbloat upload soak ({duration_secs}s)...")
+            } else {
+                format!("Testing upload throughput ({duration_secs}s)...")
+            };
         }
 
         let up_t0 = Instant::now();
-        let up_probe = LoadedLatencyProbe::start(server, self.clone(), false);
-        let up_res = self.run_upload_phase(server, opts);
-        let up_latency_ms = up_probe.stop_and_median();
+        let up_probe = LoadedLatencyProbe::start(server, self.clone(), false, probe_interval_ms);
+        let gw_up_probe = gw_ip
+            .as_deref()
+            .map(|ip| GatewayProbe::start(ip, self.clone()));
+        let mut effective_up_url = server.up_url.clone();
+        let up_res = match self.run_upload_phase(server, opts) {
+            Ok(ok) => Ok(ok),
+            Err(TestError::Cancelled) => Err(TestError::Cancelled),
+            Err(e)
+                if server.provider == ProviderKind::StaticHttp
+                    && server.up_url.contains("speed.cloudflare.com")
+                    && (matches!(e, TestError::Permission(_)) || e.to_string().contains("403")) =>
+            {
+                let mut fb_srv = server.clone();
+                fb_srv.up_url = "https://postman-echo.com/post".to_string();
+                effective_up_url = fb_srv.up_url.clone();
+                self.run_upload_phase(&fb_srv, opts)
+            }
+            Err(e) => Err(e),
+        };
+        let up_latency_stats = up_probe.stop_and_stats();
+        let gw_up_ms = gw_up_probe.and_then(|p| p.stop_and_median());
+        let up_latency_ms = up_latency_stats.as_ref().map(|s| s.median_ms);
         let up_ms = up_t0.elapsed().as_millis() as u64;
         let (up_mbps, actual_up_mb, up_streams) = up_res?;
         if let Some(ms) = up_latency_ms {
             let mut st = self.state.lock().unwrap();
             st.up_latency_val = format!("{ms:.1}");
         }
+
+        let gateway = if let Some(ip) = gw_ip {
+            let is_wifi = self
+                .state
+                .lock()
+                .unwrap()
+                .iface_type
+                .eq_ignore_ascii_case("wi-fi");
+            let score = compute_blip_score(
+                ping_ms,
+                down_latency_ms,
+                up_latency_ms,
+                down_latency_stats.as_ref().map(|s| s.p95_ms),
+                up_latency_stats.as_ref().map(|s| s.p95_ms),
+            );
+            let diagnosis = diagnose_bufferbloat_directional(
+                gw_idle_ms,
+                gw_down_ms,
+                gw_up_ms,
+                score.as_ref().and_then(|b| b.down_bloat_ms),
+                score.as_ref().and_then(|b| b.up_bloat_ms),
+                is_wifi,
+            );
+            Some(GatewayReport {
+                ip,
+                idle_ms: gw_idle_ms.map(|v| (v * 10.0).round() / 10.0),
+                down_ms: gw_down_ms.map(|v| (v * 10.0).round() / 10.0),
+                up_ms: gw_up_ms.map(|v| (v * 10.0).round() / 10.0),
+                diagnosis,
+            })
+        } else {
+            None
+        };
+
+        let upload_server = {
+            let dh = extract_ping_host(&server.down_url);
+            let uh = extract_ping_host(&effective_up_url);
+            if dh != uh { uh } else { None }
+        };
 
         Ok(TestResult {
             ping_ms,
@@ -588,8 +764,13 @@ impl SpeedTestRunner {
             loss_source: Some(loss_source),
             down_latency_ms,
             up_latency_ms,
+            down_latency_stats,
+            up_latency_stats,
+            gateway,
             down_streams: Some(down_streams),
             up_streams: Some(up_streams),
+            server_id: server.id.clone(),
+            upload_server,
             timings: PhaseTimings {
                 ping_http_ms,
                 icmp_ms,
@@ -614,7 +795,7 @@ impl SpeedTestRunner {
         let active_workers = Arc::new(AtomicUsize::new(0));
         let first_err: Arc<Mutex<Option<TestError>>> = Arc::new(Mutex::new(None));
 
-        let spawn_worker = |handles: &mut Vec<std::thread::JoinHandle<()>>, worker_idx: usize| {
+        let spawn_worker = |handles: &mut Vec<std::thread::JoinHandle<()>>| {
             let runner = self.clone();
             let srv = server.clone();
             let total = total_bytes.clone();
@@ -626,8 +807,6 @@ impl SpeedTestRunner {
             handles.push(std::thread::spawn(move || {
                 let ag = SpeedTestRunner::build_agent(6);
                 let mut buf = vec![0u8; 262_144];
-                let mut use_range = srv.provider == ProviderKind::StaticHttp;
-                let mut range_offset: u64 = (worker_idx as u64) * 25_000_000;
 
                 while !stop.load(Ordering::Relaxed) && !runner.is_cancelled() {
                     let cur = total.load(Ordering::Relaxed);
@@ -643,28 +822,17 @@ impl SpeedTestRunner {
                             ag.get(&format!("{}{}ckSize=50", srv.down_url, sep))
                                 .set("User-Agent", USER_AGENT_BROWSER)
                         }
-                        ProviderKind::StaticHttp => {
-                            let mut r = ag
-                                .get(&srv.down_url)
-                                .set("User-Agent", USER_AGENT_BROWSER);
-                            if use_range {
-                                let end = range_offset + 25_000_000 - 1;
-                                r = r.set("Range", &format!("bytes={range_offset}-{end}"));
-                            }
-                            r
-                        }
+                        // Plain streaming GET avoids both HTTP 416 range overflows on high stream
+                        // counts / smaller files and HTTP 429 limit_req bursts from small slices.
+                        ProviderKind::StaticHttp => ag
+                            .get(&srv.down_url)
+                            .set("User-Agent", &format!("blip/{VERSION}")),
                     };
 
                     match req.call() {
                         Ok(resp) => {
                             if srv.is_cloudflare() {
                                 runner.update_cf_ray_colo(resp.header("cf-ray"));
-                            }
-                            if use_range && resp.status() == 200 {
-                                // Server ignored Range and returned full resource; avoid looping Range headers.
-                                use_range = false;
-                            } else if use_range {
-                                range_offset = (range_offset + 25_000_000) % 100_000_000;
                             }
                             let mut reader = resp.into_reader();
                             loop {
@@ -715,8 +883,8 @@ impl SpeedTestRunner {
         };
 
         let mut handles = Vec::new();
-        for idx in 0..initial_streams {
-            spawn_worker(&mut handles, idx);
+        for _ in 0..initial_streams {
+            spawn_worker(&mut handles);
         }
 
         // Wait briefly for first payload byte (up to 15s) so handshake isn't counted.
@@ -738,10 +906,19 @@ impl SpeedTestRunner {
         }
 
         let phase_t0 = Instant::now();
+        let start_bytes = total_bytes.load(Ordering::Relaxed);
         let mut last_tick = phase_t0;
-        let mut last_bytes: u64 = 0;
+        let mut last_bytes: u64 = start_bytes;
         let mut slices: Vec<(f64, f64)> = Vec::new();
-        let mut scaled = opts.streams.is_some();
+        let mut warmup_secs: f64 = 1.2;
+        let mut scale_stage: u8 = if opts.streams.is_some() { 2 } else { 0 };
+        // Static HTTP file mirrors (e.g. Hetzner nginx) often enforce per-IP connection/request
+        // bursts; cap auto-scaled download streams at 4 (2 + 2) unless user passed --streams.
+        let auto_max_streams: usize = if server.provider == ProviderKind::StaticHttp {
+            4
+        } else {
+            8
+        };
 
         loop {
             if self.is_cancelled() {
@@ -765,7 +942,13 @@ impl SpeedTestRunner {
             slices.push((elapsed_secs, inst_mbps));
             self.push_live_sample(false, inst_mbps);
 
-            let live_mbps = compute_steady_state_mbps(&slices, cur_bytes, elapsed_secs);
+            let active_so_far = cur_bytes.saturating_sub(start_bytes);
+            let live_mbps = compute_steady_state_mbps_with_warmup(
+                &slices,
+                if active_so_far > 0 { active_so_far } else { cur_bytes },
+                elapsed_secs,
+                warmup_secs,
+            );
             let frac = (elapsed_secs / duration.as_secs_f64()).min(1.0);
             {
                 let mut st = self.state.lock().unwrap();
@@ -773,12 +956,23 @@ impl SpeedTestRunner {
                 st.progress = 0.30 + frac * 0.35;
             }
 
-            if !scaled && elapsed_secs >= 0.6 {
-                scaled = true;
-                let target = adaptive_target_streams(live_mbps);
+            if scale_stage == 0 && elapsed_secs >= 0.6 {
+                scale_stage = 1;
+                let target = adaptive_target_streams(live_mbps).min(auto_max_streams);
                 if target > handles.len() {
-                    for idx in handles.len()..target {
-                        spawn_worker(&mut handles, idx);
+                    for _ in handles.len()..target {
+                        spawn_worker(&mut handles);
+                    }
+                }
+            } else if scale_stage == 1 && elapsed_secs >= 1.6 {
+                scale_stage = 2;
+                if duration >= Duration::from_secs(6) {
+                    let target = adaptive_target_streams(live_mbps).min(auto_max_streams);
+                    if target > handles.len() {
+                        for _ in handles.len()..target {
+                            spawn_worker(&mut handles);
+                        }
+                        warmup_secs = 2.2;
                     }
                 }
             }
@@ -790,6 +984,12 @@ impl SpeedTestRunner {
                 break;
             }
         }
+
+        // Snapshot elapsed time and transferred bytes BEFORE stop_flag + grace wait so dead
+        // teardown time never depresses fallback throughput.
+        let active_secs = phase_t0.elapsed().as_secs_f64().max(0.001);
+        let pre_stop_bytes = total_bytes.load(Ordering::Relaxed);
+        let active_bytes = pre_stop_bytes.saturating_sub(start_bytes);
 
         stop_flag.store(true, Ordering::Relaxed);
         let used_streams = handles.len();
@@ -809,8 +1009,12 @@ impl SpeedTestRunner {
             return Err(err);
         }
 
-        let total_secs = phase_t0.elapsed().as_secs_f64().max(0.001);
-        let down_mbps = compute_steady_state_mbps(&slices, final_bytes, total_secs);
+        let down_mbps = compute_steady_state_mbps_with_warmup(
+            &slices,
+            if active_bytes > 0 { active_bytes } else { pre_stop_bytes },
+            active_secs,
+            warmup_secs,
+        );
         let actual_down_mb = final_bytes as f64 / 1_000_000.0;
         Ok((down_mbps, actual_down_mb, used_streams))
     }
@@ -834,16 +1038,22 @@ impl SpeedTestRunner {
         };
 
         let total_bytes = Arc::new(AtomicU64::new(0));
+        let acked_bytes = Arc::new(AtomicU64::new(0));
+        let initial_chunk: u64 = if is_postman { 65_536 } else { 512_000 };
+        let min_chunk: u64 = if is_postman { 65_536 } else { 262_144 };
+        let shared_chunk_bytes = Arc::new(AtomicU64::new(initial_chunk));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let first_byte = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let first_err: Arc<Mutex<Option<TestError>>> = Arc::new(Mutex::new(None));
-        let fill_buf = Arc::new(vec![b'0'; 262_144]);
+        let fill_buf = Arc::new(generate_incompressible_buf(262_144));
 
-        let spawn_worker = |handles: &mut Vec<std::thread::JoinHandle<()>>, chunk_bytes: u64| {
+        let spawn_worker = |handles: &mut Vec<std::thread::JoinHandle<()>>| {
             let runner = self.clone();
             let srv = server.clone();
             let total = total_bytes.clone();
+            let acked = acked_bytes.clone();
+            let chunk_cfg = shared_chunk_bytes.clone();
             let stop = stop_flag.clone();
             let fb = first_byte.clone();
             let active = active_workers.clone();
@@ -851,13 +1061,14 @@ impl SpeedTestRunner {
             let fbuf = fill_buf.clone();
             active.fetch_add(1, Ordering::Relaxed);
             handles.push(std::thread::spawn(move || {
-                let ag = SpeedTestRunner::build_agent(6);
+                let ag = SpeedTestRunner::build_upload_agent();
                 while !stop.load(Ordering::Relaxed) && !runner.is_cancelled() {
                     let cur = total.load(Ordering::Relaxed);
                     if cur >= max_bytes {
                         break;
                     }
-                    let this_chunk = chunk_bytes.min(max_bytes - cur);
+                    let target_chunk = chunk_cfg.load(Ordering::Relaxed).max(min_chunk);
+                    let this_chunk = target_chunk.min(max_bytes - cur);
                     if this_chunk == 0 {
                         break;
                     }
@@ -869,13 +1080,13 @@ impl SpeedTestRunner {
                         fb.clone(),
                         fbuf.clone(),
                     );
-                    let mut req = match srv.provider {
-                        ProviderKind::Cloudflare => {
-                            SpeedTestRunner::apply_browser_headers(ag.post(&srv.up_url))
-                        }
-                        _ => ag
-                            .post(&srv.up_url)
-                            .set("User-Agent", USER_AGENT_BROWSER),
+                    let mut req = if srv.provider == ProviderKind::Cloudflare
+                        || srv.up_url.contains("speed.cloudflare.com")
+                    {
+                        SpeedTestRunner::apply_browser_headers(ag.post(&srv.up_url))
+                    } else {
+                        ag.post(&srv.up_url)
+                            .set("User-Agent", USER_AGENT_BROWSER)
                     };
                     req = req
                         .set("Content-Type", "application/octet-stream")
@@ -887,6 +1098,7 @@ impl SpeedTestRunner {
                                 runner.update_cf_ray_colo(resp.header("cf-ray"));
                             }
                             let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
+                            acked.fetch_add(this_chunk, Ordering::Relaxed);
                         }
                         Err(e) => {
                             if total.load(Ordering::Relaxed) == 0 && !stop.load(Ordering::Relaxed) {
@@ -903,10 +1115,9 @@ impl SpeedTestRunner {
             }));
         };
 
-        let init_chunk = 2_000_000;
         let mut handles = Vec::new();
         for _ in 0..initial_streams {
-            spawn_worker(&mut handles, init_chunk);
+            spawn_worker(&mut handles);
         }
 
         let wait_t0 = Instant::now();
@@ -927,10 +1138,14 @@ impl SpeedTestRunner {
         }
 
         let phase_t0 = Instant::now();
+        let start_bytes = total_bytes.load(Ordering::Relaxed);
         let mut last_tick = phase_t0;
-        let mut last_bytes: u64 = 0;
+        let mut last_bytes: u64 = start_bytes;
+        let mut scale_base: Option<(f64, u64)> = None;
+        let mut warmup_target_secs: f64 = 1.2;
         let mut warmup_mark: Option<(f64, u64)> = None;
-        let mut scaled = opts.streams.is_some() || is_postman;
+        let fixed_streams = opts.streams.is_some() || is_postman;
+        let mut scale_stage: u8 = 0;
 
         loop {
             if self.is_cancelled() {
@@ -953,7 +1168,10 @@ impl SpeedTestRunner {
 
             self.push_live_sample(true, inst_mbps);
 
-            if warmup_mark.is_none() && elapsed_secs >= 1.2 {
+            if scale_base.is_none() && elapsed_secs >= 0.2 {
+                scale_base = Some((elapsed_secs, cur_bytes));
+            }
+            if warmup_mark.is_none() && elapsed_secs >= warmup_target_secs {
                 warmup_mark = Some((elapsed_secs, cur_bytes));
             }
             let live_mbps = match warmup_mark {
@@ -962,7 +1180,11 @@ impl SpeedTestRunner {
                     let s_secs = (elapsed_secs - wt).max(0.001);
                     (s_bytes as f64 * 8.0) / (s_secs * 1_000_000.0)
                 }
-                _ => (cur_bytes as f64 * 8.0) / (elapsed_secs.max(0.001) * 1_000_000.0),
+                _ => {
+                    let active_so_far = cur_bytes.saturating_sub(start_bytes);
+                    let used = if active_so_far > 0 { active_so_far } else { cur_bytes };
+                    (used as f64 * 8.0) / (elapsed_secs.max(0.001) * 1_000_000.0)
+                }
             };
             let frac = (elapsed_secs / duration.as_secs_f64()).min(1.0);
             {
@@ -971,17 +1193,49 @@ impl SpeedTestRunner {
                 st.progress = 0.65 + frac * 0.33;
             }
 
-            if !scaled && elapsed_secs >= 0.6 {
-                scaled = true;
-                let target = adaptive_target_streams(live_mbps);
-                let extra_chunk = if live_mbps >= 100.0 {
-                    4_000_000
-                } else {
-                    2_000_000
+            // Evaluate wire drain rate after initial 0.2s SO_SNDBUF burst so slow links don't over-scale.
+            if scale_stage == 0 && elapsed_secs >= 0.7 {
+                scale_stage = 1;
+                let drain_mbps = match scale_base {
+                    Some((st, sb)) if elapsed_secs > st + 0.1 => {
+                        let d_bytes = cur_bytes.saturating_sub(sb);
+                        (d_bytes as f64 * 8.0) / ((elapsed_secs - st) * 1_000_000.0)
+                    }
+                    _ => live_mbps,
                 };
-                if target > handles.len() {
-                    for _ in handles.len()..target {
-                        spawn_worker(&mut handles, extra_chunk);
+                shared_chunk_bytes.store(
+                    adaptive_upload_chunk_bytes(drain_mbps, is_postman),
+                    Ordering::Relaxed,
+                );
+                if !fixed_streams {
+                    let target = adaptive_target_streams(drain_mbps);
+                    if target > handles.len() {
+                        for _ in handles.len()..target {
+                            spawn_worker(&mut handles);
+                        }
+                        // Allow newly spawned streams to connect & fill SO_SNDBUF before warmup_mark
+                        // so S(t_end) - S(t_warmup) cancels out cleanly.
+                        warmup_target_secs = (elapsed_secs + 0.8)
+                            .min(duration.as_secs_f64() * 0.45)
+                            .max(1.2);
+                    }
+                }
+            } else if scale_stage == 1 && elapsed_secs >= 1.8 {
+                scale_stage = 2;
+                shared_chunk_bytes.store(
+                    adaptive_upload_chunk_bytes(live_mbps, is_postman),
+                    Ordering::Relaxed,
+                );
+                if !fixed_streams && duration >= Duration::from_secs(6) {
+                    let target = adaptive_target_streams(live_mbps);
+                    if target > handles.len() {
+                        for _ in handles.len()..target {
+                            spawn_worker(&mut handles);
+                        }
+                        warmup_mark = None;
+                        warmup_target_secs = (elapsed_secs + 0.7)
+                            .min(duration.as_secs_f64() * 0.45)
+                            .max(1.2);
                     }
                 }
             }
@@ -993,6 +1247,11 @@ impl SpeedTestRunner {
                 break;
             }
         }
+
+        // Snapshot active duration and bytes BEFORE stop_flag + 350ms grace wait!
+        let active_secs = phase_t0.elapsed().as_secs_f64().max(0.001);
+        let active_bytes = total_bytes.load(Ordering::Relaxed);
+        let active_acked = acked_bytes.load(Ordering::Relaxed);
 
         stop_flag.store(true, Ordering::Relaxed);
         {
@@ -1016,14 +1275,18 @@ impl SpeedTestRunner {
             return Err(err);
         }
 
-        let total_secs = phase_t0.elapsed().as_secs_f64().max(0.001);
         let up_mbps = match warmup_mark {
-            Some((wt, wb)) if total_secs - wt >= 1.5 && final_bytes > wb => {
-                let s_bytes = final_bytes - wb;
-                let s_secs = (total_secs - wt).max(0.001);
+            Some((wt, wb)) if active_secs - wt >= 1.5 && active_bytes > wb => {
+                let s_bytes = active_bytes - wb;
+                let s_secs = (active_secs - wt).max(0.001);
                 (s_bytes as f64 * 8.0) / (s_secs * 1_000_000.0)
             }
-            _ => (final_bytes as f64 * 8.0) / (total_secs * 1_000_000.0),
+            _ if active_acked > 0 => (active_acked as f64 * 8.0) / (active_secs * 1_000_000.0),
+            _ => {
+                let delta = active_bytes.saturating_sub(start_bytes);
+                let used = if delta > 0 { delta } else { active_bytes };
+                (used as f64 * 8.0) / (active_secs * 1_000_000.0)
+            }
         };
         let actual_up_mb = final_bytes as f64 / 1_000_000.0;
         Ok((up_mbps, actual_up_mb, used_streams))
@@ -1061,24 +1324,109 @@ pub fn adaptive_target_streams(mbps: f64) -> usize {
     }
 }
 
+/// Choose adaptive HTTP POST chunk size (bytes) based on observed upload throughput
+/// so slow links stay responsive without read-timeouts and gigabit links avoid RTT stalls.
+pub fn adaptive_upload_chunk_bytes(mbps: f64, is_postman: bool) -> u64 {
+    if is_postman {
+        return 65_536;
+    }
+    if mbps >= 600.0 {
+        16_000_000
+    } else if mbps >= 200.0 {
+        8_000_000
+    } else if mbps >= 50.0 {
+        4_000_000
+    } else if mbps >= 10.0 {
+        1_000_000
+    } else {
+        512_000
+    }
+}
+
+/// Fill a buffer with deterministic pseudo-random incompressible bytes (xorshift64)
+/// so plain-HTTP proxies or compressed VPN tunnels cannot inflate upload speeds.
+pub fn generate_incompressible_buf(len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut i = 0;
+    while i < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bytes = state.to_le_bytes();
+        let take = (len - i).min(8);
+        out[i..i + take].copy_from_slice(&bytes[..take]);
+        i += take;
+    }
+    out
+}
+
+/// Parse Cloudflare `Server-Timing` header (e.g. `cfRequestDuration;dur=1.42`)
+/// and return the edge processing time in milliseconds.
+pub fn parse_server_timing_ms(header: &str) -> Option<f64> {
+    for entry in header.split(',') {
+        let mut parts = entry.split(';').map(str::trim);
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("cfRequestDuration") {
+            continue;
+        }
+        for param in parts {
+            let Some((k, v)) = param.split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case("dur") {
+                let cleaned = v.trim().trim_matches('"');
+                if let Ok(ms) = cleaned.parse::<f64>() {
+                    if ms.is_finite() && ms >= 0.0 {
+                        return Some(ms);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Combine ICMP packet loss with HTTP probe fallback.
+/// If ICMP returns 100% loss while HTTP probes reached the host (`http_loss_pct < 100%`),
+/// ICMP Echo is firewalled/blocked by policy, so fall back to HTTP probe loss.
+pub fn resolve_packet_loss(icmp_loss: Option<f64>, http_loss_pct: f64) -> (f64, String) {
+    match icmp_loss {
+        Some(loss) if !(loss >= 99.9 && http_loss_pct < 100.0) => (loss, "icmp".to_string()),
+        _ => (http_loss_pct, "http".to_string()),
+    }
+}
+
 /// Compute sustained steady-state Mbps from 100ms `(elapsed_secs, mbps)` slices.
-/// Excludes the initial 1.2s TCP slow-start warmup when >= 1.5s of steady-state
-/// slices exist, then applies a 10% trimmed mean (dropping top/bottom 10%).
-/// Falls back to raw `total_bytes / total_secs` for short or ultra-slow runs.
+/// Excludes the initial `1.2s` TCP slow-start warmup when >= 5 steady-state slices
+/// exist, then applies a 10% trimmed mean (dropping top/bottom 10%).
+/// Falls back gracefully for short or ultra-slow runs while still excluding ramp-up.
+#[allow(dead_code)]
 pub fn compute_steady_state_mbps(
     slices: &[(f64, f64)],
     total_bytes: u64,
     total_secs: f64,
+) -> f64 {
+    compute_steady_state_mbps_with_warmup(slices, total_bytes, total_secs, 1.2)
+}
+
+pub fn compute_steady_state_mbps_with_warmup(
+    slices: &[(f64, f64)],
+    total_bytes: u64,
+    total_secs: f64,
+    warmup_secs: f64,
 ) -> f64 {
     if total_bytes == 0 || total_secs <= 0.0 {
         return 0.0;
     }
     let steady: Vec<f64> = slices
         .iter()
-        .filter(|&&(t, m)| t >= 1.2 && m.is_finite() && m >= 0.0)
+        .filter(|&&(t, m)| t >= warmup_secs && m.is_finite() && m >= 0.0)
         .map(|&(_, m)| m)
         .collect();
-    let mut vals = if steady.len() >= 15 {
+    let mut vals = if steady.len() >= 5 {
         steady
     } else {
         let all_valid: Vec<f64> = slices
@@ -1087,7 +1435,8 @@ pub fn compute_steady_state_mbps(
             .map(|&(_, m)| m)
             .collect();
         if all_valid.len() >= 6 {
-            all_valid
+            let skip = (all_valid.len() * 3) / 10;
+            all_valid[skip..].to_vec()
         } else {
             return (total_bytes as f64 * 8.0) / (total_secs.max(0.001) * 1_000_000.0);
         }
@@ -1243,21 +1592,35 @@ pub fn detect_local_interface() -> (String, String, String, String) {
 
     if cfg!(target_os = "linux") {
         if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
+            let mut best_default: Option<(u32, String)> = None;
+            let mut best_phys: Option<(u32, String)> = None;
             for line in content.lines().skip(1) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 4 && parts[1] == "00000000" {
                     if let Ok(flags) = u32::from_str_radix(parts[3], 16) {
                         if flags & 2 != 0 {
                             let cand = parts[0];
-                            if default_iface.is_empty() {
-                                default_iface = cand.to_string();
+                            let metric = parts
+                                .get(6)
+                                .and_then(|m| m.parse::<u32>().ok())
+                                .unwrap_or(u32::MAX);
+                            if best_default.as_ref().is_none_or(|(m, _)| metric < *m) {
+                                best_default = Some((metric, cand.to_string()));
                             }
-                            if !is_vpn_iface(cand) && physical_fallback.is_empty() {
-                                physical_fallback = cand.to_string();
+                            if !is_vpn_iface(cand)
+                                && best_phys.as_ref().is_none_or(|(m, _)| metric < *m)
+                            {
+                                best_phys = Some((metric, cand.to_string()));
                             }
                         }
                     }
                 }
+            }
+            if let Some((_, iface)) = best_default {
+                default_iface = iface;
+            }
+            if let Some((_, iface)) = best_phys {
+                physical_fallback = iface;
             }
         }
         if default_iface.is_empty() {
@@ -1477,7 +1840,7 @@ pub fn compute_latency_stats(samples: &[f64], failed: usize) -> Option<(f64, f64
     };
     let mut sorted = samples.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median = sorted[sorted.len() / 2];
+    let median = median_sorted(&sorted);
     let min = sorted[0];
     let max = sorted[sorted.len() - 1];
     Some((median, min, max, jitter, loss_pct))
@@ -1514,11 +1877,12 @@ pub fn extract_ping_host(host_or_url: &str) -> Option<String> {
     Some(host.to_string())
 }
 
-/// Parse packet loss percentage from standard macOS, Linux, FreeBSD, or Windows `ping` output.
+/// Parse packet loss percentage from standard macOS, Linux, FreeBSD, or Windows `ping` output
+/// (including non-English Windows locales such as German, French, Spanish, Japanese, Chinese).
 pub fn parse_icmp_packet_loss(output: &str) -> Option<f64> {
     for line in output.lines() {
         let low = line.to_lowercase();
-        // Unix (macOS / Linux / FreeBSD): "... 10.0% packet loss" or "... 0% packet loss"
+        // Unix (macOS / Linux / FreeBSD, run under LC_ALL=C): "... 10.0% packet loss"
         if let Some(idx) = low.find("% packet loss") {
             let prefix = &low[..idx];
             let token = prefix
@@ -1531,7 +1895,34 @@ pub fn parse_icmp_packet_loss(output: &str) -> Option<f64> {
                 }
             }
         }
-        // Windows: "Packets: Sent = 10, Received = 9, Lost = 1 (10% loss),"
+        // Windows (all locales):
+        //   EN: "Packets: Sent = 10, Received = 9, Lost = 1 (10% loss),"
+        //   DE: "Pakete: Gesendet = 10, Empfangen = 9, Verloren = 1 (10% Verlust),"
+        //   FR: "Paquets : envoyés = 10, reçus = 9, perdus = 1 (perte 10%),"
+        //   JA: "パケット数: 送信 = 10、受信 = 9、損失 = 1 (10% の損失)、"
+        //   ZH: "数据包: 已发送 = 10，已接收 = 9，丢失 = 1 (10% 丢失)，"
+        if line.matches('=').count() >= 3 {
+            if let Some(open) = line.rfind('(') {
+                if let Some(close_rel) = line[open + 1..].find(')') {
+                    let inside = &line[open + 1..open + 1 + close_rel];
+                    if let Some(pct_idx) = inside.find('%') {
+                        let before = inside[..pct_idx].trim_end();
+                        let num_start = before
+                            .char_indices()
+                            .rev()
+                            .find(|&(_, c)| !(c.is_ascii_digit() || c == '.'))
+                            .map(|(i, c)| i + c.len_utf8())
+                            .unwrap_or(0);
+                        if let Ok(val) = before[num_start..].parse::<f64>() {
+                            if val.is_finite() && (0.0..=100.0).contains(&val) {
+                                return Some(val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // English Windows fallback if only a partial snippet is passed without `Sent = ...`
         if let Some(idx) = low.find("% loss)") {
             let prefix = &low[..idx];
             let token = prefix
@@ -1548,88 +1939,416 @@ pub fn parse_icmp_packet_loss(output: &str) -> Option<f64> {
     None
 }
 
-fn measure_icmp_loss(host: &str, count: u32) -> Option<f64> {
+fn run_command_cancellable(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+    stop: Option<&AtomicBool>,
+) -> Option<(String, String)> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    loop {
+        if cancel.load(Ordering::Relaxed)
+            || stop.is_some_and(|s| s.load(Ordering::Relaxed))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().ok()?;
+                return Some((
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn measure_icmp_loss(host: &str, count: u32, cancel: &AtomicBool) -> Option<f64> {
     let count_str = count.to_string();
-    let out = if cfg!(target_os = "windows") {
-        Command::new("ping")
-            .args(["-n", &count_str, "-w", "1000", host])
-            .output()
-            .ok()?
+    let mut cmd = Command::new("ping");
+    if cfg!(target_os = "windows") {
+        cmd.args(["-n", &count_str, "-w", "1000", host]);
     } else {
         let wait_val = if cfg!(target_os = "macos") || cfg!(target_os = "freebsd") {
             "1000"
         } else {
             "1"
         };
-        Command::new("ping")
-            .args(["-n", "-c", &count_str, "-i", "0.2", "-W", wait_val, host])
-            .output()
-            .ok()?
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+        cmd.env("LC_ALL", "C")
+            .args(["-n", "-c", &count_str, "-i", "0.2", "-W", wait_val, host]);
+    }
+    let (stdout, stderr) = run_command_cancellable(&mut cmd, cancel, None)?;
     parse_icmp_packet_loss(&stdout).or_else(|| parse_icmp_packet_loss(&stderr))
 }
 
 struct LoadedLatencyProbe {
     stop_flag: Arc<AtomicBool>,
     done_flag: Arc<AtomicBool>,
-    samples: Arc<Mutex<Vec<f64>>>,
+    samples: Arc<Mutex<Vec<(f64, f64)>>>,
+    timeout_count: Arc<AtomicUsize>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LoadedLatencyProbe {
-    fn start(server: &ServerSpec, runner: SpeedTestRunner, is_download: bool) -> Self {
+    fn start(
+        server: &ServerSpec,
+        runner: SpeedTestRunner,
+        is_download: bool,
+        interval_ms: u64,
+    ) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let timeout_count = Arc::new(AtomicUsize::new(0));
+        let stop_bg = stop_flag.clone();
+        let done_bg = done_flag.clone();
+        let samples_bg = samples.clone();
+        let timeouts_bg = timeout_count.clone();
+        let ping_url = server.ping_url.clone();
+        let provider = server.provider;
+        let handle = std::thread::spawn(move || {
+            // Use 5s timeout so severe Grade-F bufferbloat spikes (2–4.5s) are measured
+            // instead of silently dropped by a short timeout.
+            let ag = SpeedTestRunner::build_agent(5);
+            let call_probe = |use_head: bool| -> Result<ureq::Response, Box<ureq::Error>> {
+                match provider {
+                    ProviderKind::Cloudflare => {
+                        SpeedTestRunner::apply_browser_headers(ag.get(&ping_url)).call()
+                    }
+                    ProviderKind::LibreSpeed => ag
+                        .get(&ping_url)
+                        .set("User-Agent", USER_AGENT_BROWSER)
+                        .call(),
+                    ProviderKind::StaticHttp if use_head => ag
+                        .head(&ping_url)
+                        .set("User-Agent", &format!("blip/{VERSION}"))
+                        .call(),
+                    ProviderKind::StaticHttp => ag
+                        .get(&ping_url)
+                        .set("User-Agent", &format!("blip/{VERSION}"))
+                        .set("Range", "bytes=0-0")
+                        .call(),
+                }
+                .map_err(Box::new)
+            };
+            let mut static_use_head = false;
+            // Warm up keep-alive TLS/TCP connection once so handshake doesn't skew loaded latency.
+            let warmed = match call_probe(false) {
+                Ok(resp) => {
+                    let _ = std::io::copy(&mut resp.into_reader().take(4096), &mut std::io::sink());
+                    true
+                }
+                Err(e)
+                    if provider == ProviderKind::StaticHttp
+                        && matches!(*e, ureq::Error::Status(405 | 416 | 501, _)) =>
+                {
+                    static_use_head = true;
+                    match call_probe(true) {
+                        Ok(resp) => {
+                            let _ = std::io::copy(
+                                &mut resp.into_reader().take(4096),
+                                &mut std::io::sink(),
+                            );
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                }
+                Err(_) => false,
+            };
+
+            let start_t0 = Instant::now();
+            while !stop_bg.load(Ordering::Relaxed) && !runner.is_cancelled() {
+                let t0 = Instant::now();
+                match call_probe(static_use_head) {
+                    Ok(resp) => {
+                        let server_ms = resp
+                            .header("server-timing")
+                            .and_then(parse_server_timing_ms);
+                        let _ = std::io::copy(&mut resp.into_reader().take(4096), &mut std::io::sink());
+                        let raw_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let ms = match server_ms {
+                            Some(srv) if srv >= 0.0 && srv < raw_ms => (raw_ms - srv).max(0.1),
+                            _ => raw_ms,
+                        };
+                        let elapsed = start_t0.elapsed().as_secs_f64();
+                        let med = {
+                            let mut guard = samples_bg.lock().unwrap();
+                            guard.push((elapsed, ms));
+                            compute_loaded_stats(&guard, 1.2)
+                                .map(|s| s.median_ms)
+                                .unwrap_or(ms)
+                        };
+                        let mut st = runner.state.lock().unwrap();
+                        if is_download {
+                            st.down_latency_val = format!("{med:.1}");
+                        } else {
+                            st.up_latency_val = format!("{med:.1}");
+                        }
+                    }
+                    Err(_) => {
+                        // Record genuine timeouts (>= 4.5s) rather than silently erasing extreme bloat.
+                        let probe_dur = t0.elapsed();
+                        if warmed
+                            && probe_dur >= Duration::from_millis(4500)
+                            && !stop_bg.load(Ordering::Relaxed)
+                            && !runner.is_cancelled()
+                        {
+                            timeouts_bg.fetch_add(1, Ordering::Relaxed);
+                            let ms = probe_dur.as_secs_f64() * 1000.0;
+                            let elapsed = start_t0.elapsed().as_secs_f64();
+                            let med = {
+                                let mut guard = samples_bg.lock().unwrap();
+                                guard.push((elapsed, ms));
+                                compute_loaded_stats(&guard, 1.2)
+                                    .map(|s| s.median_ms)
+                                    .unwrap_or(ms)
+                            };
+                            let mut st = runner.state.lock().unwrap();
+                            if is_download {
+                                st.down_latency_val = format!("{med:.1}");
+                            } else {
+                                st.up_latency_val = format!("{med:.1}");
+                            }
+                        }
+                    }
+                }
+                // Deadline-paced sleep: subtract probe duration from target interval to reduce
+                // length-biased under-sampling during high-latency spikes.
+                let probe_ms = t0.elapsed().as_millis() as u64;
+                let mut rem = interval_ms.saturating_sub(probe_ms);
+                while rem > 0 {
+                    if stop_bg.load(Ordering::Relaxed) || runner.is_cancelled() {
+                        break;
+                    }
+                    let step = rem.min(25);
+                    std::thread::sleep(Duration::from_millis(step));
+                    rem = rem.saturating_sub(step);
+                }
+            }
+            done_bg.store(true, Ordering::Relaxed);
+        });
+        Self {
+            stop_flag,
+            done_flag,
+            samples,
+            timeout_count,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop_and_stats(mut self) -> Option<LoadedLatencyStats> {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while !self.done_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if let Some(h) = self.handle.take() {
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+        let guard = self.samples.lock().unwrap();
+        compute_loaded_stats_with_timeouts(
+            &guard,
+            1.2,
+            self.timeout_count.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Parse default gateway IP from macOS `route -n get default` output.
+pub fn parse_macos_gateway(output: &str) -> Option<String> {
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("gateway:") {
+            let gw = rest.trim();
+            if !gw.is_empty() && gw.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':')
+            {
+                return Some(gw.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse default IPv4 gateway from Linux `/proc/net/route` content, choosing the
+/// default route with the lowest route Metric (column 7) when multiple defaults exist.
+pub fn parse_linux_proc_route_gateway(content: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in content.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 && parts[1] == "00000000" {
+            if let (Ok(flags), Ok(gw_hex)) = (
+                u32::from_str_radix(parts[3], 16),
+                u32::from_str_radix(parts[2], 16),
+            ) {
+                if flags & 2 != 0 && gw_hex != 0 {
+                    let metric = parts
+                        .get(6)
+                        .and_then(|m| m.parse::<u32>().ok())
+                        .unwrap_or(u32::MAX);
+                    if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+                        let b = gw_hex.to_le_bytes();
+                        best = Some((metric, format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, gw)| gw)
+}
+
+/// Parse a single RTT (ms) from macOS, Linux, or Windows `ping` output.
+pub fn parse_ping_rtt_ms(output: &str) -> Option<f64> {
+    let low = output.to_lowercase();
+    for marker in ["time=", "time<"] {
+        if let Some(idx) = low.find(marker) {
+            let rest = &low[idx + marker.len()..];
+            let num_str: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(val) = num_str.parse::<f64>() {
+                if val.is_finite() && val >= 0.0 {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse all per-reply RTT values (ms) from multi-packet `ping` output.
+pub fn parse_all_ping_rtts(output: &str) -> Vec<f64> {
+    output.lines().filter_map(parse_ping_rtt_ms).collect()
+}
+
+fn detect_default_gateway() -> Option<String> {
+    if cfg!(target_os = "macos") || cfg!(target_os = "freebsd") {
+        let out = Command::new("route")
+            .args(["-n", "get", "default"])
+            .output()
+            .ok()?;
+        parse_macos_gateway(&String::from_utf8_lossy(&out.stdout))
+    } else if cfg!(target_os = "linux") {
+        let content = std::fs::read_to_string("/proc/net/route").ok()?;
+        parse_linux_proc_route_gateway(&content)
+    } else if cfg!(target_os = "windows") {
+        let out = Command::new("route")
+            .args(["print", "0.0.0.0"])
+            .output()
+            .ok()?;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 3 && cols[0] == "0.0.0.0" && cols[1] == "0.0.0.0" {
+                let gw = cols[2];
+                if gw.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    return Some(gw.to_string());
+                }
+            }
+        }
+        None
+    } else {
+        None
+    }
+}
+
+fn ping_single_rtt_ms(
+    host: &str,
+    timeout_ms: u32,
+    cancel: &AtomicBool,
+    stop: Option<&AtomicBool>,
+) -> Option<f64> {
+    let mut cmd = Command::new("ping");
+    if cfg!(target_os = "windows") {
+        cmd.args(["-n", "1", "-w", &timeout_ms.to_string(), host]);
+    } else {
+        let wait_val = if cfg!(target_os = "macos") || cfg!(target_os = "freebsd") {
+            timeout_ms.to_string()
+        } else {
+            ((timeout_ms / 1000).max(1)).to_string()
+        };
+        cmd.env("LC_ALL", "C")
+            .args(["-n", "-c", "1", "-W", &wait_val, host]);
+    }
+    let (stdout, _) = run_command_cancellable(&mut cmd, cancel, stop)?;
+    parse_ping_rtt_ms(&stdout)
+}
+
+/// Measure idle RTT to the local default gateway using the median of 5 rapid pings
+/// (4 on Windows), avoiding single-ping ARP or Wi-Fi power-save wakeup skew.
+fn measure_gateway_idle_ms(host: &str, cancel: &AtomicBool) -> Option<f64> {
+    let mut cmd = Command::new("ping");
+    if cfg!(target_os = "windows") {
+        cmd.args(["-n", "4", "-w", "500", host]);
+    } else {
+        let wait_val = if cfg!(target_os = "macos") || cfg!(target_os = "freebsd") {
+            "500"
+        } else {
+            "1"
+        };
+        cmd.env("LC_ALL", "C")
+            .args(["-n", "-c", "5", "-i", "0.2", "-W", wait_val, host]);
+    }
+    if let Some((stdout, _)) = run_command_cancellable(&mut cmd, cancel, None) {
+        let mut rtts = parse_all_ping_rtts(&stdout);
+        if !rtts.is_empty() {
+            rtts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            return Some(median_sorted(&rtts));
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    ping_single_rtt_ms(host, 500, cancel, None)
+}
+
+struct GatewayProbe {
+    stop_flag: Arc<AtomicBool>,
+    done_flag: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<(f64, f64)>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GatewayProbe {
+    fn start(gateway_ip: &str, runner: SpeedTestRunner) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let done_flag = Arc::new(AtomicBool::new(false));
         let samples = Arc::new(Mutex::new(Vec::new()));
         let stop_bg = stop_flag.clone();
         let done_bg = done_flag.clone();
         let samples_bg = samples.clone();
-        let ping_url = server.ping_url.clone();
-        let provider = server.provider;
+        let gw = gateway_ip.to_string();
         let handle = std::thread::spawn(move || {
-            let ag = SpeedTestRunner::build_agent(2);
-            // Warm up keep-alive TLS/TCP connection once so handshake doesn't skew loaded latency.
-            let warmup_req = match provider {
-                ProviderKind::Cloudflare => SpeedTestRunner::apply_browser_headers(ag.get(&ping_url)),
-                ProviderKind::LibreSpeed => ag.get(&ping_url).set("User-Agent", USER_AGENT_BROWSER),
-                ProviderKind::StaticHttp => ag.head(&ping_url).set("User-Agent", USER_AGENT_BROWSER),
-            };
-            if let Ok(resp) = warmup_req.call() {
-                let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
-            }
-
+            let start_t0 = Instant::now();
             while !stop_bg.load(Ordering::Relaxed) && !runner.is_cancelled() {
                 let t0 = Instant::now();
-                let req = match provider {
-                    ProviderKind::Cloudflare => SpeedTestRunner::apply_browser_headers(ag.get(&ping_url)),
-                    ProviderKind::LibreSpeed => ag.get(&ping_url).set("User-Agent", USER_AGENT_BROWSER),
-                    ProviderKind::StaticHttp => ag.head(&ping_url).set("User-Agent", USER_AGENT_BROWSER),
-                };
-                if let Ok(resp) = req.call() {
-                    let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let med = {
-                        let mut guard = samples_bg.lock().unwrap();
-                        guard.push(ms);
-                        let mut sorted = guard.clone();
-                        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                        sorted[sorted.len() / 2]
-                    };
-                    let mut st = runner.state.lock().unwrap();
-                    if is_download {
-                        st.down_latency_val = format!("{med:.1}");
-                    } else {
-                        st.up_latency_val = format!("{med:.1}");
-                    }
+                if let Some(ms) = ping_single_rtt_ms(&gw, 500, &runner.cancel_flag, Some(&stop_bg)) {
+                    let elapsed = start_t0.elapsed().as_secs_f64();
+                    samples_bg.lock().unwrap().push((elapsed, ms));
                 }
-                // Sleep in short slices so stop_flag reacts promptly when transfer ends.
-                for _ in 0..7 {
+                let probe_ms = t0.elapsed().as_millis() as u64;
+                let mut rem = 200u64.saturating_sub(probe_ms);
+                while rem > 0 {
                     if stop_bg.load(Ordering::Relaxed) || runner.is_cancelled() {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    let step = rem.min(25);
+                    std::thread::sleep(Duration::from_millis(step));
+                    rem = rem.saturating_sub(step);
                 }
             }
             done_bg.store(true, Ordering::Relaxed);
@@ -1653,11 +2372,29 @@ impl LoadedLatencyProbe {
                 let _ = h.join();
             }
         }
-        let mut guard = self.samples.lock().unwrap();
+        let guard = self.samples.lock().unwrap();
         if guard.is_empty() {
             return None;
         }
-        guard.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        Some(guard[guard.len() / 2])
+        // Exclude initial 1.2s warmup when >= 4 steady-state gateway pings exist, matching LoadedLatencyProbe.
+        let steady: Vec<f64> = guard
+            .iter()
+            .filter(|&&(t, ms)| t >= 1.2 && ms.is_finite() && ms >= 0.0)
+            .map(|&(_, ms)| ms)
+            .collect();
+        let mut vals = if steady.len() >= 4 {
+            steady
+        } else {
+            guard
+                .iter()
+                .filter(|&&(_, ms)| ms.is_finite() && ms >= 0.0)
+                .map(|&(_, ms)| ms)
+                .collect()
+        };
+        if vals.is_empty() {
+            return None;
+        }
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        Some(median_sorted(&vals))
     }
 }

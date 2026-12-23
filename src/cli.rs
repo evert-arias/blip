@@ -7,17 +7,20 @@ use chrono::Local;
 use clap::{ArgAction, Parser, ValueEnum};
 use serde::Serialize;
 
+use crate::bufferbloat::{compute_blip_score, compute_suitability, explain_glossary, Rating};
 use crate::constants::{
-    build_logo_lines, format_edge_node, render_thick_bar, split_legacy_iface_vpn, to_ascii,
-    SIZE_PRESETS, VERSION,
+    build_logo_lines, format_edge_node, iface_media_type, mask_iface_ascii, render_thick_bar,
+    split_legacy_iface_vpn, to_ascii, MASK_ASCII, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase};
+use crate::export::{atomic_write_file, render_export, ExportFormat};
 use crate::history::{DelayMetrics, HistoryStore};
 use crate::servers::{filter_servers, normalize_country_input, ServerSpec};
 use crate::theme::{get_theme, THEME_ORDER};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
-    default_update_cache_path, detect_install_channel, upgrade_command, RELEASES_URL,
+    current_version_changelog, default_update_cache_path, detect_install_channel,
+    effective_release_notes_and_url, open_url, upgrade_command, EMBEDDED_CHANGELOG, RELEASES_URL,
 };
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +46,12 @@ pub struct CliArgs {
     pub man: bool,
 
     #[arg(
+        long = "changelog",
+        help = "Print the release changelog and exit"
+    )]
+    pub changelog: bool,
+
+    #[arg(
         long = "check-update",
         help = "Check GitHub Releases for a newer version and exit"
     )]
@@ -54,6 +63,12 @@ pub struct CliArgs {
         help = "Copy the upgrade command to the clipboard (implies --check-update)"
     )]
     pub copy: bool,
+
+    #[arg(
+        long = "open",
+        help = "Open the release page in your default browser (implies --check-update)"
+    )]
+    pub open: bool,
 
     #[arg(
         long = "doctor",
@@ -92,6 +107,20 @@ pub struct CliArgs {
 
     #[arg(long = "history", num_args = 0..=1, default_missing_value = "20", value_name = "N", help = "Print saved test history from SQLite to stdout (default: 20 runs, 0 for all)")]
     pub history: Option<usize>,
+
+    #[arg(
+        long = "export",
+        value_name = "PATH",
+        help = "Export saved test history to PATH (.csv, .json, or .md; respects --history, --server, --privacy, --db)"
+    )]
+    pub export: Option<PathBuf>,
+
+    #[arg(
+        long = "md",
+        conflicts_with_all = ["simple", "csv", "json"],
+        help = "Output history as Markdown table (use with --history or --export)"
+    )]
+    pub md: bool,
 
     #[arg(short = 's', long = "size", value_parser = clap::value_parser!(u32).range(25..=100), help = "Test preset (legacy MB alias): 25 (Quick 4s), 50 (Standard 8s, default), or 100 (Extended 12s)")]
     pub size: Option<u32>,
@@ -219,6 +248,18 @@ pub struct CliArgs {
         help = "Warn on stderr and set edge_matched in JSON if edge node IATA differs (e.g., BOM)"
     )]
     pub expect_edge: Option<String>,
+
+    #[arg(
+        long = "explain",
+        help = "Print plain-English glossary, blip Score thresholds, and formulas, then exit"
+    )]
+    pub explain: bool,
+
+    #[arg(
+        long = "bufferbloat",
+        help = "Run extended bufferbloat soak (12s+/phase, 100ms loaded probes, full mean/p95/max stats)"
+    )]
+    pub bufferbloat: bool,
 }
 
 pub const MAN_PAGE_TEMPLATE: &str = include_str!("../man/blip.1");
@@ -315,21 +356,17 @@ pub fn format_profile_fields(runner: &SpeedTestRunner, privacy: bool) -> Profile
     let st = runner.snapshot();
     if privacy {
         ProfileFields {
-            isp: if st.asn.is_empty() {
-                "░░░░░░░░░░░░".to_string()
-            } else {
-                "░░░░░░░░░░░░ (AS░░░░░)".to_string()
-            },
-            location: "░░░░░░░░░░░░".to_string(),
-            ip: "░░░.░░░.░░░.░░░".to_string(),
-            lan_ip: "░░░.░░░.░░░.░░░".to_string(),
-            iface: format!("{} (░░░)", st.iface_type),
+            isp: MASK_ASCII.to_string(),
+            location: MASK_ASCII.to_string(),
+            ip: MASK_ASCII.to_string(),
+            lan_ip: MASK_ASCII.to_string(),
+            iface: format!("{} ({MASK_ASCII})", st.iface_type),
             vpn: if st.vpn_name.is_empty() {
                 String::new()
             } else {
-                "░░░".to_string()
+                MASK_ASCII.to_string()
             },
-            edge: "░░░ (░░░░░░░░░░)".to_string(),
+            edge: MASK_ASCII.to_string(),
             server: st.edge_server,
             protocol: format!("HTTP/1.1  •  {}", st.tls_version),
         }
@@ -374,7 +411,7 @@ pub fn format_simple_result(ping_ms: f64, down_mbps: f64, up_mbps: f64) -> Strin
     )
 }
 
-fn csv_escape(field: &str) -> String {
+pub(crate) fn csv_escape(field: &str) -> String {
     if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
@@ -409,6 +446,44 @@ pub fn format_csv_result(
     ]
     .join(",");
     format!("{header}\n{row}")
+}
+
+pub fn format_loaded_summary(
+    down_ms: Option<f64>,
+    down_jit: Option<f64>,
+    up_ms: Option<f64>,
+    up_jit: Option<f64>,
+) -> String {
+    let fmt_dir = |arrow: &str, lat: Option<f64>, jit: Option<f64>, unit: bool| match (lat, jit) {
+        (Some(v), Some(j)) => {
+            if unit {
+                format!("{arrow} {v:.1} ms (jit {j:.1})")
+            } else {
+                format!("{arrow} {v:.1} (jit {j:.1})")
+            }
+        }
+        (Some(v), None) => {
+            if unit {
+                format!("{arrow} {v:.1} ms")
+            } else {
+                format!("{arrow} {v:.1}")
+            }
+        }
+        (None, _) => format!("{arrow} —"),
+    };
+    match (down_ms, up_ms) {
+        (None, None) => to_ascii("—"),
+        (Some(_), Some(_)) if down_jit.is_some() || up_jit.is_some() => to_ascii(&format!(
+            "{}  {} ms",
+            fmt_dir("↓", down_ms, down_jit, false),
+            fmt_dir("↑", up_ms, up_jit, false)
+        )),
+        _ => to_ascii(&format!(
+            "{}  {}",
+            fmt_dir("↓", down_ms, down_jit, true),
+            fmt_dir("↑", up_ms, up_jit, true)
+        )),
+    }
 }
 
 pub fn check_expected_edge(
@@ -453,6 +528,7 @@ pub fn run_cli_test(
     duration_override: Option<u64>,
     streams_override: Option<usize>,
     max_bytes_override: Option<u64>,
+    bufferbloat_mode: bool,
     privacy: bool,
     save_history: bool,
     db_path: &Path,
@@ -470,15 +546,32 @@ pub fn run_cli_test(
     let mut out = CliPrinter::new(use_color, is_tty, theme);
 
     let preset = SIZE_PRESETS[size_preset_idx];
+    let base_dur = duration_override.unwrap_or(preset.duration_secs);
+    let dur = if bufferbloat_mode {
+        base_dur.max(12)
+    } else {
+        base_dur
+    };
+    let default_down_bytes = if bufferbloat_mode {
+        preset.down_bytes.max(SIZE_PRESETS[2].down_bytes)
+    } else {
+        preset.down_bytes
+    };
+    let default_up_bytes = if bufferbloat_mode {
+        preset.up_bytes.max(SIZE_PRESETS[2].up_bytes)
+    } else {
+        preset.up_bytes
+    };
     let opts = TestOptions {
-        duration_secs: duration_override.unwrap_or(preset.duration_secs),
+        duration_secs: dur,
         streams: streams_override,
         max_down_bytes: max_bytes_override
             .map(|mb| mb * 1_000_000)
-            .unwrap_or(preset.down_bytes),
+            .unwrap_or(default_down_bytes),
         max_up_bytes: max_bytes_override
             .map(|mb| mb * 1_000_000)
-            .unwrap_or(preset.up_bytes),
+            .unwrap_or(default_up_bytes),
+        bufferbloat_mode,
     };
     let runner = SpeedTestRunner::new();
 
@@ -522,6 +615,11 @@ pub fn run_cli_test(
         st.edge_server = server.edge_label();
         st.colo_code = server.country.clone();
         st.colo_display = server.colo_label();
+        st.tls_version = if server.down_url.starts_with("http://") {
+            "Plaintext".to_string()
+        } else {
+            "TLS (rustls)".to_string()
+        };
     }
     let meta = format_profile_fields(&runner, privacy);
 
@@ -702,6 +800,25 @@ pub fn run_cli_test(
         }
     }
 
+    let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
+    let blip_score = compute_blip_score(
+        res.ping_ms,
+        res.down_latency_ms,
+        res.up_latency_ms,
+        res.down_latency_stats.as_ref().map(|s| s.p95_ms),
+        res.up_latency_stats.as_ref().map(|s| s.p95_ms),
+    );
+    let suitability = compute_suitability(
+        res.down_mbps,
+        res.up_mbps,
+        res.ping_ms,
+        blip_score.as_ref().and_then(|b| b.down_bloat_ms),
+        blip_score.as_ref().and_then(|b| b.up_bloat_ms),
+        blip_score.as_ref().and_then(|b| b.p95_basis_ms),
+        res.jitter_ms,
+        res.packet_loss_pct,
+    );
+
     if save_history {
         let st = runner.snapshot();
         if let Ok(store) = HistoryStore::open(db_path) {
@@ -713,6 +830,19 @@ pub fn run_cli_test(
                 loss_source: res.loss_source.clone(),
                 down_latency_ms: res.down_latency_ms,
                 up_latency_ms: res.up_latency_ms,
+                bufferbloat_grade: blip_score.as_ref().map(|b| b.grade.to_string()),
+                down_lat_mean_ms: res.down_latency_stats.as_ref().map(|s| s.mean_ms),
+                down_lat_p95_ms: res.down_latency_stats.as_ref().map(|s| s.p95_ms),
+                down_lat_max_ms: res.down_latency_stats.as_ref().map(|s| s.max_ms),
+                down_lat_jitter_ms: res.down_latency_stats.as_ref().map(|s| s.jitter_ms),
+                up_lat_mean_ms: res.up_latency_stats.as_ref().map(|s| s.mean_ms),
+                up_lat_p95_ms: res.up_latency_stats.as_ref().map(|s| s.p95_ms),
+                up_lat_max_ms: res.up_latency_stats.as_ref().map(|s| s.max_ms),
+                up_lat_jitter_ms: res.up_latency_stats.as_ref().map(|s| s.jitter_ms),
+                gw_idle_ms: res.gateway.as_ref().and_then(|g| g.idle_ms),
+                gw_down_ms: res.gateway.as_ref().and_then(|g| g.down_ms),
+                gw_up_ms: res.gateway.as_ref().and_then(|g| g.up_ms),
+                diagnosis: res.gateway.as_ref().map(|g| g.diagnosis.clone()),
             };
             let _ = store.save_with_metrics(
                 res.ping_ms,
@@ -726,7 +856,7 @@ pub fn run_cli_test(
                 res.actual_down_mb,
                 res.actual_up_mb,
                 &st.colo_display,
-                &server.id,
+                &res.server_id,
                 &metrics,
             );
         }
@@ -738,7 +868,7 @@ pub fn run_cli_test(
     if edge_matched == Some(false) {
         let exp = expected_edge.as_deref().unwrap_or("");
         let got = if privacy {
-            "░░░"
+            MASK_ASCII
         } else if actual_colo.trim().is_empty() {
             "unknown"
         } else {
@@ -748,11 +878,25 @@ pub fn run_cli_test(
     }
     let tested_at = Local::now().format("%Y-%m-%d %H:%M").to_string();
 
-    let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
-
     match format {
         OutputFormat::Json => {
-            let payload = serde_json::json!({
+            let json_profile = if privacy {
+                let st = runner.snapshot();
+                serde_json::json!({
+                    "isp": serde_json::Value::Null,
+                    "location": serde_json::Value::Null,
+                    "ip": serde_json::Value::Null,
+                    "lan_ip": serde_json::Value::Null,
+                    "iface": if st.iface_type.is_empty() { serde_json::Value::Null } else { serde_json::json!(st.iface_type) },
+                    "vpn": serde_json::Value::Null,
+                    "edge": serde_json::Value::Null,
+                    "server": serde_json::Value::Null,
+                    "protocol": final_meta.protocol,
+                })
+            } else {
+                serde_json::to_value(&final_meta).unwrap()
+            };
+            let mut payload = serde_json::json!({
                 "ok": true,
                 "version": VERSION,
                 "tested_at": tested_at,
@@ -767,6 +911,15 @@ pub fn run_cli_test(
                 "loss_source": res.loss_source,
                 "down_latency_ms": round1(res.down_latency_ms),
                 "up_latency_ms": round1(res.up_latency_ms),
+                "blip_score": blip_score.as_ref().map(|b| b.grade),
+                "down_bloat_ms": blip_score.as_ref().and_then(|b| b.down_bloat_ms),
+                "up_bloat_ms": blip_score.as_ref().and_then(|b| b.up_bloat_ms),
+                "p95_bloat_ms": blip_score.as_ref().and_then(|b| b.p95_basis_ms),
+                "tail_spike": blip_score.as_ref().map(|b| b.tail_spike),
+                "down_latency_stats": res.down_latency_stats,
+                "up_latency_stats": res.up_latency_stats,
+                "gateway": res.gateway,
+                "suitability": suitability,
                 "download_mbps": (res.down_mbps * 100.0).round() / 100.0,
                 "upload_mbps": (res.up_mbps * 100.0).round() / 100.0,
                 "down_mb": (res.actual_down_mb * 10.0).round() / 10.0,
@@ -781,8 +934,18 @@ pub fn run_cli_test(
                 },
                 "expected_edge": expected_edge,
                 "edge_matched": edge_matched,
-                "profile": final_meta,
+                "profile": json_profile,
             });
+            if let Some(ref up_srv) = res.upload_server {
+                if let Some(obj) = payload.as_object_mut() {
+                    let val = if privacy {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(up_srv)
+                    };
+                    obj.insert("upload_server".to_string(), val);
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             return 0;
         }
@@ -794,6 +957,22 @@ pub fn run_cli_test(
             return 0;
         }
         OutputFormat::Csv => {
+            let csv_profile = if privacy {
+                let st = runner.snapshot();
+                ProfileFields {
+                    isp: String::new(),
+                    location: String::new(),
+                    ip: String::new(),
+                    lan_ip: String::new(),
+                    iface: st.iface_type,
+                    vpn: String::new(),
+                    edge: String::new(),
+                    server: String::new(),
+                    protocol: final_meta.protocol.clone(),
+                }
+            } else {
+                final_meta.clone()
+            };
             println!(
                 "{}",
                 format_csv_result(
@@ -803,7 +982,7 @@ pub fn run_cli_test(
                     res.up_mbps,
                     res.actual_down_mb,
                     res.actual_up_mb,
-                    &final_meta,
+                    &csv_profile,
                 )
             );
             return 0;
@@ -811,16 +990,7 @@ pub fn run_cli_test(
         OutputFormat::Pretty => {}
     }
 
-    let box_w = 58usize;
-    let title_txt = " BLIP SUMMARY ";
-    let top_border = format!(
-        "╭─{}{}╮",
-        title_txt,
-        "─".repeat(box_w.saturating_sub(3 + title_txt.len()))
-    );
-    let bot_border = format!("╰{}╯", "─".repeat(box_w - 2));
-    println!("{}", out.style(&top_border, &["accent"]));
-
+    let uni = crate::constants::use_unicode();
     let latency_summary = match (res.ping_min_ms, res.ping_max_ms, res.jitter_ms) {
         (Some(min), Some(max), Some(jit)) => {
             format!("{:.1} ms (min {min:.1} / max {max:.1} / jit {jit:.1})", res.ping_ms)
@@ -832,13 +1002,12 @@ pub fn run_cli_test(
         (Some(loss), None) => format!("{loss:.1}%"),
         _ => "—".to_string(),
     };
-    let loaded_summary = match (res.down_latency_ms, res.up_latency_ms) {
-        (Some(d), Some(u)) => to_ascii(&format!("↓ {d:.1} ms  ↑ {u:.1} ms")),
-        (Some(d), None) => to_ascii(&format!("↓ {d:.1} ms  ↑ —")),
-        (None, Some(u)) => to_ascii(&format!("↓ —  ↑ {u:.1} ms")),
-        (None, None) => "—".to_string(),
-    };
-
+    let loaded_summary = format_loaded_summary(
+        res.down_latency_ms,
+        res.down_latency_stats.as_ref().map(|s| s.jitter_ms),
+        res.up_latency_ms,
+        res.up_latency_stats.as_ref().map(|s| s.jitter_ms),
+    );
     let summary_lines = [
         ("Latency", latency_summary, "warn"),
         ("Loss", loss_summary, "warn"),
@@ -859,16 +1028,181 @@ pub fn run_cli_test(
             "accent",
         ),
     ];
+
+    let score_parts = blip_score.as_ref().map(|bs| {
+        let score_col = match bs.grade {
+            "A+" | "A" => "down",
+            "B" => "accent",
+            _ => "warn",
+        };
+        let score_txt = format!("blip Score: {} (+{:.1} ms)", bs.grade, bs.basis_ms);
+        let spike_suffix = if bs.tail_spike {
+            match bs.p95_basis_ms {
+                Some(p95) => format!(" · p95 spikes (+{p95:.0} ms)"),
+                None => " · p95 tail spikes".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        (score_col, score_txt, bs.summary.to_string(), to_ascii(&spike_suffix))
+    });
+
+    let app_items = [
+        &suitability.web_streaming,
+        &suitability.calls,
+        &suitability.gaming,
+        &suitability.remote_shell,
+    ];
+    let app_plain = app_items
+        .iter()
+        .map(|a| format!("{} {}", a.rating.dot(uni), a.label))
+        .collect::<Vec<_>>()
+        .join("   ");
+    let diag_plain = res
+        .gateway
+        .as_ref()
+        .map(|gw| to_ascii(&gw.diagnosis));
+    let note_plain = res.upload_server.as_ref().map(|up_srv| {
+        if privacy {
+            "Upload used a cross-host fallback endpoint".to_string()
+        } else {
+            format!("Upload used cross-host fallback ({up_srv})")
+        }
+    });
+
+    // Dynamically size box_w (66..=78) so score, diagnosis, and loaded jitter fit cleanly.
+    let mut content_max = 62usize;
+    if let Some((_, ref s_txt, ref s_sum, ref s_spk)) = score_parts {
+        content_max = content_max.max(
+            1 + s_txt.chars().count() + 2 + s_sum.chars().count() + s_spk.chars().count() + 1,
+        );
+    }
+    content_max = content_max.max(1 + app_plain.chars().count() + 1);
+    if let Some(ref d) = diag_plain {
+        content_max = content_max.max(1 + "Diagnosis: ".len() + d.chars().count() + 1);
+    }
+    if let Some(ref n) = note_plain {
+        content_max = content_max.max(1 + "Note: ".len() + n.chars().count() + 1);
+    }
+    for (_, val, _) in &summary_lines {
+        content_max = content_max.max(12 + to_ascii(val).chars().count() + 1);
+    }
+    let box_w = (content_max + 2).clamp(66, 78);
+    let inner_w = box_w - 2;
+    let title_txt = " BLIP SUMMARY ";
+    let top_border = format!(
+        "╭─{}{}╮",
+        title_txt,
+        "─".repeat(box_w.saturating_sub(3 + title_txt.len()))
+    );
+    let mid_border = format!("├{}┤", "─".repeat(inner_w));
+    let bot_border = format!("╰{}╯", "─".repeat(inner_w));
+
+    let trunc = |s: &str, max_w: usize| -> String {
+        let s = to_ascii(s);
+        if s.chars().count() <= max_w {
+            s
+        } else if max_w > 3 {
+            let cut: String = s.chars().take(max_w - 3).collect();
+            format!("{cut}...")
+        } else {
+            s.chars().take(max_w).collect()
+        }
+    };
+
+    println!("{}", out.style(&top_border, &["accent"]));
+    if let Some((score_col, score_txt, summary, spike_suffix)) = score_parts {
+        let mut used = 1 + score_txt.chars().count();
+        let mut body = format!(" {}", out.style(&score_txt, &[score_col, "bold"]));
+        let rem_for_rest = inner_w.saturating_sub(used + 1);
+        if !spike_suffix.is_empty() && spike_suffix.chars().count() <= rem_for_rest {
+            let sum_budget = rem_for_rest.saturating_sub(spike_suffix.chars().count() + 2);
+            if sum_budget >= 8 {
+                let disp_sum = trunc(&summary, sum_budget);
+                used += 2 + disp_sum.chars().count();
+                body.push_str("  ");
+                body.push_str(&out.style(&disp_sum, &["muted"]));
+            }
+            used += spike_suffix.chars().count();
+            body.push_str(&out.style(&spike_suffix, &["warn", "bold"]));
+        } else if rem_for_rest >= 6 {
+            let disp_sum = trunc(&summary, rem_for_rest.saturating_sub(2));
+            used += 2 + disp_sum.chars().count();
+            body.push_str("  ");
+            body.push_str(&out.style(&disp_sum, &["muted"]));
+        }
+        let pad = " ".repeat(inner_w.saturating_sub(used));
+        println!(
+            "{}{}{}{}",
+            out.style("│", &["accent"]),
+            body,
+            pad,
+            out.style("│", &["accent"])
+        );
+    }
+    {
+        let mut app_styled = String::from(" ");
+        let mut app_used = 1usize;
+        for (i, a) in app_items.iter().enumerate() {
+            if i > 0 {
+                app_styled.push_str("   ");
+                app_used += 3;
+            }
+            let dot_col = match a.rating {
+                Rating::Good => "down",
+                Rating::Fair => "warn",
+                Rating::Poor => "warn",
+            };
+            let dot = to_ascii(a.rating.dot(uni));
+            app_styled.push_str(&out.style(&dot, &[dot_col, "bold"]));
+            app_styled.push(' ');
+            app_styled.push_str(&out.style(a.label, &["white"]));
+            app_used += dot.chars().count() + 1 + a.label.chars().count();
+        }
+        let pad = " ".repeat(inner_w.saturating_sub(app_used));
+        println!(
+            "{}{}{}{}",
+            out.style("│", &["accent"]),
+            app_styled,
+            pad,
+            out.style("│", &["accent"])
+        );
+    }
+    if let Some(ref diag) = diag_plain {
+        let prefix = " Diagnosis: ";
+        let disp = trunc(diag, inner_w.saturating_sub(prefix.len() + 1));
+        let used = prefix.len() + disp.chars().count();
+        let pad = " ".repeat(inner_w.saturating_sub(used));
+        println!(
+            "{}{}{}{}{}",
+            out.style("│", &["accent"]),
+            out.style(prefix, &["muted"]),
+            out.style(&disp, &["accent"]),
+            pad,
+            out.style("│", &["accent"])
+        );
+    }
+    if let Some(ref note) = note_plain {
+        let prefix = " Note     : ";
+        let disp = trunc(note, inner_w.saturating_sub(prefix.len() + 1));
+        let used = prefix.len() + disp.chars().count();
+        let pad = " ".repeat(inner_w.saturating_sub(used));
+        println!(
+            "{}{}{}{}{}",
+            out.style("│", &["accent"]),
+            out.style(prefix, &["muted"]),
+            out.style(&disp, &["muted"]),
+            pad,
+            out.style("│", &["accent"])
+        );
+    }
+    println!("{}", out.style(&mid_border, &["muted"]));
+
     for (lbl, val, col) in summary_lines {
         let prefix = format!(" {lbl:<9}: ");
-        let max_val_w = (box_w - 2).saturating_sub(prefix.len());
-        let disp_val = if val.chars().count() <= max_val_w {
-            val
-        } else {
-            let cut: String = val.chars().take(max_val_w.saturating_sub(3)).collect();
-            format!("{cut}...")
-        };
-        let pad = " ".repeat(max_val_w.saturating_sub(disp_val.chars().count()));
+        let max_val_w = inner_w.saturating_sub(prefix.len() + 1);
+        let disp_val = trunc(&val, max_val_w);
+        let pad = " ".repeat(inner_w.saturating_sub(prefix.len() + disp_val.chars().count()));
         println!(
             "{}{}{}{}{}",
             out.style("│", &["accent"]),
@@ -917,16 +1251,55 @@ fn print_update_hint() {
     }
 }
 
-pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bool) -> i32 {
+pub fn run_cli_changelog(as_json: bool, no_color: bool, theme: &str) -> i32 {
+    if as_json {
+        let payload = serde_json::json!({
+            "version": VERSION,
+            "url": format!("{RELEASES_URL}/tag/v{VERSION}"),
+            "current_notes": current_version_changelog(),
+            "changelog": EMBEDDED_CHANGELOG,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        return 0;
+    }
+
+    let is_tty = std::io::stdout().is_terminal();
+    let use_color = is_tty && !no_color && std::env::var("NO_COLOR").is_err();
+    let out = CliPrinter::new(use_color, is_tty, theme);
+
+    for line in EMBEDDED_CHANGELOG.lines() {
+        let styled = if line.starts_with("# ") {
+            out.style(line, &["white", "bold"])
+        } else if line.starts_with("## ") {
+            out.style(line, &["accent", "bold"])
+        } else if line.starts_with("### ") {
+            out.style(line, &["down", "bold"])
+        } else {
+            out.style(&to_ascii(line), &["white"])
+        };
+        println!("{styled}");
+    }
+    0
+}
+
+pub fn run_cli_check_update(
+    as_json: bool,
+    no_color: bool,
+    theme: &str,
+    copy: bool,
+    open: bool,
+) -> i32 {
     let info = check_for_update(true, true, &default_update_cache_path(), None);
     let channel = detect_install_channel();
     let command = upgrade_command(&channel);
     let latest = info.latest.clone();
+    let (effective_notes, release_url) = effective_release_notes_and_url(&info);
     let copied = if copy && latest.is_some() {
         copy_to_clipboard(&command)
     } else {
         false
     };
+    let opened = if open { open_url(&release_url) } else { false };
 
     if as_json {
         let mut payload = serde_json::json!({
@@ -934,6 +1307,7 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
             "latest": latest,
             "update_available": info.update_available,
             "url": info.url,
+            "release_notes": effective_notes,
             "channel": channel,
             "upgrade_command": command,
             "stale": info.stale,
@@ -941,6 +1315,9 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
         });
         if copy {
             payload["copied"] = serde_json::json!(copied);
+        }
+        if open {
+            payload["opened"] = serde_json::json!(opened);
         }
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
         return if latest.is_some() { 0 } else { 1 };
@@ -959,6 +1336,19 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
             "{}",
             out.style(&format!("  See {RELEASES_URL}/latest"), &["muted"])
         );
+        if open {
+            if opened {
+                println!(
+                    "{}",
+                    out.style("  Opened releases page in your browser.", &["down"])
+                );
+            } else {
+                println!(
+                    "{}",
+                    out.style("  Could not launch browser; open the URL above manually.", &["warn"])
+                );
+            }
+        }
         return 1;
     };
 
@@ -966,13 +1356,14 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
         println!(
             "{}",
             out.style(
-                &format!("Update available: v{VERSION} → {latest_ver}"),
+                &to_ascii(&format!("Update available: v{VERSION} → {latest_ver}")),
                 &["warn", "bold"]
             )
         );
-        if let Some(url) = info.url {
-            println!("{}", out.style(&format!("  Release : {url}"), &["accent"]));
-        }
+        println!(
+            "{}",
+            out.style(&format!("  Release : {release_url}"), &["accent"])
+        );
         println!(
             "{}",
             out.style(
@@ -992,6 +1383,40 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
                 &["down", "bold"]
             )
         );
+        println!(
+            "{}",
+            out.style(&format!("  Release : {release_url}"), &["accent"])
+        );
+        println!(
+            "{}",
+            out.style(
+                &format!("  Channel : {}", channel_label(&channel)),
+                &["muted"]
+            )
+        );
+    }
+    if let Some(ref notes) = effective_notes {
+        let heading = if info.update_available {
+            format!("What's new in {latest_ver}:")
+        } else {
+            format!("Release notes (v{VERSION}):")
+        };
+        println!();
+        println!("{}", out.style(&format!("  {heading}"), &["white", "bold"]));
+        let note_lines: Vec<&str> = notes.lines().collect();
+        let max_lines = 16usize;
+        for line in note_lines.iter().take(max_lines) {
+            println!("{}", out.style(&format!("  {}", to_ascii(line)), &["muted"]));
+        }
+        if note_lines.len() > max_lines {
+            println!(
+                "{}",
+                out.style(
+                    &format!("  ... full changelog: {release_url}"),
+                    &["accent"]
+                )
+            );
+        }
     }
     if copy {
         if copied {
@@ -1009,12 +1434,108 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
             );
         }
     }
+    if open {
+        if opened {
+            println!(
+                "{}",
+                out.style("  Opened release page in your browser.", &["down"])
+            );
+        } else {
+            println!(
+                "{}",
+                out.style(
+                    "  Could not launch browser; open the Release URL above manually.",
+                    &["warn"]
+                )
+            );
+        }
+    }
     if info.stale {
         println!(
             "{}",
             out.style("  (cached result; github.com was unreachable)", &["muted"])
         );
     }
+    0
+}
+
+pub fn run_cli_export(
+    path: &Path,
+    limit: usize,
+    privacy: bool,
+    db_path: &Path,
+    format_hint: Option<ExportFormat>,
+    as_json: bool,
+    server_filter: Option<&str>,
+) -> i32 {
+    let format = ExportFormat::from_extension(path)
+        .or(format_hint)
+        .unwrap_or(ExportFormat::Csv);
+    let raw_rows = HistoryStore::open(db_path)
+        .and_then(|s| s.fetch_all())
+        .unwrap_or_default();
+    let all_rows = filter_history_by_server(&raw_rows, server_filter);
+    let shown_rows = if limit > 0 {
+        &all_rows[..all_rows.len().min(limit)]
+    } else {
+        &all_rows[..]
+    };
+    let content = render_export(shown_rows, format, privacy);
+    match atomic_write_file(path, &content) {
+        Ok(()) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "path": path.to_string_lossy(),
+                    "format": format.label().to_lowercase(),
+                    "count": shown_rows.len(),
+                    "privacy_mode": privacy,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                println!(
+                    "Exported {} run(s) as {} -> {}",
+                    shown_rows.len(),
+                    format.label(),
+                    path.display()
+                );
+            }
+            0
+        }
+        Err(e) => {
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "error": e.to_string(),
+                    "path": path.to_string_lossy(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                eprintln!("blip: export failed ({}): {e}", path.display());
+            }
+            1
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cli_history_export_stdout(
+    limit: usize,
+    privacy: bool,
+    db_path: &Path,
+    format: ExportFormat,
+    server_filter: Option<&str>,
+) -> i32 {
+    let raw_rows = HistoryStore::open(db_path)
+        .and_then(|s| s.fetch_all())
+        .unwrap_or_default();
+    let all_rows = filter_history_by_server(&raw_rows, server_filter);
+    let shown_rows = if limit > 0 {
+        &all_rows[..all_rows.len().min(limit)]
+    } else {
+        &all_rows[..]
+    };
+    print!("{}", render_export(shown_rows, format, privacy));
     0
 }
 
@@ -1066,82 +1587,119 @@ pub fn run_cli_history(
         jitter_ms: Option<f64>,
         packet_loss_pct: Option<f64>,
         loss_source: Option<String>,
+        blip_score: Option<String>,
+        down_bloat_ms: Option<f64>,
+        up_bloat_ms: Option<f64>,
+        p95_bloat_ms: Option<f64>,
+        tail_spike: Option<bool>,
         down_latency_ms: Option<f64>,
+        down_lat_mean_ms: Option<f64>,
+        down_lat_p95_ms: Option<f64>,
+        down_lat_max_ms: Option<f64>,
+        down_lat_jitter_ms: Option<f64>,
         up_latency_ms: Option<f64>,
+        up_lat_mean_ms: Option<f64>,
+        up_lat_p95_ms: Option<f64>,
+        up_lat_max_ms: Option<f64>,
+        up_lat_jitter_ms: Option<f64>,
+        gw_idle_ms: Option<f64>,
+        gw_down_ms: Option<f64>,
+        gw_up_ms: Option<f64>,
+        diagnosis: Option<String>,
         download_mbps: f64,
         upload_mbps: f64,
         down_mb: f64,
         up_mb: f64,
-        iface: String,
-        vpn: String,
-        edge: String,
-        server: String,
-        isp: String,
-        location: String,
-        ip: String,
+        iface: Option<String>,
+        vpn: Option<String>,
+        edge: Option<String>,
+        server: Option<String>,
+        isp: Option<String>,
+        location: Option<String>,
+        ip: Option<String>,
     }
 
+    let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
     let formatted: Vec<FormattedRow> = shown_rows
         .iter()
         .map(|r| {
             let (clean_iface, clean_vpn) = split_legacy_iface_vpn(&r.iface, &r.vpn);
-            if privacy {
-                let disp_iface = if let Some((prefix, _)) = clean_iface.split_once(" (") {
-                    format!("{prefix} (░░░)")
-                } else {
-                    clean_iface
-                };
-                FormattedRow {
-                    id: r.id,
-                    tested_at: r.tested_at.clone(),
-                    ping_ms: (r.ping_ms * 10.0).round() / 10.0,
-                    ping_min_ms: r.ping_min_ms.map(|v| (v * 10.0).round() / 10.0),
-                    ping_max_ms: r.ping_max_ms.map(|v| (v * 10.0).round() / 10.0),
-                    jitter_ms: r.jitter_ms.map(|v| (v * 10.0).round() / 10.0),
-                    packet_loss_pct: r.packet_loss_pct.map(|v| (v * 10.0).round() / 10.0),
-                    loss_source: r.loss_source.clone(),
-                    down_latency_ms: r.down_latency_ms.map(|v| (v * 10.0).round() / 10.0),
-                    up_latency_ms: r.up_latency_ms.map(|v| (v * 10.0).round() / 10.0),
-                    download_mbps: (r.download_mbps * 100.0).round() / 100.0,
-                    upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
-                    down_mb: (r.down_mb * 10.0).round() / 10.0,
-                    up_mb: (r.up_mb * 10.0).round() / 10.0,
-                    iface: disp_iface,
-                    vpn: if clean_vpn.is_empty() {
-                        String::new()
-                    } else {
-                        "░░░".to_string()
-                    },
-                    edge: "░░░ (░░░░░░░░░░)".to_string(),
-                    server: "░░░░░░░░".to_string(),
-                    isp: "░░░░░░░░░░░░".to_string(),
-                    location: "░░░░░░░░░░░░".to_string(),
-                    ip: "░░░.░░░.░░░.░░░".to_string(),
-                }
+            let score_obj = compute_blip_score(
+                r.ping_ms,
+                r.down_latency_ms,
+                r.up_latency_ms,
+                r.down_lat_p95_ms,
+                r.up_lat_p95_ms,
+            );
+            let blip_score = r
+                .bufferbloat_grade
+                .clone()
+                .or_else(|| score_obj.as_ref().map(|b| b.grade.to_string()));
+            let (iface, vpn, edge, server, isp, location, ip) = if privacy {
+                let media = iface_media_type(&clean_iface);
+                (
+                    if media.is_empty() { None } else { Some(media) },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             } else {
-                FormattedRow {
-                    id: r.id,
-                    tested_at: r.tested_at.clone(),
-                    ping_ms: (r.ping_ms * 10.0).round() / 10.0,
-                    ping_min_ms: r.ping_min_ms.map(|v| (v * 10.0).round() / 10.0),
-                    ping_max_ms: r.ping_max_ms.map(|v| (v * 10.0).round() / 10.0),
-                    jitter_ms: r.jitter_ms.map(|v| (v * 10.0).round() / 10.0),
-                    packet_loss_pct: r.packet_loss_pct.map(|v| (v * 10.0).round() / 10.0),
-                    loss_source: r.loss_source.clone(),
-                    down_latency_ms: r.down_latency_ms.map(|v| (v * 10.0).round() / 10.0),
-                    up_latency_ms: r.up_latency_ms.map(|v| (v * 10.0).round() / 10.0),
-                    download_mbps: (r.download_mbps * 100.0).round() / 100.0,
-                    upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
-                    down_mb: (r.down_mb * 10.0).round() / 10.0,
-                    up_mb: (r.up_mb * 10.0).round() / 10.0,
-                    iface: clean_iface,
-                    vpn: clean_vpn,
-                    edge: format_edge_node(&r.edge, false),
-                    server: r.server.clone(),
-                    isp: r.isp.clone(),
-                    location: r.location.clone(),
-                    ip: r.ip.clone(),
-                }
+                (
+                    Some(clean_iface),
+                    if clean_vpn.is_empty() {
+                        None
+                    } else {
+                        Some(clean_vpn)
+                    },
+                    Some(format_edge_node(&r.edge, false)),
+                    Some(r.server.clone()),
+                    Some(r.isp.clone()),
+                    Some(r.location.clone()),
+                    Some(r.ip.clone()),
+                )
+            };
+            FormattedRow {
+                id: r.id,
+                tested_at: r.tested_at.clone(),
+                ping_ms: (r.ping_ms * 10.0).round() / 10.0,
+                ping_min_ms: round1(r.ping_min_ms),
+                ping_max_ms: round1(r.ping_max_ms),
+                jitter_ms: round1(r.jitter_ms),
+                packet_loss_pct: round1(r.packet_loss_pct),
+                loss_source: r.loss_source.clone(),
+                blip_score,
+                down_bloat_ms: score_obj.as_ref().and_then(|b| b.down_bloat_ms),
+                up_bloat_ms: score_obj.as_ref().and_then(|b| b.up_bloat_ms),
+                p95_bloat_ms: score_obj.as_ref().and_then(|b| b.p95_basis_ms),
+                tail_spike: score_obj.as_ref().map(|b| b.tail_spike),
+                down_latency_ms: round1(r.down_latency_ms),
+                down_lat_mean_ms: round1(r.down_lat_mean_ms),
+                down_lat_p95_ms: round1(r.down_lat_p95_ms),
+                down_lat_max_ms: round1(r.down_lat_max_ms),
+                down_lat_jitter_ms: round1(r.down_lat_jitter_ms),
+                up_latency_ms: round1(r.up_latency_ms),
+                up_lat_mean_ms: round1(r.up_lat_mean_ms),
+                up_lat_p95_ms: round1(r.up_lat_p95_ms),
+                up_lat_max_ms: round1(r.up_lat_max_ms),
+                up_lat_jitter_ms: round1(r.up_lat_jitter_ms),
+                gw_idle_ms: round1(r.gw_idle_ms),
+                gw_down_ms: round1(r.gw_down_ms),
+                gw_up_ms: round1(r.gw_up_ms),
+                diagnosis: r.diagnosis.clone(),
+                download_mbps: (r.download_mbps * 100.0).round() / 100.0,
+                upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
+                down_mb: (r.down_mb * 10.0).round() / 10.0,
+                up_mb: (r.up_mb * 10.0).round() / 10.0,
+                iface,
+                vpn,
+                edge,
+                server,
+                isp,
+                location,
+                ip,
             }
         })
         .collect();
@@ -1215,9 +1773,25 @@ pub fn run_cli_history(
 
     for item in &formatted {
         let size_str = format!("{:.0}/{:.0}M", item.down_mb, item.up_mb);
-        let iface_str: String = item.iface.chars().take(14).collect();
-        let vpn_str: String = item.vpn.chars().take(8).collect();
-        let mut isp_loc = format!("{} ({})", item.isp, item.location);
+        let iface_raw = if privacy {
+            item.iface
+                .as_deref()
+                .map(|m| format!("{m} ({MASK_ASCII})"))
+                .unwrap_or_else(|| mask_iface_ascii(""))
+        } else {
+            item.iface.clone().unwrap_or_default()
+        };
+        let iface_str: String = iface_raw.chars().take(14).collect();
+        let vpn_str: String = item.vpn.as_deref().unwrap_or("").chars().take(8).collect();
+        let mut isp_loc = if privacy {
+            format!("{MASK_ASCII} ({MASK_ASCII})")
+        } else {
+            format!(
+                "{} ({})",
+                item.isp.as_deref().unwrap_or(""),
+                item.location.as_deref().unwrap_or("")
+            )
+        };
         if isp_loc.chars().count() > 30 {
             let cut: String = isp_loc.chars().take(27).collect();
             isp_loc = format!("{cut}...");
@@ -1428,5 +2002,32 @@ pub fn run_cli_list_servers(
             out.style(&s.host, &["muted"]),
         );
     }
+    0
+}
+
+pub fn run_cli_explain(no_color: bool, theme: &str) -> i32 {
+    let is_tty = std::io::stdout().is_terminal();
+    let use_color = is_tty && !no_color && std::env::var("NO_COLOR").is_err();
+    let out = CliPrinter::new(use_color, is_tty, theme);
+
+    println!(
+        "{}",
+        out.style("blip Metrics, blip Score & Formulas", &["accent", "bold"])
+    );
+    println!("{}", out.style(&"─".repeat(60), &["muted"]));
+    for (term, desc) in explain_glossary() {
+        println!(
+            "  {}  {}",
+            out.style(&format!("{term:<20}"), &["white", "bold"]),
+            out.style(desc, &["muted"])
+        );
+    }
+    println!(
+        "\n  {}",
+        out.style(
+            "Full formulas & thresholds: https://github.com/picogeeks/blip/blob/main/docs/methodology.md",
+            &["accent"]
+        )
+    );
     0
 }

@@ -59,9 +59,11 @@ fn test_cli_subprocess_modes() {
     assert_eq!(hist["ok"], true);
     assert_eq!(hist["total_runs"], 1);
     assert_eq!(hist["privacy_mode"], true);
-    assert_eq!(hist["runs"][0]["ip"], "░░░.░░░.░░░.░░░");
-    assert_eq!(hist["runs"][0]["vpn"], "░░░");
-    assert_eq!(hist["runs"][0]["server"], "░░░░░░░░");
+    assert_eq!(hist["runs"][0]["ip"], serde_json::Value::Null);
+    assert_eq!(hist["runs"][0]["vpn"], serde_json::Value::Null);
+    assert_eq!(hist["runs"][0]["server"], serde_json::Value::Null);
+    assert_eq!(hist["runs"][0]["isp"], serde_json::Value::Null);
+    assert_eq!(hist["runs"][0]["iface"], "Wi-Fi");
 
     let out = std::process::Command::new(bin)
         .args(["--history", "--no-unicode", "--no-color", "--db"])
@@ -71,6 +73,32 @@ fn test_cli_subprocess_modes() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.is_ascii(), "expected pure ASCII output, got: {text}");
+
+    // Verify --export (JSON privacy ON) and --history --md
+    let json_export = dir.path().join("out.json");
+    let out = std::process::Command::new(bin)
+        .args(["--export"])
+        .arg(&json_export)
+        .args(["--privacy", "--db"])
+        .arg(&db_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let exported: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_export).unwrap()).unwrap();
+    assert_eq!(exported["count"], 1);
+    assert_eq!(exported["privacy_mode"], true);
+    assert_eq!(exported["results"][0]["ip"], serde_json::Value::Null);
+
+    let out = std::process::Command::new(bin)
+        .args(["--history", "0", "--md", "--privacy", "--db"])
+        .arg(&db_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let md_text = String::from_utf8_lossy(&out.stdout);
+    assert!(md_text.contains("# `blip` Speed Test Export"));
+    assert!(md_text.contains("`******`"));
 
     let out = std::process::Command::new(bin)
         .args(["--list-servers", "--offline", "--country", "DE", "--json"])

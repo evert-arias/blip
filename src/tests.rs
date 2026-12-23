@@ -192,6 +192,7 @@ fn test_update_version_and_prompt_logic() {
         installed: "0.6.0".to_string(),
         latest: Some("v0.7.0".to_string()),
         url: Some("https://example.com".to_string()),
+        notes: None,
         update_available: true,
         checked_at: Some(100),
         stale: false,
@@ -495,9 +496,10 @@ fn test_compute_latency_stats() {
     assert!((loss - 0.0).abs() < 1e-6);
 
     // Consecutive diffs: |20-10|=10, |15-20|=5, |25-15|=10 -> avg = 25/3
+    // Sorted: [10, 15, 20, 25] -> even-length median = (15 + 20) / 2 = 17.5
     let (med, min, max, jit, loss) =
         compute_latency_stats(&[10.0, 20.0, 15.0, 25.0], 1).unwrap();
-    assert!((med - 20.0).abs() < 1e-6);
+    assert!((med - 17.5).abs() < 1e-6);
     assert!((min - 10.0).abs() < 1e-6);
     assert!((max - 25.0).abs() < 1e-6);
     assert!((jit - (25.0 / 3.0)).abs() < 1e-6);
@@ -545,7 +547,7 @@ fn test_history_store_migrates_legacy_db_without_delay_columns() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("legacy.db");
 
-    // Simulate pre-0.8.0 results table without the 7 new delay/loss columns.
+    // Simulate pre-0.8.0 results table without the new delay/loss/loaded-jitter columns.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -582,6 +584,8 @@ fn test_history_store_migrates_legacy_db_without_delay_columns() {
     assert_eq!(legacy_rows[0].loss_source, None);
     assert_eq!(legacy_rows[0].down_latency_ms, None);
     assert_eq!(legacy_rows[0].up_latency_ms, None);
+    assert_eq!(legacy_rows[0].down_lat_jitter_ms, None);
+    assert_eq!(legacy_rows[0].up_lat_jitter_ms, None);
 
     // Save a new row with full delay/loss/loaded metrics.
     let metrics = DelayMetrics {
@@ -592,6 +596,9 @@ fn test_history_store_migrates_legacy_db_without_delay_columns() {
         loss_source: Some("icmp".to_string()),
         down_latency_ms: Some(34.26),
         up_latency_ms: Some(49.71),
+        down_lat_jitter_ms: Some(4.26),
+        up_lat_jitter_ms: Some(6.81),
+        ..Default::default()
     };
     store
         .save_with_metrics(
@@ -620,6 +627,8 @@ fn test_history_store_migrates_legacy_db_without_delay_columns() {
     assert_eq!(all_rows[0].loss_source.as_deref(), Some("icmp"));
     assert_eq!(all_rows[0].down_latency_ms, Some(34.3));
     assert_eq!(all_rows[0].up_latency_ms, Some(49.7));
+    assert_eq!(all_rows[0].down_lat_jitter_ms, Some(4.3));
+    assert_eq!(all_rows[0].up_lat_jitter_ms, Some(6.8));
 }
 
 #[test]
@@ -664,6 +673,19 @@ fn test_check_expected_edge_and_history_server_filter() {
         loss_source: None,
         down_latency_ms: None,
         up_latency_ms: None,
+        bufferbloat_grade: None,
+        down_lat_mean_ms: None,
+        down_lat_p95_ms: None,
+        down_lat_max_ms: None,
+        down_lat_jitter_ms: None,
+        up_lat_mean_ms: None,
+        up_lat_p95_ms: None,
+        up_lat_max_ms: None,
+        up_lat_jitter_ms: None,
+        gw_idle_ms: None,
+        gw_down_ms: None,
+        gw_up_ms: None,
+        diagnosis: None,
     };
 
     let rows = vec![
@@ -701,6 +723,48 @@ fn test_windows_ping_loss_and_netsh_interfaces() {
 
     let win_all = "    Packets: Sent = 10, Received = 0, Lost = 10 (100% loss),\n";
     assert_eq!(parse_icmp_packet_loss(win_all), Some(100.0));
+
+    // Non-English Windows locales (German, French, Spanish, Portuguese, Japanese, Chinese, Russian)
+    let win_de = "    Pakete: Gesendet = 10, Empfangen = 9, Verloren = 1 (10% Verlust),\n";
+    assert_eq!(parse_icmp_packet_loss(win_de), Some(10.0));
+
+    let win_fr = "    Paquets : envoyés = 10, reçus = 8, perdus = 2 (perte 20%),\n";
+    assert_eq!(parse_icmp_packet_loss(win_fr), Some(20.0));
+
+    let win_es = "    Paquetes: enviados = 10, recibidos = 10, perdidos = 0 (0% perdidos),\n";
+    assert_eq!(parse_icmp_packet_loss(win_es), Some(0.0));
+
+    let win_pt = "    Pacotes: Enviados = 10, Recebidos = 7, Perdidos = 3 (30% de perda),\n";
+    assert_eq!(parse_icmp_packet_loss(win_pt), Some(30.0));
+
+    let win_ja = "    パケット数: 送信 = 10、受信 = 9、損失 = 1 (10% の損失)、\n";
+    assert_eq!(parse_icmp_packet_loss(win_ja), Some(10.0));
+
+    let win_zh = "    数据包: 已发送 = 10，已接收 = 10，丢失 = 0 (0% 丢失)，\n";
+    assert_eq!(parse_icmp_packet_loss(win_zh), Some(0.0));
+
+    // UTF-8 multi-byte prefix immediately before digits (no space) must not panic
+    let win_zh_tight = "    数据包: 已发送 = 10，已接收 = 9，丢失 = 1 (丢失10%)，\n";
+    assert_eq!(parse_icmp_packet_loss(win_zh_tight), Some(10.0));
+
+    let win_ru = "    Пакетов: отправлено = 10, получено = 5, потеряно = 5 (50% потерь)\n";
+    assert_eq!(parse_icmp_packet_loss(win_ru), Some(50.0));
+
+    // CLI loaded latency + jitter formatting (resilient to parallel set_unicode toggles)
+    let both_jit = crate::cli::format_loaded_summary(Some(34.2), Some(4.3), Some(49.7), Some(6.8));
+    assert!(
+        both_jit == "↓ 34.2 (jit 4.3)  ↑ 49.7 (jit 6.8) ms"
+            || both_jit == "v 34.2 (jit 4.3)  ^ 49.7 (jit 6.8) ms",
+        "unexpected loaded summary: {both_jit}"
+    );
+    let both_plain = crate::cli::format_loaded_summary(Some(34.2), None, Some(49.7), None);
+    assert!(both_plain == "↓ 34.2 ms  ↑ 49.7 ms" || both_plain == "v 34.2 ms  ^ 49.7 ms");
+    let down_only = crate::cli::format_loaded_summary(Some(34.2), Some(4.3), None, None);
+    assert!(
+        down_only == "↓ 34.2 ms (jit 4.3)  ↑ —" || down_only == "v 34.2 ms (jit 4.3)  ^ --"
+    );
+    let empty = crate::cli::format_loaded_summary(None, None, None, None);
+    assert!(empty == "—" || empty == "--");
 
     let netsh = "\
 Admin State    State          Type             Interface Name
@@ -865,6 +929,7 @@ fn test_multistream_mock_server_and_cancel() {
                 Ok((mut stream, _)) => {
                     let payload = payload.clone();
                     std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                         let mut hdr_buf = [0u8; 4096];
                         let n = match stream.read(&mut hdr_buf) {
@@ -943,6 +1008,7 @@ fn test_multistream_mock_server_and_cancel() {
         streams: Some(3),
         max_down_bytes: 5_000_000,
         max_up_bytes: 5_000_000,
+        bufferbloat_mode: false,
     };
     let res = runner.run_test_with_options(&server, opts).unwrap();
     assert!(res.down_mbps > 0.0);
@@ -977,3 +1043,1318 @@ fn test_upload_reader_stop_aborts_std_io_copy_immediately() {
     let err = std::io::copy(&mut reader, &mut std::io::sink()).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
 }
+
+#[test]
+fn test_blip_score_suitability_and_glossary() {
+    use crate::bufferbloat::{compute_blip_score, compute_suitability, explain_glossary, Rating};
+
+    // None when no loaded latency exists
+    assert!(compute_blip_score(15.0, None, None, None, None).is_none());
+
+    // A+ when both directions < 5 ms bloat
+    let s1 = compute_blip_score(10.0, Some(12.0), Some(14.0), Some(13.0), Some(14.5)).unwrap();
+    assert_eq!(s1.grade, "A+");
+    assert!(!s1.tail_spike);
+
+    // Worst direction sets grade + tail spike triggers when p95 is worse tier
+    let s2 = compute_blip_score(15.0, Some(22.0), Some(38.0), Some(30.0), Some(180.0)).unwrap();
+    assert_eq!(s2.grade, "A"); // up bloat = 23.0 ms (<30)
+    assert_eq!(s2.down_bloat_ms, Some(7.0));
+    assert_eq!(s2.up_bloat_ms, Some(23.0));
+    assert!(s2.tail_spike); // p95 bloat = 165 ms (C)
+
+    // Suitability checks
+    let good = compute_suitability(500.0, 400.0, 12.0, Some(4.0), Some(8.0), Some(12.0), Some(2.0), Some(0.0));
+    assert_eq!(good.web_streaming.rating, Rating::Good);
+    assert_eq!(good.calls.rating, Rating::Good);
+    assert_eq!(good.gaming.rating, Rating::Good);
+    assert_eq!(good.remote_shell.rating, Rating::Good);
+
+    let poor = compute_suitability(8.0, 2.0, 110.0, Some(250.0), Some(300.0), Some(420.0), Some(60.0), Some(3.5));
+    assert_eq!(poor.web_streaming.rating, Rating::Poor);
+    assert_eq!(poor.calls.rating, Rating::Poor);
+    assert_eq!(poor.gaming.rating, Rating::Poor);
+    assert_eq!(poor.remote_shell.rating, Rating::Poor);
+    assert!(poor.gaming.reason.is_some());
+
+    assert!(!explain_glossary().is_empty());
+}
+
+#[test]
+fn test_compute_loaded_stats_warmup_and_p95() {
+    use crate::bufferbloat::compute_loaded_stats;
+
+    assert!(compute_loaded_stats(&[], 1.2).is_none());
+
+    // 3 warmup samples (huge handshake spikes) + 20 steady-state samples
+    let mut samples = vec![(0.1, 900.0), (0.4, 800.0), (0.9, 700.0)];
+    for i in 0..19 {
+        samples.push((1.3 + i as f64 * 0.1, 20.0));
+    }
+    samples.push((3.5, 200.0)); // 95th/max spike
+
+    let st = compute_loaded_stats(&samples, 1.2).unwrap();
+    assert_eq!(st.sample_count, 20);
+    assert_eq!(st.timeout_count, 0);
+    assert_eq!(st.min_ms, 20.0);
+    assert_eq!(st.median_ms, 20.0);
+    assert_eq!(st.max_ms, 200.0);
+    assert_eq!(st.mean_ms, 29.0);
+    // Hyndman & Fan Type 7 linear interpolation: pos = 0.95 * 19 = 18.05
+    // -> 20.0 + 0.05 * (200.0 - 20.0) = 29.0
+    assert_eq!(st.p95_ms, 29.0);
+
+    // Bloated link with only 6 steady samples (>= 4) must NOT fall back to warmup!
+    let bloated = vec![
+        (0.2, 12.0),
+        (0.6, 14.0),
+        (1.5, 400.0),
+        (2.0, 420.0),
+        (2.5, 450.0),
+        (3.0, 410.0),
+        (3.5, 430.0),
+        (4.0, 460.0),
+    ];
+    let st_bloated = compute_loaded_stats(&bloated, 1.2).unwrap();
+    assert_eq!(st_bloated.sample_count, 6);
+    assert!(st_bloated.median_ms >= 400.0);
+
+    // Fallback when < 4 steady-state samples exist
+    let small = vec![(0.2, 10.0), (0.5, 30.0), (0.8, 50.0)];
+    let st_small = compute_loaded_stats(&small, 1.2).unwrap();
+    assert_eq!(st_small.sample_count, 3);
+    assert_eq!(st_small.mean_ms, 30.0);
+}
+
+#[test]
+fn test_gateway_parsers_ping_rtt_and_diagnosis() {
+    use crate::bufferbloat::diagnose_bufferbloat;
+    use crate::engine::{
+        parse_linux_proc_route_gateway, parse_macos_gateway, parse_ping_rtt_ms,
+    };
+
+    let mac_out = "   route to: default\ndestination: default\n    gateway: 192.168.1.1\n  interface: en0\n";
+    assert_eq!(parse_macos_gateway(mac_out), Some("192.168.1.1".to_string()));
+
+    // 0101A8C0 in little-endian hex = 192.168.1.1
+    let linux_route = "Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0101A8C0\t0003\n";
+    assert_eq!(
+        parse_linux_proc_route_gateway(linux_route),
+        Some("192.168.1.1".to_string())
+    );
+
+    assert_eq!(parse_ping_rtt_ms("64 bytes from 192.168.1.1: icmp_seq=0 ttl=64 time=2.45 ms"), Some(2.45));
+    assert_eq!(parse_ping_rtt_ms("Reply from 192.168.1.1: bytes=32 time<1ms TTL=64"), Some(1.0));
+
+    assert!(diagnose_bufferbloat(Some(1.5), Some(2.0), Some(2.5), Some(12.0), true).contains("Clean"));
+    assert!(diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), true).contains("Wi-Fi/router"));
+    assert!(diagnose_bufferbloat(Some(1.5), Some(80.0), Some(2.0), Some(90.0), false).contains("router queue"));
+    assert!(diagnose_bufferbloat(Some(1.5), Some(3.0), Some(4.0), Some(120.0), false).contains("upstream"));
+    assert!(diagnose_bufferbloat(None, None, None, Some(120.0), false).contains("didn't reply"));
+}
+
+#[test]
+fn test_export_formats_privacy_and_atomic_write() {
+    use crate::export::{
+        atomic_write_file, default_export_filename, render_export, ExportFormat, ExportScope,
+    };
+    use crate::history::HistoryRow;
+    use std::path::Path;
+
+    let row = HistoryRow {
+        id: 42,
+        tested_at: "2026-12-23 01:50".to_string(),
+        ping_ms: 18.4,
+        download_mbps: 312.55,
+        upload_mbps: 98.12,
+        isp: "Acme Fiber, Inc.".to_string(),
+        location: "Austin, TX, US".to_string(),
+        ip: "203.0.113.42".to_string(),
+        iface: "Wi-Fi (en0)".to_string(),
+        vpn: "utun9".to_string(),
+        down_mb: 250.0,
+        up_mb: 80.0,
+        edge: "DFW (Dallas, US)".to_string(),
+        server: "cloudflare".to_string(),
+        jitter_ms: Some(2.3),
+        packet_loss_pct: Some(0.0),
+        ping_min_ms: Some(15.0),
+        ping_max_ms: Some(25.0),
+        loss_source: Some("icmp".to_string()),
+        down_latency_ms: Some(32.4),
+        up_latency_ms: Some(68.4),
+        bufferbloat_grade: Some("B".to_string()),
+        down_lat_mean_ms: Some(34.0),
+        down_lat_p95_ms: Some(50.0),
+        down_lat_max_ms: Some(65.0),
+        down_lat_jitter_ms: Some(4.5),
+        up_lat_mean_ms: Some(70.0),
+        up_lat_p95_ms: Some(95.0),
+        up_lat_max_ms: Some(110.0),
+        up_lat_jitter_ms: Some(9.2),
+        gw_idle_ms: Some(2.1),
+        gw_down_ms: Some(3.0),
+        gw_up_ms: Some(4.5),
+        diagnosis: Some("Likely upstream (modem/ISP; LAN +2 ms flat)".to_string()),
+    };
+
+    // CSV (unmasked) checks escaping of comma in ISP name & loaded jitter columns
+    let csv = render_export(&[&row], ExportFormat::Csv, false);
+    let mut lines = csv.lines();
+    let hdr = lines.next().unwrap();
+    assert!(hdr.starts_with("id,tested_at,ping_ms,"));
+    assert!(hdr.contains(",down_lat_jitter_ms,"));
+    assert!(hdr.contains(",up_lat_jitter_ms,"));
+    let data_line = lines.next().unwrap();
+    assert!(data_line.contains("\"Acme Fiber, Inc.\""));
+    assert!(data_line.contains("203.0.113.42"));
+    assert!(data_line.contains(",B,"));
+
+    // JSON (privacy ON) uses null for redacted PII while keeping media type & metrics
+    let json = render_export(&[&row], ExportFormat::Json, true);
+    assert!(!json.contains("Acme Fiber"));
+    assert!(!json.contains("203.0.113.42"));
+    assert!(!json.contains("Austin"));
+    assert!(!json.contains("utun9"));
+    assert!(!json.contains("en0"));
+    assert!(!json.contains("DFW"));
+    assert!(json.contains("\"isp\": null"));
+    assert!(json.contains("\"ip\": null"));
+    assert!(json.contains("\"edge\": null"));
+    assert!(json.contains("\"server\": null"));
+    assert!(json.contains("\"iface\": \"Wi-Fi\""));
+    assert!(json.contains("\"privacy_mode\": true"));
+    assert!(json.contains("\"blip_score\": \"B\""));
+    assert!(json.contains("\"down_lat_jitter_ms\": 4.5"));
+    assert!(json.contains("\"up_lat_jitter_ms\": 9.2"));
+
+    // CSV (privacy ON) leaves redacted PII fields blank
+    let csv_priv = render_export(&[&row], ExportFormat::Csv, true);
+    let data_priv = csv_priv.lines().nth(1).unwrap();
+    assert!(!data_priv.contains("Acme Fiber"));
+    assert!(!data_priv.contains("203.0.113.42"));
+    assert!(!data_priv.contains("░"));
+    assert!(data_priv.ends_with(",,,,Wi-Fi,,,"));
+
+    // Markdown (privacy ON) renders valid table with ****** masking
+    let md = render_export(&[&row], ExportFormat::Markdown, true);
+    assert!(md.contains("# `blip` Speed Test Export"));
+    assert!(md.contains("| 42 |"));
+    assert!(md.contains("312.55 Mbps"));
+    assert!(md.contains("Upstream"));
+    assert!(md.contains("`******` · `******`"));
+    assert!(!md.contains("░"));
+    assert!(!md.contains("Acme Fiber"));
+
+    // Filename & extension inference
+    let fname = default_export_filename(ExportScope::Selected, Some(42), ExportFormat::Csv);
+    assert!(fname.starts_with("blip-run-42-") && fname.ends_with(".csv"));
+    let hname = default_export_filename(ExportScope::Visible, Some(42), ExportFormat::Markdown);
+    assert!(hname.starts_with("blip-history-") && hname.ends_with(".md"));
+    assert_eq!(ExportFormat::from_extension(Path::new("out.json")), Some(ExportFormat::Json));
+    assert_eq!(ExportFormat::from_extension(Path::new("out.CSV")), Some(ExportFormat::Csv));
+    assert_eq!(ExportFormat::from_extension(Path::new("out.md")), Some(ExportFormat::Markdown));
+    assert_eq!(ExportFormat::from_extension(Path::new("out.txt")), None);
+
+    // Atomic write in isolated temp directory
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("nested").join("export.csv");
+    atomic_write_file(&dest, &csv).unwrap();
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), csv);
+    assert!(!dest.with_file_name("export.csv.tmp").exists());
+}
+
+#[test]
+fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
+    use crate::engine::{parse_server_timing_ms, SpeedTestRunner, TestOptions, TestPhase};
+    use crate::servers::{ProviderKind, ServerSpec};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Unit checks on Server-Timing parser
+    assert_eq!(parse_server_timing_ms("cfRequestDuration;dur=4.75"), Some(4.75));
+    assert_eq!(
+        parse_server_timing_ms("cfL4;desc=proto, cfRequestDuration;dur=12.5, edge;dur=1"),
+        Some(12.5)
+    );
+    assert_eq!(parse_server_timing_ms("CFREQUESTDURATION;DUR=0.8"), Some(0.8));
+    assert_eq!(parse_server_timing_ms("other;dur=9.9"), None);
+    assert_eq!(parse_server_timing_ms("cfRequestDuration;dur=-3.0"), None);
+    assert_eq!(parse_server_timing_ms("cfRequestDuration;dur=bad"), None);
+
+    // Local keep-alive HTTP/1.1 mock server verifying idle warmup + 10 probes share 1 TCP socket
+    // and subtract cfRequestDuration from measured RTT.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let runner = SpeedTestRunner::new();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let idle_ping_tcp_conns = Arc::new(AtomicUsize::new(0));
+    let idle_ping_reqs = Arc::new(AtomicUsize::new(0));
+    let idle_srv_sleeps_ms = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
+
+    let stop_bg = stop_srv.clone();
+    let state_bg = runner.state.clone();
+    let conns_bg = idle_ping_tcp_conns.clone();
+    let reqs_bg = idle_ping_reqs.clone();
+    let sleeps_bg = idle_srv_sleeps_ms.clone();
+
+    let srv_handle = std::thread::spawn(move || {
+        let payload = Arc::new(vec![b'a'; 131_072]);
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = payload.clone();
+                    let state_bg = state_bg.clone();
+                    let conns_bg = conns_bg.clone();
+                    let reqs_bg = reqs_bg.clone();
+                    let sleeps_bg = sleeps_bg.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut first_on_conn = true;
+                        let mut hdr_buf = [0u8; 4096];
+                        loop {
+                            let n = match stream.read(&mut hdr_buf) {
+                                Ok(n) if n > 0 => n,
+                                _ => break,
+                            };
+                            let req_str = String::from_utf8_lossy(&hdr_buf[..n]);
+                            let first_line = req_str.lines().next().unwrap_or("");
+                            if first_line.starts_with("GET /empty") {
+                                let in_idle_ping =
+                                    state_bg.lock().unwrap().phase == TestPhase::Ping;
+                                let reported_srv_ms = if in_idle_ping {
+                                    if first_on_conn {
+                                        conns_bg.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    reqs_bg.fetch_add(1, Ordering::Relaxed);
+                                    // Simulate >=60ms server processing and report the actual
+                                    // elapsed duration (minus 2ms) via Server-Timing so CI
+                                    // thread::sleep oversleep does not inflate subtracted RTT.
+                                    let t_srv = std::time::Instant::now();
+                                    std::thread::sleep(Duration::from_millis(60));
+                                    let actual_ms = t_srv.elapsed().as_secs_f64() * 1000.0;
+                                    sleeps_bg.lock().unwrap().push(actual_ms);
+                                    (actual_ms - 2.0).max(0.0)
+                                } else {
+                                    0.0
+                                };
+                                first_on_conn = false;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nServer-Timing: cfRequestDuration;dur={reported_srv_ms:.2}\r\nConnection: keep-alive\r\n\r\n"
+                                );
+                                if stream.write_all(resp.as_bytes()).is_err() {
+                                    break;
+                                }
+                            } else if first_line.starts_with("GET /down") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    payload.len()
+                                );
+                                if stream.write_all(hdr.as_bytes()).is_ok() {
+                                    let _ = stream.write_all(&payload);
+                                }
+                                break;
+                            } else if first_line.starts_with("POST /up") {
+                                let cl = req_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                let body_start =
+                                    req_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
+                                let mut rem = cl.saturating_sub(n.saturating_sub(body_start));
+                                let mut sink = [0u8; 16384];
+                                while rem > 0 {
+                                    let to_read = rem.min(sink.len());
+                                    match stream.read(&mut sink[..to_read]) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(k) => rem -= k,
+                                    }
+                                }
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = ServerSpec {
+        id: "mock-keepalive".to_string(),
+        name: "Mock KeepAlive".to_string(),
+        country: "US".to_string(),
+        location: "Localhost".to_string(),
+        provider: ProviderKind::LibreSpeed,
+        host: format!("127.0.0.1:{}", addr.port()),
+        ping_url: format!("http://127.0.0.1:{}/empty", addr.port()),
+        down_url: format!("http://127.0.0.1:{}/down", addr.port()),
+        up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+    };
+
+    let opts = TestOptions {
+        duration_secs: 2,
+        streams: Some(2),
+        max_down_bytes: 2_000_000,
+        max_up_bytes: 2_000_000,
+        bufferbloat_mode: false,
+    };
+    let res = runner.run_test_with_options(&server, opts).unwrap();
+
+    // Warmup + 10 timed probes = 11 requests all reusing a single warm keep-alive socket!
+    assert_eq!(idle_ping_reqs.load(Ordering::Relaxed), 11);
+    assert_eq!(idle_ping_tcp_conns.load(Ordering::Relaxed), 1);
+    let min_srv_ms = idle_srv_sleeps_ms
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        min_srv_ms >= 50.0,
+        "expected >=50ms simulated server delay, got {min_srv_ms}"
+    );
+    // Subtracted RTT should be ~2ms + loopback overhead, far below half of the >=60ms server sleep.
+    assert!(
+        res.ping_ms < min_srv_ms * 0.5,
+        "expected Server-Timing subtraction to keep ping_ms < {:.1}ms (min_srv={:.1}ms), got {:.2}ms",
+        min_srv_ms * 0.5,
+        min_srv_ms,
+        res.ping_ms
+    );
+    // Honest TLS reporting for plain http://
+    assert_eq!(runner.snapshot().tls_version, "Plaintext");
+    assert!(res.upload_server.is_none());
+
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+}
+
+#[test]
+fn test_resolve_packet_loss_blocked_icmp_fallback() {
+    use crate::engine::resolve_packet_loss;
+
+    // 100% ICMP loss while HTTP probes succeeded -> firewall blocked ICMP, fall back to HTTP
+    assert_eq!(resolve_packet_loss(Some(100.0), 0.0), (0.0, "http".to_string()));
+    assert_eq!(resolve_packet_loss(Some(100.0), 10.0), (10.0, "http".to_string()));
+    // Real total outage (both ICMP and HTTP 100% loss) -> keep ICMP
+    assert_eq!(resolve_packet_loss(Some(100.0), 100.0), (100.0, "icmp".to_string()));
+    // Reachable ICMP with partial loss -> trust wire-level ICMP
+    assert_eq!(resolve_packet_loss(Some(5.0), 0.0), (5.0, "icmp".to_string()));
+    assert_eq!(resolve_packet_loss(Some(0.0), 0.0), (0.0, "icmp".to_string()));
+    // No ICMP available -> fall back to HTTP
+    assert_eq!(resolve_packet_loss(None, 20.0), (20.0, "http".to_string()));
+}
+
+#[test]
+fn test_early_cap_steady_state_excludes_warmup() {
+    use crate::engine::compute_steady_state_mbps_with_warmup;
+
+    // Simulate a multi-gigabit link hitting safety cap at t = 1.9s:
+    // 10 slow-start slices (t < 1.2s at 200 Mbps) + 7 steady slices (t >= 1.2s at 2000 Mbps).
+    let mut slices = Vec::new();
+    for i in 1..=10 {
+        slices.push((i as f64 * 0.1, 200.0));
+    }
+    for i in 0..7 {
+        slices.push((1.2 + i as f64 * 0.1, 2000.0));
+    }
+    let mbps = compute_steady_state_mbps_with_warmup(&slices, 200_000_000, 1.9, 1.2);
+    assert!(
+        (mbps - 2000.0).abs() < 1e-6,
+        "expected steady-state 2000 Mbps without slow-start dilution, got {mbps}"
+    );
+
+    // Very short capped run (< 1.2s total): skip initial 30% slow-start ramp-up
+    let short_slices = vec![
+        (0.1, 100.0),
+        (0.2, 200.0),
+        (0.3, 1000.0),
+        (0.4, 1000.0),
+        (0.5, 1000.0),
+        (0.6, 1000.0),
+        (0.7, 1000.0),
+        (0.8, 1000.0),
+    ];
+    let short_mbps = compute_steady_state_mbps_with_warmup(&short_slices, 80_000_000, 0.8, 1.2);
+    assert!(
+        (short_mbps - 1000.0).abs() < 1e-6,
+        "expected 30% ramp-up skip to yield 1000 Mbps, got {short_mbps}"
+    );
+}
+
+#[test]
+fn test_upload_helpers_incompressible_and_chunk_sizing() {
+    use crate::engine::{adaptive_upload_chunk_bytes, generate_incompressible_buf};
+    use std::collections::HashSet;
+
+    let buf = generate_incompressible_buf(65_536);
+    assert_eq!(buf.len(), 65_536);
+    let distinct: HashSet<u8> = buf.iter().copied().collect();
+    assert!(
+        distinct.len() > 240,
+        "expected near-uniform byte distribution, got {} distinct bytes",
+        distinct.len()
+    );
+    // Ensure not trivially repeating every 256 bytes
+    assert_ne!(&buf[0..32], &buf[256..288]);
+
+    // Throughput-scaled upload chunk sizes (decimal SI bytes)
+    assert_eq!(adaptive_upload_chunk_bytes(2.0, false), 512_000);
+    assert_eq!(adaptive_upload_chunk_bytes(20.0, false), 1_000_000);
+    assert_eq!(adaptive_upload_chunk_bytes(80.0, false), 4_000_000);
+    assert_eq!(adaptive_upload_chunk_bytes(300.0, false), 8_000_000);
+    assert_eq!(adaptive_upload_chunk_bytes(1000.0, false), 16_000_000);
+    // Postman Echo caps at 1 MB
+    assert_eq!(adaptive_upload_chunk_bytes(1000.0, true), 65_536);
+}
+
+#[test]
+fn test_percentile_interpolation_and_timeout_accounting() {
+    use crate::bufferbloat::{
+        compute_loaded_stats_with_timeouts, median_sorted, percentile_sorted,
+    };
+
+    assert!((median_sorted(&[10.0, 20.0, 30.0]) - 20.0).abs() < 1e-6);
+    assert!((median_sorted(&[10.0, 20.0, 30.0, 40.0]) - 25.0).abs() < 1e-6);
+
+    // For n = 10, Type 7 linear interpolation p95 is strictly below max (never collapses to max)
+    let ten = [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 110.0];
+    let p95_ten = percentile_sorted(&ten, 0.95);
+    // pos = 0.95 * 9 = 8.55 -> 10 + 0.55 * 100 = 65.0
+    assert!((p95_ten - 65.0).abs() < 1e-6);
+
+    let samples = vec![
+        (1.5, 40.0),
+        (2.0, 50.0),
+        (2.5, 60.0),
+        (3.0, 5000.0), // recorded timeout spike
+    ];
+    let st = compute_loaded_stats_with_timeouts(&samples, 1.2, 1).unwrap();
+    assert_eq!(st.timeout_count, 1);
+    assert_eq!(st.sample_count, 4);
+    assert_eq!(st.max_ms, 5000.0);
+}
+
+#[test]
+fn test_diagnose_bufferbloat_mixed_and_directional() {
+    use crate::bufferbloat::{diagnose_bufferbloat, diagnose_bufferbloat_directional};
+
+    // Mixed: router added +35 ms, ISP added +265 ms (total +300 ms) -> MUST say Mixed, NOT "ISP looks fine"
+    let mixed = diagnose_bufferbloat(Some(2.0), Some(37.0), Some(3.0), Some(300.0), true);
+    assert!(
+        mixed.contains("Mixed"),
+        "expected Mixed diagnosis when both router and ISP lag, got: {mixed}"
+    );
+    assert!(!mixed.contains("ISP looks fine"));
+
+    // Local dominant: router added +80 ms out of +90 ms total -> Likely local (ISP looks fine)
+    let local = diagnose_bufferbloat(Some(2.0), Some(82.0), Some(3.0), Some(90.0), false);
+    assert!(local.contains("Likely local"));
+    assert!(local.contains("ISP looks fine"));
+
+    // Directional accuracy: download had +10ms internet bloat & +43ms Wi-Fi gw hiccup,
+    // while upload had +150ms internet bloat & +1ms gw -> worst direction is upload -> Likely upstream!
+    let dir_up = diagnose_bufferbloat_directional(
+        Some(2.0),
+        Some(45.0),
+        Some(3.0),
+        Some(10.0),
+        Some(150.0),
+        true,
+    );
+    assert!(
+        dir_up.contains("Likely upstream"),
+        "expected directional diagnosis to inspect gw_up for upload bloat, got: {dir_up}"
+    );
+}
+
+#[test]
+fn test_suitability_idle_gaming_p95_and_missing_bloat() {
+    use crate::bufferbloat::{compute_blip_score, compute_suitability, Rating};
+
+    // GEO satellite: fast bandwidth, 0% loss, 0 bloat, but 650 ms idle ping -> Calls & SSH/RDP Poor
+    let sat = compute_suitability(150.0, 25.0, 650.0, Some(5.0), Some(5.0), Some(10.0), Some(3.0), Some(0.0));
+    assert_eq!(sat.web_streaming.rating, Rating::Good);
+    assert_eq!(sat.calls.rating, Rating::Poor);
+    assert!(sat.calls.reason.as_deref().unwrap_or("").contains("idle"));
+    assert_eq!(sat.gaming.rating, Rating::Poor);
+    assert_eq!(sat.remote_shell.rating, Rating::Poor);
+    assert!(sat.remote_shell.reason.as_deref().unwrap_or("").contains("idle"));
+
+    // Gaming requires minimum bandwidth (>= 5/1 Mbps) and low p95 bloat (< 60 ms)
+    let slow_game = compute_suitability(1.0, 0.3, 15.0, Some(5.0), Some(5.0), Some(10.0), Some(1.0), Some(0.0));
+    assert_eq!(slow_game.gaming.rating, Rating::Poor);
+    let spiky_game = compute_suitability(200.0, 50.0, 15.0, Some(10.0), Some(12.0), Some(85.0), Some(2.0), Some(0.0));
+    assert_eq!(spiky_game.gaming.rating, Rating::Fair);
+    assert!(spiky_game.gaming.reason.as_deref().unwrap_or("").contains("p95"));
+
+    // Missing loaded latency discloses "bloat n/a" on latency-sensitive apps instead of silent Good
+    let no_bloat = compute_suitability(300.0, 100.0, 15.0, None, None, None, Some(2.0), Some(0.0));
+    assert_eq!(no_bloat.calls.rating, Rating::Good);
+    assert_eq!(no_bloat.calls.reason.as_deref(), Some("bloat n/a"));
+    assert_eq!(no_bloat.gaming.reason.as_deref(), Some("bloat n/a"));
+    assert_eq!(no_bloat.remote_shell.reason.as_deref(), Some("bloat n/a"));
+
+    // Rounding consistency between live unrounded floats and DB-reloaded 1-decimal floats at cutoff
+    let live = compute_blip_score(10.04, Some(15.01), None, None, None).unwrap();
+    let db = compute_blip_score(10.0, Some(15.0), None, None, None).unwrap();
+    assert_eq!(live.grade, db.grade);
+    assert_eq!(live.basis_ms, db.basis_ms);
+}
+
+#[test]
+fn test_linux_proc_route_lowest_metric_and_parse_all_ping_rtts() {
+    use crate::engine::{parse_all_ping_rtts, parse_linux_proc_route_gateway};
+
+    // Wi-Fi (metric 600, 192.168.2.1 = 0102A8C0) listed BEFORE Ethernet (metric 100, 192.168.1.1 = 0101A8C0)
+    let proc_route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask
+wlan0\t00000000\t0102A8C0\t0003\t0\t0\t600\t00000000
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000
+";
+    assert_eq!(
+        parse_linux_proc_route_gateway(proc_route),
+        Some("192.168.1.1".to_string())
+    );
+
+    let multi_ping = "\
+64 bytes from 192.168.1.1: icmp_seq=1 ttl=64 time=1.82 ms
+64 bytes from 192.168.1.1: icmp_seq=2 ttl=64 time=2.15 ms
+64 bytes from 192.168.1.1: icmp_seq=3 ttl=64 time=1.95 ms
+--- 192.168.1.1 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss
+";
+    assert_eq!(parse_all_ping_rtts(multi_ping), vec![1.82, 2.15, 1.95]);
+}
+
+#[test]
+fn test_install_channel_detection_and_os_upgrade_commands() {
+    use crate::update::{
+        channel_label, detect_install_channel_from_path, upgrade_command_for_os,
+    };
+    use std::path::Path;
+
+    // Homebrew (macOS & Linuxbrew)
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new("/opt/homebrew/Cellar/blip-speedtest/0.10.0/bin/blip"),
+            false,
+            false
+        ),
+        "homebrew"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new("/home/linuxbrew/.linuxbrew/Cellar/blip-speedtest/0.10.0/bin/blip"),
+            false,
+            false
+        ),
+        "homebrew"
+    );
+
+    // Cargo & source checkout with Windows backslashes and Unix forward slashes
+    assert_eq!(
+        detect_install_channel_from_path(Path::new(r"C:\Users\alice\.cargo\bin\blip.exe"), true, false),
+        "cargo"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(Path::new("/home/alice/.cargo/bin/blip"), false, false),
+        "cargo"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(Path::new(r"C:\dev\blip\target\release\blip.exe"), true, false),
+        "source"
+    );
+
+    // npm, pnpm, pipx, uv, scoop, AUR
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new(r"C:\Users\alice\AppData\Roaming\npm\node_modules\@picogeeks\blip-speedtest-linux-x64\bin\blip"),
+            true,
+            false
+        ),
+        "npm"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new("/home/alice/.local/share/pnpm/global/5/.pnpm/@picogeeks+blip-speedtest-linux-x64@0.10.0/node_modules/@picogeeks/blip-speedtest-linux-x64/bin/blip"),
+            false,
+            false
+        ),
+        "npm"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new(r"C:\Users\alice\.local\pipx\venvs\blip-speedtest\Scripts\blip.exe"),
+            true,
+            false
+        ),
+        "pipx"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new("/home/alice/.local/share/uv/tools/blip-speedtest/bin/blip"),
+            false,
+            false
+        ),
+        "uv"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new(r"C:\Users\alice\scoop\apps\blip\current\blip.exe"),
+            true,
+            false
+        ),
+        "scoop"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(Path::new("/usr/bin/blip"), false, true),
+        "aur"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(Path::new("/usr/bin/blip"), false, false),
+        "standalone"
+    );
+
+    // pip detection via macOS/Windows Python user paths AND real venv/dist-info directory layout
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new("/Users/alice/Library/Python/3.12/bin/blip"),
+            false,
+            false
+        ),
+        "pip"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new(r"C:\Users\alice\AppData\Roaming\Python\Python312\Scripts\blip.exe"),
+            true,
+            false
+        ),
+        "pip"
+    );
+    let tmp_venv = TempDir::new().unwrap();
+    std::fs::write(tmp_venv.path().join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    let venv_bin = tmp_venv.path().join("bin");
+    std::fs::create_dir_all(&venv_bin).unwrap();
+    let venv_exe = venv_bin.join("blip");
+    assert_eq!(
+        detect_install_channel_from_path(&venv_exe, false, false),
+        "pip"
+    );
+
+    // OS-aware upgrade commands
+    assert!(upgrade_command_for_os("standalone", true).contains("install.ps1"));
+    assert!(upgrade_command_for_os("standalone", false).contains("install.sh"));
+    assert_eq!(upgrade_command_for_os("uv", false), "uv tool upgrade blip-speedtest");
+    assert_eq!(upgrade_command_for_os("scoop", true), "scoop update blip");
+    assert_eq!(channel_label("uv"), "uv tool");
+    assert_eq!(channel_label("scoop"), "Scoop");
+}
+
+#[test]
+fn test_changelog_extraction_and_cli_flags() {
+    use crate::cli::CliArgs;
+    use crate::update::{
+        current_version_changelog, extract_changelog_section, release_notes_enabled,
+        EMBEDDED_CHANGELOG,
+    };
+    use clap::Parser;
+
+    assert!(release_notes_enabled());
+    let cur = current_version_changelog().expect("current version should exist in CHANGELOG.md");
+    assert!(!cur.is_empty());
+
+    let sample = "\
+# Changelog
+
+## [v0.10.0]
+
+### Added
+- Bufferbloat soak mode
+
+## [v0.9.0]
+
+### Added
+- Multi-stream engine
+";
+    assert_eq!(
+        extract_changelog_section(sample, "v0.10.0").as_deref(),
+        Some("### Added\n- Bufferbloat soak mode")
+    );
+    assert_eq!(
+        extract_changelog_section(sample, "0.10.0-rc.1").as_deref(),
+        Some("### Added\n- Bufferbloat soak mode")
+    );
+    assert_eq!(
+        extract_changelog_section(sample, "v0.9.0").as_deref(),
+        Some("### Added\n- Multi-stream engine")
+    );
+    assert_eq!(extract_changelog_section(sample, "v9.9.9"), None);
+    assert!(EMBEDDED_CHANGELOG.contains("## [v0.10.0]"));
+
+    let cl_args = CliArgs::try_parse_from(["blip", "--changelog"]).unwrap();
+    assert!(cl_args.changelog);
+    let open_args = CliArgs::try_parse_from(["blip", "--check-update", "--open"]).unwrap();
+    assert!(open_args.check_update && open_args.open);
+}
+
+#[test]
+fn test_static_http_ping_handles_servers_that_drop_head() {
+    use crate::engine::{SpeedTestRunner, TestOptions};
+    use crate::servers::{ProviderKind, ServerSpec};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Mock server mimicking Hetzner nginx: immediately drops HEAD connections (empty reply),
+    // while serving GET Range: bytes=0-0 -> 206 Partial Content and full Range downloads.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let head_hits = Arc::new(AtomicUsize::new(0));
+    let range_zero_hits = Arc::new(AtomicUsize::new(0));
+
+    let stop_bg = stop_srv.clone();
+    let head_bg = head_hits.clone();
+    let range_bg = range_zero_hits.clone();
+
+    let srv_handle = std::thread::spawn(move || {
+        let payload = Arc::new(vec![b'z'; 131_072]);
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = payload.clone();
+                    let head_bg = head_bg.clone();
+                    let range_bg = range_bg.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut hdr_buf = [0u8; 4096];
+                        loop {
+                            let n = match stream.read(&mut hdr_buf) {
+                                Ok(n) if n > 0 => n,
+                                _ => break,
+                            };
+                            let req_str = String::from_utf8_lossy(&hdr_buf[..n]);
+                            let first_line = req_str.lines().next().unwrap_or("");
+                            if first_line.starts_with("HEAD ") {
+                                head_bg.fetch_add(1, Ordering::Relaxed);
+                                // Drop connection without replying (Hetzner nginx 444 behavior)
+                                break;
+                            } else if first_line.starts_with("GET /100MB.bin") {
+                                let is_ping_range = req_str
+                                    .lines()
+                                    .any(|l| l.eq_ignore_ascii_case("range: bytes=0-0"));
+                                if is_ping_range {
+                                    range_bg.fetch_add(1, Ordering::Relaxed);
+                                    let hdr = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/131072\r\nConnection: keep-alive\r\n\r\nz";
+                                    if stream.write_all(hdr).is_err() {
+                                        break;
+                                    }
+                                } else {
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        payload.len()
+                                    );
+                                    if stream.write_all(hdr.as_bytes()).is_ok() {
+                                        let _ = stream.write_all(&payload);
+                                    }
+                                    break;
+                                }
+                            } else if first_line.starts_with("POST /up") {
+                                let cl = req_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                let body_start =
+                                    req_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
+                                let mut rem = cl.saturating_sub(n.saturating_sub(body_start));
+                                let mut sink = [0u8; 16384];
+                                while rem > 0 {
+                                    let to_read = rem.min(sink.len());
+                                    match stream.read(&mut sink[..to_read]) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(k) => rem -= k,
+                                    }
+                                }
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = ServerSpec {
+        id: "mock-hetzner".to_string(),
+        name: "Mock Hetzner".to_string(),
+        country: "DE".to_string(),
+        location: "Nuremberg, DE".to_string(),
+        provider: ProviderKind::StaticHttp,
+        host: format!("127.0.0.1:{}", addr.port()),
+        ping_url: format!("http://127.0.0.1:{}/100MB.bin", addr.port()),
+        down_url: format!("http://127.0.0.1:{}/100MB.bin", addr.port()),
+        up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+    };
+
+    let runner = SpeedTestRunner::new();
+    let opts = TestOptions {
+        duration_secs: 2,
+        streams: Some(2),
+        max_down_bytes: 2_000_000,
+        max_up_bytes: 2_000_000,
+        bufferbloat_mode: false,
+    };
+    let res = runner.run_test_with_options(&server, opts).unwrap();
+    assert_eq!(head_hits.load(Ordering::Relaxed), 0);
+    assert!(range_zero_hits.load(Ordering::Relaxed) >= 11);
+    assert!(res.ping_ms > 0.0);
+    assert!(res.down_mbps > 0.0);
+    assert!(res.up_mbps > 0.0);
+
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+}
+
+#[test]
+fn test_expanded_server_country_inference_and_no_ovh() {
+    use crate::servers::{builtin_servers, parse_librespeed_json};
+
+    let builtins = builtin_servers();
+    assert!(!builtins.iter().any(|s| s.id == "ovh-rbx"));
+    assert!(builtins.iter().any(|s| s.id == "hetzner-sin"));
+
+    let sample = r#"[
+        {"id": 104, "name": "Argalasti, Magnesia, Greece", "server": "https://argalasti.example/"},
+        {"id": 106, "name": "Belgrade, Serbia (SOX)", "server": "https://sox.example/"},
+        {"id": 79,  "name": "Prague, Czech Republic (CESNET)", "server": "https://cesnet.example/"},
+        {"id": 109, "name": "Detroit, Michigan (RackGenius)", "server": "https://dtw.example/"},
+        {"id": 49,  "name": "London, England (Clouvider)", "server": "https://lon.example/"}
+    ]"#;
+    let parsed = parse_librespeed_json(sample);
+    let cc = |id: &str| parsed.iter().find(|s| s.id == id).unwrap().country.as_str();
+    assert_eq!(cc("ls-104"), "GR");
+    assert_eq!(cc("ls-106"), "RS");
+    assert_eq!(cc("ls-79"), "CZ");
+    assert_eq!(cc("ls-109"), "US");
+    assert_eq!(cc("ls-49"), "GB");
+}
+
+#[test]
+fn test_update_http_redirect_and_notes_fallback_mock_server() {
+    use crate::update::{fetch_latest_release_from, fetch_release_notes_from};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let resp = match path {
+                            "/releases/latest" => {
+                                "HTTP/1.1 302 Found\r\nLocation: https://github.com/picogeeks/blip/releases/tag/v0.11.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            }
+                            "/releases/download/v0.11.0/RELEASE_NOTES.md" => {
+                                let body = "### Added\n- Asset notes for v0.11.0\n";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "/raw/v0.12.0/CHANGELOG.md" => {
+                                let body = "# Changelog\n\n## [v0.12.0]\n\n### Fixed\n- Raw changelog fallback\n";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "/api/releases/tags/v0.13.0" => {
+                                let body = r####"{"body":"### Notes\n- API body fallback"}"####;
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "/api/releases/latest" => {
+                                // Simulate unauthenticated GitHub REST API rate limit on primary path
+                                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            }
+                            "/api_ok/releases/latest" => {
+                                let body = r####"{"tag_name":"v0.15.0","html_url":"https://github.com/picogeeks/blip/releases/tag/v0.15.0","body":"### Added\n- API latest fallback"}"####;
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            _ => {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            }
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let releases_base = format!("{base}/releases");
+    let raw_base = format!("{base}/raw");
+    let api_base = format!("{base}/api");
+    let api_ok_base = format!("{base}/api_ok");
+
+    // 1. 302 redirect succeeds even though REST API returns 403
+    let (tag, url, api_notes) = fetch_latest_release_from(&releases_base, &api_base, 3)
+        .expect("302 redirect should resolve latest tag");
+    assert_eq!(tag, "v0.11.0");
+    assert_eq!(url, format!("{releases_base}/tag/v0.11.0"));
+    assert!(api_notes.is_none());
+
+    // 1b. When /releases/latest returns 404, REST API /releases/latest fallback works
+    let (fb_tag, fb_url, fb_notes) =
+        fetch_latest_release_from(&format!("{base}/broken_releases"), &api_ok_base, 3)
+            .expect("REST API fallback should resolve latest tag");
+    assert_eq!(fb_tag, "v0.15.0");
+    assert_eq!(
+        fb_url,
+        "https://github.com/picogeeks/blip/releases/tag/v0.15.0"
+    );
+    assert_eq!(fb_notes.as_deref(), Some("### Added\n- API latest fallback"));
+
+    // 2. Priority 1: RELEASE_NOTES.md asset
+    let n1 = fetch_release_notes_from(&releases_base, &raw_base, &api_base, "v0.11.0", 3);
+    assert_eq!(n1.as_deref(), Some("### Added\n- Asset notes for v0.11.0"));
+
+    // 3. Priority 2: raw CHANGELOG.md section when asset is 404
+    let n2 = fetch_release_notes_from(&releases_base, &raw_base, &api_base, "v0.12.0", 3);
+    assert_eq!(n2.as_deref(), Some("### Fixed\n- Raw changelog fallback"));
+
+    // 4. Priority 3: GitHub REST API body when asset & raw CHANGELOG are 404
+    let n3 = fetch_release_notes_from(&releases_base, &raw_base, &api_base, "v0.13.0", 3);
+    assert_eq!(n3.as_deref(), Some("### Notes\n- API body fallback"));
+
+    // 5. Missing everywhere -> None
+    let n4 = fetch_release_notes_from(&releases_base, &raw_base, &api_base, "v0.14.0", 3);
+    assert!(n4.is_none());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_effective_release_notes_and_pip_venv_support() {
+    use crate::constants::VERSION;
+    use crate::update::{
+        current_version_changelog, detect_install_channel_from_path,
+        effective_release_notes_and_url, upgrade_command_for_os, UpdateInfo,
+    };
+
+    // Installed version ahead of GitHub latest must NOT show older release's notes as current
+    let ahead = UpdateInfo {
+        installed: VERSION.to_string(),
+        latest: Some("v0.9.0".to_string()),
+        url: Some("https://github.com/picogeeks/blip/releases/tag/v0.9.0".to_string()),
+        notes: Some("OLD v0.9.0 notes".to_string()),
+        update_available: false,
+        checked_at: Some(1),
+        stale: false,
+        cached: false,
+        prompted: None,
+        remind: false,
+        error: None,
+    };
+    let (notes_ahead, _) = effective_release_notes_and_url(&ahead);
+    assert_eq!(notes_ahead, current_version_changelog());
+    assert_ne!(notes_ahead.as_deref(), Some("OLD v0.9.0 notes"));
+
+    // Same version as latest prefers fetched notes (falling back to embedded)
+    let same = UpdateInfo {
+        latest: Some(format!("v{VERSION}")),
+        url: Some(format!("https://github.com/picogeeks/blip/releases/tag/v{VERSION}")),
+        notes: Some("Remote same-version notes".to_string()),
+        ..ahead.clone()
+    };
+    let (notes_same, url_same) = effective_release_notes_and_url(&same);
+    assert_eq!(notes_same.as_deref(), Some("Remote same-version notes"));
+    assert!(url_same.ends_with(&format!("/tag/v{VERSION}")));
+
+    // Newer version available shows new version's notes
+    let newer = UpdateInfo {
+        latest: Some("v9.9.9".to_string()),
+        url: Some("https://github.com/picogeeks/blip/releases/tag/v9.9.9".to_string()),
+        notes: Some("Shiny v9.9.9 features".to_string()),
+        update_available: true,
+        ..ahead
+    };
+    let (notes_new, url_new) = effective_release_notes_and_url(&newer);
+    assert_eq!(notes_new.as_deref(), Some("Shiny v9.9.9 features"));
+    assert!(url_new.ends_with("/tag/v9.9.9"));
+
+    // pip upgrade command must not pass --user (which fails in virtualenvs)
+    assert!(!upgrade_command_for_os("pip", false).contains("--user"));
+    assert!(!upgrade_command_for_os("pip", true).contains("--user"));
+
+    // Windows Store / user Python direct site-packages layout
+    let tmp = TempDir::new().unwrap();
+    let scripts_dir = tmp.path().join("Scripts");
+    let direct_site = tmp
+        .path()
+        .join("site-packages")
+        .join("blip_speedtest-0.10.0.dist-info");
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    std::fs::create_dir_all(&direct_site).unwrap();
+    let win_exe = scripts_dir.join("blip.exe");
+    std::fs::write(&win_exe, b"").unwrap();
+    assert_eq!(
+        detect_install_channel_from_path(&win_exe, true, false),
+        "pip"
+    );
+}
+
+#[test]
+fn test_hetzner_builtin_endpoints_and_custom_id_fallback() {
+    use crate::config::CustomServerEntry;
+    use crate::servers::{builtin_servers, custom_entries_to_specs};
+
+    let builtins = builtin_servers();
+    let hetzners: Vec<_> = builtins
+        .iter()
+        .filter(|s| s.id.starts_with("hetzner-"))
+        .collect();
+    assert_eq!(hetzners.len(), 6);
+    for h in hetzners {
+        assert!(h.ping_url.ends_with('/'), "Hetzner ping should use root /");
+        assert!(
+            h.down_url.ends_with("/1GB.bin"),
+            "Hetzner download should use /1GB.bin"
+        );
+        assert_eq!(h.up_url, "https://speed.cloudflare.com/__up");
+        assert_eq!(
+            h.cross_host_upload_host().as_deref(),
+            Some("speed.cloudflare.com")
+        );
+    }
+
+    // Punctuation-only custom server name without explicit id must never yield an empty id
+    let custom = custom_entries_to_specs(&[CustomServerEntry {
+        id: None,
+        name: "!!!".to_string(),
+        country: "DE".to_string(),
+        location: None,
+        kind: Some("http".to_string()),
+        url: None,
+        down_url: Some("https://mirror.example.org/100MB.bin".to_string()),
+        up_url: None,
+        ping_url: None,
+    }]);
+    assert_eq!(custom.len(), 1);
+    assert!(!custom[0].id.is_empty());
+    assert_eq!(custom[0].id, "mirror-example-org");
+}
+
+#[test]
+fn test_static_http_six_stream_download_avoids_range_416() {
+    use crate::engine::{SpeedTestRunner, TestOptions};
+    use crate::servers::{ProviderKind, ServerSpec};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let download_range_hits = Arc::new(AtomicUsize::new(0));
+    let stop_bg = stop.clone();
+    let range_bg = download_range_hits.clone();
+
+    let srv_handle = std::thread::spawn(move || {
+        let payload = Arc::new(vec![b'a'; 131_072]);
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = payload.clone();
+                    let range_bg = range_bg.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut hdr_buf = [0u8; 4096];
+                        loop {
+                            let n = match stream.read(&mut hdr_buf) {
+                                Ok(n) if n > 0 => n,
+                                _ => break,
+                            };
+                            let req_str = String::from_utf8_lossy(&hdr_buf[..n]);
+                            let first_line = req_str.lines().next().unwrap_or("");
+                            if first_line.starts_with("GET / ") {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                                );
+                            } else if first_line.starts_with("GET /1GB.bin") {
+                                let has_range = req_str
+                                    .lines()
+                                    .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+                                if has_range {
+                                    range_bg.fetch_add(1, Ordering::Relaxed);
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                    break;
+                                }
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    payload.len()
+                                );
+                                if stream.write_all(hdr.as_bytes()).is_ok() {
+                                    let _ = stream.write_all(&payload);
+                                }
+                                break;
+                            } else if first_line.starts_with("POST /up") {
+                                let cl = req_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                let body_start =
+                                    req_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
+                                let mut rem = cl.saturating_sub(n.saturating_sub(body_start));
+                                let mut sink = [0u8; 16384];
+                                while rem > 0 {
+                                    let to_read = rem.min(sink.len());
+                                    match stream.read(&mut sink[..to_read]) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(k) => rem -= k,
+                                    }
+                                }
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = ServerSpec {
+        id: "mock-static-6".to_string(),
+        name: "Mock Static 6-stream".to_string(),
+        country: "DE".to_string(),
+        location: "Nuremberg, DE".to_string(),
+        provider: ProviderKind::StaticHttp,
+        host: format!("127.0.0.1:{}", addr.port()),
+        ping_url: format!("http://127.0.0.1:{}/", addr.port()),
+        down_url: format!("http://127.0.0.1:{}/1GB.bin", addr.port()),
+        up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+    };
+
+    let runner = SpeedTestRunner::new();
+    let opts = TestOptions {
+        duration_secs: 2,
+        streams: Some(6),
+        max_down_bytes: 4_000_000,
+        max_up_bytes: 2_000_000,
+        bufferbloat_mode: false,
+    };
+    let res = runner.run_test_with_options(&server, opts).unwrap();
+    assert_eq!(download_range_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(res.server_id, "mock-static-6");
+    assert_eq!(res.down_streams, Some(6));
+    assert!(res.down_mbps > 0.0);
+    assert!(res.up_mbps > 0.0);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+}
+
+
+

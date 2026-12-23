@@ -14,6 +14,23 @@ pub struct DelayMetrics {
     pub loss_source: Option<String>,
     pub down_latency_ms: Option<f64>,
     pub up_latency_ms: Option<f64>,
+    #[allow(dead_code)]
+    pub bufferbloat_grade: Option<String>,
+    pub down_lat_mean_ms: Option<f64>,
+    pub down_lat_p95_ms: Option<f64>,
+    pub down_lat_max_ms: Option<f64>,
+    pub down_lat_jitter_ms: Option<f64>,
+    pub up_lat_mean_ms: Option<f64>,
+    pub up_lat_p95_ms: Option<f64>,
+    pub up_lat_max_ms: Option<f64>,
+    pub up_lat_jitter_ms: Option<f64>,
+    #[allow(dead_code)]
+    pub gw_idle_ms: Option<f64>,
+    #[allow(dead_code)]
+    pub gw_down_ms: Option<f64>,
+    #[allow(dead_code)]
+    pub gw_up_ms: Option<f64>,
+    pub diagnosis: Option<String>,
 }
 
 fn round1_opt(v: Option<f64>) -> Option<f64> {
@@ -43,6 +60,23 @@ pub struct HistoryRow {
     pub loss_source: Option<String>,
     pub down_latency_ms: Option<f64>,
     pub up_latency_ms: Option<f64>,
+    #[allow(dead_code)]
+    pub bufferbloat_grade: Option<String>,
+    pub down_lat_mean_ms: Option<f64>,
+    pub down_lat_p95_ms: Option<f64>,
+    pub down_lat_max_ms: Option<f64>,
+    pub down_lat_jitter_ms: Option<f64>,
+    pub up_lat_mean_ms: Option<f64>,
+    pub up_lat_p95_ms: Option<f64>,
+    pub up_lat_max_ms: Option<f64>,
+    pub up_lat_jitter_ms: Option<f64>,
+    #[allow(dead_code)]
+    pub gw_idle_ms: Option<f64>,
+    #[allow(dead_code)]
+    pub gw_down_ms: Option<f64>,
+    #[allow(dead_code)]
+    pub gw_up_ms: Option<f64>,
+    pub diagnosis: Option<String>,
 }
 
 #[derive(Clone)]
@@ -88,7 +122,20 @@ impl HistoryStore {
                 ping_max_ms REAL,
                 loss_source TEXT,
                 down_latency_ms REAL,
-                up_latency_ms REAL
+                up_latency_ms REAL,
+                bufferbloat_grade TEXT,
+                down_lat_mean_ms REAL,
+                down_lat_p95_ms REAL,
+                down_lat_max_ms REAL,
+                down_lat_jitter_ms REAL,
+                up_lat_mean_ms REAL,
+                up_lat_p95_ms REAL,
+                up_lat_max_ms REAL,
+                up_lat_jitter_ms REAL,
+                gw_idle_ms REAL,
+                gw_down_ms REAL,
+                gw_up_ms REAL,
+                diagnosis TEXT
             );
             CREATE TABLE IF NOT EXISTS preferences (
                 key TEXT PRIMARY KEY,
@@ -161,6 +208,58 @@ impl HistoryStore {
                 "up_latency_ms",
                 "ALTER TABLE results ADD COLUMN up_latency_ms REAL",
             ),
+            (
+                "bufferbloat_grade",
+                "ALTER TABLE results ADD COLUMN bufferbloat_grade TEXT",
+            ),
+            (
+                "down_lat_mean_ms",
+                "ALTER TABLE results ADD COLUMN down_lat_mean_ms REAL",
+            ),
+            (
+                "down_lat_p95_ms",
+                "ALTER TABLE results ADD COLUMN down_lat_p95_ms REAL",
+            ),
+            (
+                "down_lat_max_ms",
+                "ALTER TABLE results ADD COLUMN down_lat_max_ms REAL",
+            ),
+            (
+                "down_lat_jitter_ms",
+                "ALTER TABLE results ADD COLUMN down_lat_jitter_ms REAL",
+            ),
+            (
+                "up_lat_mean_ms",
+                "ALTER TABLE results ADD COLUMN up_lat_mean_ms REAL",
+            ),
+            (
+                "up_lat_p95_ms",
+                "ALTER TABLE results ADD COLUMN up_lat_p95_ms REAL",
+            ),
+            (
+                "up_lat_max_ms",
+                "ALTER TABLE results ADD COLUMN up_lat_max_ms REAL",
+            ),
+            (
+                "up_lat_jitter_ms",
+                "ALTER TABLE results ADD COLUMN up_lat_jitter_ms REAL",
+            ),
+            (
+                "gw_idle_ms",
+                "ALTER TABLE results ADD COLUMN gw_idle_ms REAL",
+            ),
+            (
+                "gw_down_ms",
+                "ALTER TABLE results ADD COLUMN gw_down_ms REAL",
+            ),
+            (
+                "gw_up_ms",
+                "ALTER TABLE results ADD COLUMN gw_up_ms REAL",
+            ),
+            (
+                "diagnosis",
+                "ALTER TABLE results ADD COLUMN diagnosis TEXT",
+            ),
         ];
 
         for (col, ddl) in migrations {
@@ -229,8 +328,11 @@ impl HistoryStore {
                 tested_at, ping_ms, download_mbps, upload_mbps,
                 isp, location, ip, iface, vpn, down_mb, up_mb, edge, server,
                 jitter_ms, packet_loss_pct, ping_min_ms, ping_max_ms,
-                loss_source, down_latency_ms, up_latency_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                loss_source, down_latency_ms, up_latency_ms,
+                bufferbloat_grade, down_lat_mean_ms, down_lat_p95_ms, down_lat_max_ms, down_lat_jitter_ms,
+                up_lat_mean_ms, up_lat_p95_ms, up_lat_max_ms, up_lat_jitter_ms,
+                gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
             params![
                 tested_at,
                 (ping_ms * 10.0).round() / 10.0,
@@ -260,6 +362,19 @@ impl HistoryStore {
                 metrics.loss_source.as_deref(),
                 round1_opt(metrics.down_latency_ms),
                 round1_opt(metrics.up_latency_ms),
+                metrics.bufferbloat_grade.as_deref(),
+                round1_opt(metrics.down_lat_mean_ms),
+                round1_opt(metrics.down_lat_p95_ms),
+                round1_opt(metrics.down_lat_max_ms),
+                round1_opt(metrics.down_lat_jitter_ms),
+                round1_opt(metrics.up_lat_mean_ms),
+                round1_opt(metrics.up_lat_p95_ms),
+                round1_opt(metrics.up_lat_max_ms),
+                round1_opt(metrics.up_lat_jitter_ms),
+                round1_opt(metrics.gw_idle_ms),
+                round1_opt(metrics.gw_down_ms),
+                round1_opt(metrics.gw_up_ms),
+                metrics.diagnosis.as_deref(),
             ],
         )?;
         Ok(())
@@ -275,7 +390,10 @@ impl HistoryStore {
                     COALESCE(up_mb, 10.0), COALESCE(edge, '--'),
                     COALESCE(server, 'cloudflare'),
                     jitter_ms, packet_loss_pct, ping_min_ms, ping_max_ms,
-                    loss_source, down_latency_ms, up_latency_ms
+                    loss_source, down_latency_ms, up_latency_ms,
+                    bufferbloat_grade, down_lat_mean_ms, down_lat_p95_ms, down_lat_max_ms, down_lat_jitter_ms,
+                    up_lat_mean_ms, up_lat_p95_ms, up_lat_max_ms, up_lat_jitter_ms,
+                    gw_idle_ms, gw_down_ms, gw_up_ms, diagnosis
              FROM results
              ORDER BY id DESC",
         )?;
@@ -302,6 +420,19 @@ impl HistoryStore {
                 loss_source: row.get(18)?,
                 down_latency_ms: row.get(19)?,
                 up_latency_ms: row.get(20)?,
+                bufferbloat_grade: row.get(21)?,
+                down_lat_mean_ms: row.get(22)?,
+                down_lat_p95_ms: row.get(23)?,
+                down_lat_max_ms: row.get(24)?,
+                down_lat_jitter_ms: row.get(25)?,
+                up_lat_mean_ms: row.get(26)?,
+                up_lat_p95_ms: row.get(27)?,
+                up_lat_max_ms: row.get(28)?,
+                up_lat_jitter_ms: row.get(29)?,
+                gw_idle_ms: row.get(30)?,
+                gw_down_ms: row.get(31)?,
+                gw_up_ms: row.get(32)?,
+                diagnosis: row.get(33)?,
             })
         })?;
         rows.collect()

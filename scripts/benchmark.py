@@ -158,6 +158,10 @@ def parse_blip(stdout: str, blip_args: list[str] | None = None) -> dict[str, Any
         "jitter_ms": data.get("jitter_ms"),
         "down_latency_ms": data.get("down_latency_ms"),
         "up_latency_ms": data.get("up_latency_ms"),
+        "down_bloat_ms": data.get("down_bloat_ms"),
+        "up_bloat_ms": data.get("up_bloat_ms"),
+        "blip_score": data.get("blip_score"),
+        "gateway": data.get("gateway"),
         "timings": data.get("timings"),
         "streams": streams,
         "version": data.get("version"),
@@ -198,6 +202,8 @@ def parse_speedtest(stdout: str) -> dict[str, Any]:
     loc = srv.get("location") or ""
     name = srv.get("name") or ""
     server_str = f"{name} ({loc})" if (name and loc) else (name or loc)
+    dl_lat = (dl_obj.get("latency") or {}).get("iqm")
+    ul_lat = (ul_obj.get("latency") or {}).get("iqm")
     return {
         "down_mbps": round(dl_bps / 1_000_000.0, 2),
         "up_mbps": round(ul_bps / 1_000_000.0, 2),
@@ -205,6 +211,8 @@ def parse_speedtest(stdout: str) -> dict[str, Any]:
         "up_mb": round(float(ul_bytes) / 1_000_000.0, 1) if ul_bytes is not None else None,
         "ping_ms": ping.get("latency"),
         "jitter_ms": ping.get("jitter"),
+        "down_latency_ms": round(float(dl_lat), 1) if dl_lat is not None else None,
+        "up_latency_ms": round(float(ul_lat), 1) if ul_lat is not None else None,
         "server": server_str,
     }
 
@@ -218,6 +226,10 @@ def parse_network_quality(stdout: str) -> dict[str, Any]:
     dl_flows = data.get("dl_flows")
     ul_flows = data.get("ul_flows")
     streams = f"{dl_flows}↓/{ul_flows}↑" if (dl_flows is not None or ul_flows is not None) else None
+    dl_rpm = data.get("dl_responsiveness")
+    ul_rpm = data.get("ul_responsiveness")
+    dl_lat = (60_000.0 / float(dl_rpm)) if dl_rpm and float(dl_rpm) > 0 else None
+    ul_lat = (60_000.0 / float(ul_rpm)) if ul_rpm and float(ul_rpm) > 0 else None
     return {
         "down_mbps": round(dl_bps / 1_000_000.0, 2),
         "up_mbps": round(ul_bps / 1_000_000.0, 2),
@@ -226,6 +238,8 @@ def parse_network_quality(stdout: str) -> dict[str, Any]:
         "streams": streams,
         "ping_ms": data.get("base_rtt"),
         "jitter_ms": None,
+        "down_latency_ms": round(dl_lat, 1) if dl_lat is not None else None,
+        "up_latency_ms": round(ul_lat, 1) if ul_lat is not None else None,
         "server": "Apple networkQuality",
     }
 
@@ -378,6 +392,9 @@ def build_summary_table(
         cpu_time_s = median_or_none([r.get("cpu_time_s") for r in runs])
         cpu_pct = median_or_none([r.get("cpu_pct") for r in runs])
         peak_rss_mb = median_or_none([r.get("peak_rss_mb") for r in runs])
+        down_latency_ms = median_or_none([r.get("down_latency_ms") for r in runs])
+        up_latency_ms = median_or_none([r.get("up_latency_ms") for r in runs])
+        blip_score = next((r.get("blip_score") for r in reversed(runs) if r.get("blip_score")), None)
         streams = next((r.get("streams") for r in reversed(runs) if r.get("streams")), None)
         rows.append(
             {
@@ -388,6 +405,9 @@ def build_summary_table(
                 "down_mb": dl_mb,
                 "up_mb": ul_mb,
                 "ping_ms": ping,
+                "down_latency_ms": down_latency_ms,
+                "up_latency_ms": up_latency_ms,
+                "blip_score": blip_score,
                 "elapsed_s": elapsed,
                 "cpu_time_s": cpu_time_s,
                 "cpu_pct": cpu_pct,

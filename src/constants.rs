@@ -52,6 +52,7 @@ pub const LOGO_ASCII: [&str; 5] = [
 ];
 
 static USE_UNICODE: AtomicBool = AtomicBool::new(true);
+static USE_NERD_FONT: AtomicBool = AtomicBool::new(false);
 
 pub fn use_unicode() -> bool {
     USE_UNICODE.load(Ordering::Relaxed)
@@ -59,6 +60,34 @@ pub fn use_unicode() -> bool {
 
 pub fn set_unicode(enabled: bool) {
     USE_UNICODE.store(enabled, Ordering::Relaxed);
+}
+
+pub fn use_nerd_font() -> bool {
+    USE_NERD_FONT.load(Ordering::Relaxed)
+}
+
+pub fn set_nerd_font(enabled: bool) {
+    USE_NERD_FONT.store(enabled, Ordering::Relaxed);
+}
+
+pub fn cycle_glyph_mode() -> &'static str {
+    match (use_unicode(), use_nerd_font()) {
+        (true, false) => {
+            set_unicode(true);
+            set_nerd_font(true);
+            "nerd"
+        }
+        (true, true) => {
+            set_unicode(false);
+            set_nerd_font(false);
+            "ascii"
+        }
+        _ => {
+            set_unicode(true);
+            set_nerd_font(false);
+            "unicode"
+        }
+    }
 }
 
 pub fn logo_dots() -> &'static [&'static str; 4] {
@@ -77,6 +106,13 @@ pub fn pulse_bars() -> &'static [[&'static str; 3]; 4] {
     }
 }
 
+pub const MASK_VISUAL: &str = "░░░░░░░░░░░░";
+pub const MASK_VISUAL_ASN: &str = "░░░░░░░░░░░░ (AS░░░░░)";
+pub const MASK_VISUAL_IP: &str = "░░░.░░░.░░░.░░░";
+pub const MASK_VISUAL_SHORT: &str = "░░░";
+pub const MASK_VISUAL_EDGE: &str = "░░░ (░░░░░░░░░░)";
+pub const MASK_ASCII: &str = "******";
+
 pub fn to_ascii(text: &str) -> String {
     if use_unicode() {
         return text.to_string();
@@ -85,7 +121,8 @@ pub fn to_ascii(text: &str) -> String {
     for ch in text.chars() {
         match ch {
             '╭' | '╮' | '╰' | '╯' | '╔' | '╗' | '╚' | '╝' => out.push('+'),
-            '─' | '—' | '░' => out.push('-'),
+            '─' | '—' => out.push('-'),
+            '░' => out.push('*'),
             '│' | '║' | '•' => out.push('|'),
             '═' => out.push('='),
             '·' | '▁' => out.push('.'),
@@ -113,7 +150,14 @@ pub fn to_ascii(text: &str) -> String {
 }
 
 pub fn glyph(name: &str) -> &'static str {
-    if use_unicode() {
+    if use_unicode() && use_nerd_font() {
+        match name {
+            "heart" => "\u{f004}",   // nf-fa-heart
+            "lock" => "\u{f033e}",   // nf-md-lock
+            "theme" => "\u{f03d8}",  // nf-md-palette
+            _ => "",
+        }
+    } else if use_unicode() {
         match name {
             "heart" => "♥",
             "lock" => "🔒",
@@ -497,10 +541,26 @@ pub fn split_legacy_iface_vpn(raw_iface: &str, raw_vpn: &str) -> (String, String
     (iface_s.to_string(), vpn_s.to_string())
 }
 
+pub fn iface_media_type(iface: &str) -> String {
+    if let Some((prefix, _)) = iface.split_once('(') {
+        prefix.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
 pub fn mask_iface(iface: &str) -> String {
     if let Some((prefix, _)) = iface.split_once('(') {
-        format!("{} (░░░)", prefix.trim())
+        format!("{} ({MASK_VISUAL_SHORT})", prefix.trim())
     } else {
-        "░░░".to_string()
+        MASK_VISUAL_SHORT.to_string()
+    }
+}
+
+pub fn mask_iface_ascii(iface: &str) -> String {
+    if let Some((prefix, _)) = iface.split_once('(') {
+        format!("{} ({MASK_ASCII})", prefix.trim())
+    } else {
+        MASK_ASCII.to_string()
     }
 }

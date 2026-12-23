@@ -1,8 +1,10 @@
+mod bufferbloat;
 mod cli;
 mod config;
 mod constants;
 mod doctor;
 mod engine;
+mod export;
 mod history;
 mod servers;
 mod theme;
@@ -12,13 +14,14 @@ mod update;
 use clap::Parser;
 
 use crate::cli::{
-    render_man_page, resolve_cli_format, run_cli_check_update, run_cli_history,
-    run_cli_list_servers, run_cli_test, run_install_desktop, run_uninstall_desktop, CliArgs,
-    OutputFormat,
+    render_man_page, resolve_cli_format, run_cli_changelog, run_cli_check_update, run_cli_explain,
+    run_cli_export, run_cli_history, run_cli_history_export_stdout, run_cli_list_servers,
+    run_cli_test, run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat,
 };
 use crate::config::{load_config, resolve_settings, CliOverrides, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
 use crate::doctor::run_doctor;
+use crate::export::ExportFormat;
 use crate::servers::{
     default_servers_cache_path, load_server_catalog_with_custom, resolve_server, ServerSpec,
 };
@@ -94,6 +97,14 @@ fn main() {
 
     let as_json = args.json || args.format == Some(OutputFormat::Json);
 
+    if args.explain {
+        std::process::exit(run_cli_explain(settings.no_color, &settings.theme));
+    }
+
+    if args.changelog {
+        std::process::exit(run_cli_changelog(as_json, settings.no_color, &settings.theme));
+    }
+
     if args.doctor {
         let code = run_doctor(
             &settings.db,
@@ -106,12 +117,58 @@ fn main() {
         std::process::exit(code);
     }
 
-    if args.check_update || args.copy {
-        let code = run_cli_check_update(as_json, settings.no_color, &settings.theme, args.copy);
+    if args.check_update || args.copy || args.open {
+        let code = run_cli_check_update(
+            as_json,
+            settings.no_color,
+            &settings.theme,
+            args.copy,
+            args.open,
+        );
+        std::process::exit(code);
+    }
+
+    if let Some(ref export_path) = args.export {
+        let format_hint = if args.csv || args.format == Some(OutputFormat::Csv) {
+            Some(ExportFormat::Csv)
+        } else if args.md {
+            Some(ExportFormat::Markdown)
+        } else if as_json {
+            Some(ExportFormat::Json)
+        } else {
+            None
+        };
+        let code = run_cli_export(
+            export_path,
+            args.history.unwrap_or(0),
+            settings.privacy,
+            &settings.db,
+            format_hint,
+            as_json,
+            args.server.as_deref(),
+        );
         std::process::exit(code);
     }
 
     if let Some(limit) = args.history {
+        if args.csv || args.format == Some(OutputFormat::Csv) {
+            std::process::exit(run_cli_history_export_stdout(
+                limit,
+                settings.privacy,
+                &settings.db,
+                ExportFormat::Csv,
+                args.server.as_deref(),
+            ));
+        }
+        if args.md {
+            std::process::exit(run_cli_history_export_stdout(
+                limit,
+                settings.privacy,
+                &settings.db,
+                ExportFormat::Markdown,
+                args.server.as_deref(),
+            ));
+        }
         let code = run_cli_history(
             limit,
             settings.privacy,
@@ -169,7 +226,7 @@ fn main() {
         }
     };
 
-    if args.cli || args.simple || args.csv || args.json || args.format.is_some() {
+    if args.cli || args.simple || args.csv || args.json || args.format.is_some() || args.bufferbloat {
         let selected_server = resolve_selected_server();
         let format = resolve_cli_format(&args);
         let code = run_cli_test(
@@ -177,6 +234,7 @@ fn main() {
             settings.duration,
             settings.streams,
             settings.max_bytes,
+            args.bufferbloat,
             settings.privacy,
             !args.no_save,
             &settings.db,

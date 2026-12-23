@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -15,24 +15,29 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use ratatui::{Frame, Terminal};
 
+use crate::bufferbloat::{compute_blip_score, compute_suitability, Rating};
 use crate::config::CustomServerEntry;
 use crate::constants::{
-    build_logo_lines, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars, render_sparkline,
-    render_sparkline_live, render_thick_bar, size_preset_for_mb, split_legacy_iface_vpn, to_ascii,
-    use_unicode, SIZE_PRESETS, VERSION,
+    build_logo_lines, cycle_glyph_mode, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars,
+    render_sparkline, render_sparkline_live, render_thick_bar, set_nerd_font, set_unicode,
+    size_preset_for_mb, split_legacy_iface_vpn, to_ascii, use_unicode, MASK_VISUAL,
+    MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP, MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase, TestResult};
+use crate::export::{
+    atomic_write_file, default_export_path, render_export, ExportFormat, ExportScope,
+};
 use crate::history::{DelayMetrics, HistoryRow, HistoryStore};
 use crate::servers::{
-    default_servers_cache_path, filter_servers, load_server_catalog_with_custom, resolve_server,
-    ServerSpec,
+    default_servers_cache_path, filter_servers, force_refresh_server_catalog_with_custom,
+    load_server_catalog_with_custom, resolve_server, ServerSpec,
 };
 use crate::theme::{next_theme, normalize_theme_name, TuiColors};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
-    default_update_cache_path, detect_install_channel, open_url, release_notes_enabled,
-    remember_update_prompt, should_auto_prompt_update, update_badge_text, upgrade_command,
-    UpdateInfo,
+    current_version_changelog, default_update_cache_path, detect_install_channel,
+    effective_release_notes_and_url, open_url, remember_update_prompt, should_auto_prompt_update,
+    update_badge_text, upgrade_command, UpdateInfo, RELEASES_URL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,12 +46,98 @@ enum ModalKind {
     Detail,
     Update,
     Servers,
+    Explain,
+    Export,
+}
+
+#[derive(Debug, Clone)]
+enum ExportFeedback {
+    Saved {
+        path: PathBuf,
+        count: usize,
+        format: ExportFormat,
+    },
+    Copied {
+        count: usize,
+        format: ExportFormat,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+struct LiveRunRow {
+    started_at: String,
+    is_bloat: bool,
+    failed: Option<(String, Instant)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrendsMode {
     Speed,
     Latency,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistorySort {
+    Id,
+    Ping,
+    Jitter,
+    Down,
+    Up,
+    Loss,
+    Score,
+}
+
+impl HistorySort {
+    fn next(self) -> Self {
+        match self {
+            HistorySort::Id => HistorySort::Ping,
+            HistorySort::Ping => HistorySort::Jitter,
+            HistorySort::Jitter => HistorySort::Down,
+            HistorySort::Down => HistorySort::Up,
+            HistorySort::Up => HistorySort::Loss,
+            HistorySort::Loss => HistorySort::Score,
+            HistorySort::Score => HistorySort::Id,
+        }
+    }
+
+    fn default_desc(self) -> bool {
+        matches!(self, HistorySort::Id | HistorySort::Down | HistorySort::Up)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            HistorySort::Id => "ID",
+            HistorySort::Ping => "Ping",
+            HistorySort::Jitter => "Jitter",
+            HistorySort::Down => "Down",
+            HistorySort::Up => "Up",
+            HistorySort::Loss => "Loss",
+            HistorySort::Score => "Score",
+        }
+    }
+}
+
+fn score_rank_opt(row: &HistoryRow) -> u8 {
+    let grade = row.bufferbloat_grade.clone().or_else(|| {
+        compute_blip_score(
+            row.ping_ms,
+            row.down_latency_ms,
+            row.up_latency_ms,
+            row.down_lat_p95_ms,
+            row.up_lat_p95_ms,
+        )
+        .map(|b| b.grade.to_string())
+    });
+    match grade.as_deref() {
+        Some("A+") => 0,
+        Some("A") => 1,
+        Some("B") => 2,
+        Some("C") => 3,
+        Some("D") => 4,
+        Some("F") => 5,
+        _ => 6,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -78,15 +169,338 @@ pub struct BlipTuiApp {
     update_rx: Option<mpsc::Receiver<UpdateInfo>>,
     update_info: Option<UpdateInfo>,
     update_prompted: bool,
+    update_scroll: usize,
     clipboard_msg: Option<(String, Instant)>,
     test_started_at: Option<Instant>,
     check_updates: bool,
     server: ServerSpec,
+    custom_servers: Vec<CustomServerEntry>,
+    pending_saved_server_id: Option<String>,
     servers_catalog: Vec<ServerSpec>,
     servers_rx: Option<mpsc::Receiver<Vec<ServerSpec>>>,
     server_filter: String,
     server_selected_idx: usize,
     server_scroll: usize,
+    hist_sort: HistorySort,
+    hist_desc: bool,
+    hist_filter: String,
+    hist_filtering: bool,
+    hist_tab_base: Option<String>,
+    hist_tab_idx: usize,
+    export_format: ExportFormat,
+    export_scope: ExportScope,
+    export_scroll: usize,
+    export_result: Option<ExportFeedback>,
+    help_tab: u8,
+    help_scroll: usize,
+    text_weight: u8,
+    live_row: Option<LiveRunRow>,
+}
+
+const SCOPED_FILTER_FIELDS: &[&str] = &[
+    "id", "date", "type", "ping", "jitter", "down", "up", "mb", "bloat", "p95", "loss", "score",
+    "hint", "isp", "loc", "server", "edge", "iface", "vpn",
+];
+
+fn is_bloat_run(r: &HistoryRow) -> bool {
+    r.diagnosis.is_some() || r.gw_idle_ms.is_some()
+}
+
+const SCOPED_SEPARATORS: &[char] = &[':', '=', ';', ' '];
+
+fn parse_scoped_filter(q: &str) -> Option<(&str, &str)> {
+    let rest = q.strip_prefix('@')?;
+    let sep_idx = rest.find(|c: char| SCOPED_SEPARATORS.contains(&c))?;
+    let (field, after) = rest.split_at(sep_idx);
+    let val = after.trim_start_matches(|c: char| SCOPED_SEPARATORS.contains(&c));
+    Some((field.trim(), val.trim()))
+}
+
+fn is_known_filter_field(field: &str) -> bool {
+    matches!(
+        field,
+        "#" | "id"
+            | "date"
+            | "dt"
+            | "time"
+            | "type"
+            | "mode"
+            | "ping"
+            | "jit"
+            | "jitter"
+            | "down"
+            | "up"
+            | "mb"
+            | "size"
+            | "bloat"
+            | "p95"
+            | "loss"
+            | "score"
+            | "grade"
+            | "hint"
+            | "diag"
+            | "diagnosis"
+            | "isp"
+            | "loc"
+            | "location"
+            | "server"
+            | "srv"
+            | "edge"
+            | "node"
+            | "iface"
+            | "if"
+            | "vpn"
+    )
+}
+
+fn matching_filter_fields(prefix: &str) -> Vec<&'static str> {
+    let p = prefix.trim().to_lowercase();
+    SCOPED_FILTER_FIELDS
+        .iter()
+        .copied()
+        .filter(|f| p.is_empty() || f.starts_with(&p))
+        .collect()
+}
+
+fn style_export_preview_line(
+    line: &str,
+    line_idx: usize,
+    format: ExportFormat,
+    colors: &TuiColors,
+) -> Line<'static> {
+    let muted = Style::default().fg(colors.muted);
+    let accent_bold = Style::default()
+        .fg(colors.accent)
+        .add_modifier(Modifier::BOLD);
+
+    match format {
+        ExportFormat::Csv => {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut cur = String::new();
+            let mut in_quotes = false;
+            let flush = |spans: &mut Vec<Span<'static>>, buf: &mut String, quoted: bool| {
+                if buf.is_empty() {
+                    return;
+                }
+                let text = std::mem::take(buf);
+                let style = if line_idx == 0 {
+                    accent_bold
+                } else if quoted {
+                    Style::default().fg(colors.down)
+                } else if text.parse::<f64>().is_ok() {
+                    Style::default().fg(colors.warn)
+                } else {
+                    Style::default().fg(colors.white)
+                };
+                spans.push(Span::styled(text, style));
+            };
+            let mut cell_quoted = false;
+            for ch in line.chars() {
+                if ch == '"' {
+                    in_quotes = !in_quotes;
+                    if in_quotes {
+                        cell_quoted = true;
+                    }
+                    cur.push(ch);
+                } else if ch == ',' && !in_quotes {
+                    flush(&mut spans, &mut cur, cell_quoted);
+                    cell_quoted = false;
+                    spans.push(Span::styled(",", muted));
+                } else {
+                    cur.push(ch);
+                }
+            }
+            flush(&mut spans, &mut cur, cell_quoted);
+            Line::from(spans)
+        }
+        ExportFormat::Json => {
+            let trimmed = line.trim_start();
+            let indent = &line[..line.len() - trimmed.len()];
+            if let Some((key_part, val_part)) = trimmed.split_once("\": ") {
+                let (val_core, trailing) = if let Some(stripped) = val_part.strip_suffix(',') {
+                    (stripped, ",")
+                } else {
+                    (val_part, "")
+                };
+                let val_style = if val_core.starts_with('"') {
+                    Style::default().fg(colors.down)
+                } else if matches!(val_core, "true" | "false" | "null")
+                    || val_core.parse::<f64>().is_ok()
+                {
+                    Style::default().fg(colors.warn)
+                } else {
+                    muted
+                };
+                let mut spans = vec![
+                    Span::raw(indent.to_string()),
+                    Span::styled(format!("{key_part}\""), Style::default().fg(colors.accent)),
+                    Span::styled(": ", muted),
+                    Span::styled(val_core.to_string(), val_style),
+                ];
+                if !trailing.is_empty() {
+                    spans.push(Span::styled(",", muted));
+                }
+                Line::from(spans)
+            } else {
+                let style = if matches!(trimmed, "{" | "}" | "[" | "]" | "}," | "],") {
+                    muted
+                } else {
+                    Style::default().fg(colors.white)
+                };
+                Line::from(Span::styled(line.to_string(), style))
+            }
+        }
+        ExportFormat::Markdown => {
+            if line.starts_with('#') {
+                Line::from(Span::styled(line.to_string(), accent_bold))
+            } else if line.starts_with("| ---") || line.starts_with("| :---") || line.starts_with("| :---:") {
+                Line::from(Span::styled(line.to_string(), muted))
+            } else if line.starts_with('|') {
+                let is_hdr = line.starts_with("| # |");
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                for (i, part) in line.split('|').enumerate() {
+                    if i > 0 {
+                        spans.push(Span::styled("|", muted));
+                    }
+                    if !part.is_empty() {
+                        let st = if is_hdr {
+                            Style::default()
+                                .fg(colors.white)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(colors.white)
+                        };
+                        spans.push(Span::styled(part.to_string(), st));
+                    }
+                }
+                Line::from(spans)
+            } else if let Some(rest) = line.strip_prefix("- ") {
+                let mut spans: Vec<Span<'static>> = vec![Span::styled("- ", muted)];
+                for seg in rest.split(" | ") {
+                    if spans.len() > 1 {
+                        spans.push(Span::styled(" | ", muted));
+                    }
+                    if let Some((k, v)) = seg.split_once(": ") {
+                        spans.push(Span::styled(k.to_string(), accent_bold));
+                        spans.push(Span::styled(": ", muted));
+                        spans.push(Span::styled(
+                            v.to_string(),
+                            Style::default().fg(colors.warn),
+                        ));
+                    } else {
+                        spans.push(Span::styled(seg.to_string(), Style::default().fg(colors.white)));
+                    }
+                }
+                Line::from(spans)
+            } else {
+                Line::from(Span::styled(line.to_string(), Style::default().fg(colors.white)))
+            }
+        }
+    }
+}
+
+fn render_tab_bar(
+    f: &mut Frame,
+    area: Rect,
+    tabs: &[&str],
+    active: usize,
+    right_spans: Vec<Span<'static>>,
+    colors: &TuiColors,
+) {
+    let Rect { x, y, width, .. } = area;
+    let uni = use_unicode();
+    let active_bar_ch = if uni { "━" } else { "=" };
+    let rail_ch = if uni { "─" } else { "-" };
+    let w = width as usize;
+
+    let mut label_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut active_start = 1usize;
+    let mut active_len = 0usize;
+    let mut cursor = 1usize;
+
+    for (i, label) in tabs.iter().enumerate() {
+        let label_len = label.chars().count();
+        if i == active {
+            active_start = cursor;
+            active_len = label_len;
+            label_spans.push(Span::styled(
+                (*label).to_string(),
+                Style::default()
+                    .fg(colors.white)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            label_spans.push(Span::styled(
+                (*label).to_string(),
+                Style::default().fg(colors.muted),
+            ));
+        }
+        cursor += label_len;
+        if i + 1 < tabs.len() {
+            label_spans.push(Span::raw("    "));
+            cursor += 4;
+        }
+    }
+
+    let right_w: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
+    if right_w > 0 && w > cursor + right_w + 1 {
+        label_spans.push(Span::raw(" ".repeat(w - cursor - right_w)));
+        label_spans.extend(right_spans);
+    }
+
+    f.render_widget(Paragraph::new(Line::from(label_spans)), Rect::new(x, y, width, 1));
+
+    let before = active_start.min(w);
+    let mid = active_len.min(w.saturating_sub(before));
+    let after = w.saturating_sub(before + mid);
+    let underline = Line::from(vec![
+        Span::styled(rail_ch.repeat(before), Style::default().fg(colors.muted)),
+        Span::styled(
+            active_bar_ch.repeat(mid),
+            Style::default().fg(colors.accent),
+        ),
+        Span::styled(rail_ch.repeat(after), Style::default().fg(colors.muted)),
+    ]);
+    f.render_widget(Paragraph::new(underline), Rect::new(x, y + 1, width, 1));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bottom_sep_with_scroll(
+    f: &mut Frame,
+    x: u16,
+    y: u16,
+    width: u16,
+    scroll: usize,
+    visible_h: usize,
+    total_lines: usize,
+    colors: &TuiColors,
+) {
+    let rail_ch = if use_unicode() { "─" } else { "-" };
+    let w = width as usize;
+    if total_lines > visible_h && visible_h > 0 && w >= 16 {
+        let start = (scroll + 1).min(total_lines);
+        let end = (scroll + visible_h).min(total_lines);
+        let tag = format!(" {start}-{end} / {total_lines} ");
+        let tag_len = tag.chars().count();
+        let left_len = w.saturating_sub(tag_len + 2);
+        let line = Line::from(vec![
+            Span::styled(rail_ch.repeat(left_len), Style::default().fg(colors.muted)),
+            Span::styled(tag, Style::default().fg(colors.muted)),
+            Span::styled(
+                rail_ch.repeat(w.saturating_sub(left_len + tag_len)),
+                Style::default().fg(colors.muted),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(line), Rect::new(x, y, width, 1));
+    } else {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                rail_ch.repeat(w),
+                Style::default().fg(colors.muted),
+            )),
+            Rect::new(x, y, width, 1),
+        );
+    }
 }
 
 impl BlipTuiApp {
@@ -143,11 +557,36 @@ impl BlipTuiApp {
             Some("latency") => TrendsMode::Latency,
             _ => TrendsMode::Speed,
         };
+        if use_unicode() {
+            match store.get_pref("glyphs").as_deref() {
+                Some("nerd") => {
+                    set_unicode(true);
+                    set_nerd_font(true);
+                }
+                Some("ascii") => {
+                    set_unicode(false);
+                    set_nerd_font(false);
+                }
+                _ => {}
+            }
+        }
+        let text_weight = match store.get_pref("text_weight").as_deref() {
+            Some("soft") => 1,
+            Some("light") => 2,
+            _ => 0,
+        };
+        let mut pending_saved_server_id: Option<String> = None;
         let server = if !explicit.server {
-            store
-                .get_pref("server")
-                .and_then(|id| resolve_server(Some(&id), None, &servers_catalog).ok())
-                .unwrap_or(server)
+            if let Some(saved_id) = store.get_pref("server") {
+                if let Ok(resolved) = resolve_server(Some(&saved_id), None, &servers_catalog) {
+                    resolved
+                } else {
+                    pending_saved_server_id = Some(saved_id);
+                    server
+                }
+            } else {
+                server
+            }
         } else {
             server
         };
@@ -156,11 +595,16 @@ impl BlipTuiApp {
             st.edge_server = server.edge_label();
             st.colo_code = server.country.clone();
             st.colo_display = server.colo_label();
+            st.tls_version = if server.down_url.starts_with("http://") {
+                "Plaintext".to_string()
+            } else {
+                "TLS (rustls)".to_string()
+            };
         }
 
         // Refresh LibreSpeed server catalog in background
         let (srv_tx, srv_rx) = mpsc::channel();
-        let custom_bg = custom_servers;
+        let custom_bg = custom_servers.clone();
         std::thread::spawn(move || {
             let list = load_server_catalog_with_custom(
                 &default_servers_cache_path(),
@@ -209,16 +653,242 @@ impl BlipTuiApp {
             update_rx,
             update_info: None,
             update_prompted: false,
+            update_scroll: 0,
             clipboard_msg: None,
             test_started_at: None,
             check_updates,
             server,
+            custom_servers,
+            pending_saved_server_id,
             servers_catalog,
             servers_rx: Some(srv_rx),
             server_filter: String::new(),
             server_selected_idx: 0,
             server_scroll: 0,
+            hist_sort: HistorySort::Id,
+            hist_desc: true,
+            hist_filter: String::new(),
+            hist_filtering: false,
+            hist_tab_base: None,
+            hist_tab_idx: 0,
+            export_format: ExportFormat::Csv,
+            export_scope: ExportScope::Visible,
+            export_scroll: 0,
+            export_result: None,
+            help_tab: 0,
+            help_scroll: 0,
+            text_weight,
+            live_row: None,
         })
+    }
+
+    fn apply_selected_server(&mut self, srv: ServerSpec, save_pref: bool) {
+        self.server = srv;
+        self.pending_saved_server_id = None;
+        if save_pref {
+            let _ = self.store.set_pref("server", &self.server.id);
+        }
+        if let Ok(mut st) = self.runner.state.lock() {
+            st.edge_server = self.server.edge_label();
+            if self.server.is_cloudflare() {
+                st.colo_code = st.cf_colo_code.clone();
+                st.colo_display = st.cf_colo_display.clone();
+                st.tls_version = "TLS 1.3".to_string();
+            } else {
+                st.colo_code = self.server.country.clone();
+                st.colo_display = self.server.colo_label();
+                st.tls_version = if self.server.down_url.starts_with("http://") {
+                    "Plaintext".to_string()
+                } else {
+                    "TLS (rustls)".to_string()
+                };
+            }
+            if !self.testing {
+                st.status = format!("Server: {} ({})", self.server.name, self.server.country);
+            }
+        }
+    }
+
+    fn open_export_modal(&mut self, scope: ExportScope) {
+        if self.rows.is_empty() {
+            return;
+        }
+        self.export_scope = scope;
+        self.export_scroll = 0;
+        self.export_result = None;
+        self.clipboard_msg = None;
+        self.modal = ModalKind::Export;
+    }
+
+    fn export_rows(&self) -> Vec<&HistoryRow> {
+        let visible = self.visible_row_indices();
+        match self.export_scope {
+            ExportScope::Selected => visible
+                .get(self.selected_idx)
+                .and_then(|&i| self.rows.get(i))
+                .into_iter()
+                .collect(),
+            ExportScope::Visible => visible.iter().filter_map(|&i| self.rows.get(i)).collect(),
+            ExportScope::All => self.rows.iter().collect(),
+        }
+    }
+
+    fn visible_row_indices(&self) -> Vec<usize> {
+        let q = self.hist_filter.trim().to_lowercase();
+        let scoped = parse_scoped_filter(&q);
+        let id_query = q.strip_prefix('#').map(str::trim);
+        let mut idxs: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                if q.is_empty() {
+                    return true;
+                }
+                // Wait for ":value" while typing a scoped @field:value filter.
+                if q.starts_with('@') && scoped.is_none() {
+                    return true;
+                }
+                // Quick "#168" jump/filter by run ID (keep all rows while typing bare "#").
+                if let Some(id_q) = id_query {
+                    return id_q.is_empty() || r.id.to_string().contains(id_q);
+                }
+                let score_obj = compute_blip_score(
+                    r.ping_ms,
+                    r.down_latency_ms,
+                    r.up_latency_ms,
+                    r.down_lat_p95_ms,
+                    r.up_lat_p95_ms,
+                );
+                let grade = r
+                    .bufferbloat_grade
+                    .clone()
+                    .or_else(|| score_obj.as_ref().map(|b| b.grade.to_string()))
+                    .unwrap_or_default();
+                let hint = r.diagnosis.as_deref().unwrap_or("");
+
+                if let Some((field, val)) = scoped {
+                    if val.is_empty() {
+                        return true;
+                    }
+                    return match field {
+                        "#" | "id" => r.id.to_string().contains(val),
+                        "date" | "dt" | "time" => r.tested_at.to_lowercase().contains(val),
+                        "type" | "mode" => {
+                            let label = if is_bloat_run(r) { "bloat" } else { "normal" };
+                            label.contains(val)
+                        }
+                        "ping" => format!("{:.1}", r.ping_ms).contains(val),
+                        "jit" | "jitter" => r
+                            .jitter_ms
+                            .map(|j| format!("{j:.1}").contains(val))
+                            .unwrap_or(false),
+                        "down" => format!("{:.2}", r.download_mbps).contains(val),
+                        "up" => format!("{:.2}", r.upload_mbps).contains(val),
+                        "mb" | "size" => {
+                            format!("{:.0}/{:.0}", r.down_mb, r.up_mb).contains(val)
+                        }
+                        "bloat" => {
+                            let d = score_obj
+                                .as_ref()
+                                .and_then(|b| b.down_bloat_ms)
+                                .map(|x| format!("+{x:.0}"))
+                                .unwrap_or_default();
+                            let u = score_obj
+                                .as_ref()
+                                .and_then(|b| b.up_bloat_ms)
+                                .map(|x| format!("+{x:.0}"))
+                                .unwrap_or_default();
+                            format!("{d}/{u}").to_lowercase().contains(val)
+                        }
+                        "p95" => {
+                            let d = r
+                                .down_lat_p95_ms
+                                .map(|x| format!("{x:.0}"))
+                                .unwrap_or_default();
+                            let u = r
+                                .up_lat_p95_ms
+                                .map(|x| format!("{x:.0}"))
+                                .unwrap_or_default();
+                            format!("{d}/{u}").contains(val)
+                        }
+                        "loss" => r
+                            .packet_loss_pct
+                            .map(|l| format!("{l:.1}%").contains(val))
+                            .unwrap_or(false),
+                        "score" | "grade" => grade.to_lowercase().contains(val),
+                        "hint" | "diag" | "diagnosis" => hint.to_lowercase().contains(val),
+                        "isp" => r.isp.to_lowercase().contains(val),
+                        "loc" | "location" => r.location.to_lowercase().contains(val),
+                        "server" | "srv" => r.server.to_lowercase().contains(val),
+                        "edge" | "node" => r.edge.to_lowercase().contains(val),
+                        "iface" | "if" => r.iface.to_lowercase().contains(val),
+                        "vpn" => r.vpn.to_lowercase().contains(val),
+                        _ => false,
+                    };
+                }
+
+                r.id.to_string().contains(&q)
+                    || r.tested_at.to_lowercase().contains(&q)
+                    || r.isp.to_lowercase().contains(&q)
+                    || r.location.to_lowercase().contains(&q)
+                    || r.server.to_lowercase().contains(&q)
+                    || r.edge.to_lowercase().contains(&q)
+                    || r.iface.to_lowercase().contains(&q)
+                    || r.vpn.to_lowercase().contains(&q)
+                    || grade.to_lowercase().contains(&q)
+                    || hint.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let desc = self.hist_desc;
+        let id_rank = |id: i64| -> u8 {
+            if let Some(iq) = id_query.filter(|s| !s.is_empty()) {
+                let s = id.to_string();
+                if s == iq {
+                    0
+                } else if s.starts_with(iq) {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                0
+            }
+        };
+        idxs.sort_by(|&a, &b| {
+            let ra = &self.rows[a];
+            let rb = &self.rows[b];
+            if let Some(iq) = id_query.filter(|s| !s.is_empty()) {
+                let _ = iq;
+                let rank_ord = id_rank(ra.id).cmp(&id_rank(rb.id));
+                if rank_ord != std::cmp::Ordering::Equal {
+                    return rank_ord;
+                }
+            }
+            let ord = match self.hist_sort {
+                HistorySort::Id => ra.id.cmp(&rb.id),
+                HistorySort::Ping => ra.ping_ms.total_cmp(&rb.ping_ms),
+                HistorySort::Jitter => ra
+                    .jitter_ms
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&rb.jitter_ms.unwrap_or(f64::INFINITY)),
+                HistorySort::Down => ra.download_mbps.total_cmp(&rb.download_mbps),
+                HistorySort::Up => ra.upload_mbps.total_cmp(&rb.upload_mbps),
+                HistorySort::Loss => ra
+                    .packet_loss_pct
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&rb.packet_loss_pct.unwrap_or(f64::INFINITY)),
+                HistorySort::Score => score_rank_opt(ra).cmp(&score_rank_opt(rb)),
+            };
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
+        idxs
     }
 
     fn server_display_parts(&self, server_id: &str) -> (String, String) {
@@ -230,17 +900,30 @@ impl BlipTuiApp {
     }
 
     fn start_test(&mut self) {
+        self.start_test_mode(false);
+    }
+
+    fn start_test_mode(&mut self, bufferbloat_mode: bool) {
         if self.testing {
             return;
         }
         self.testing = true;
         self.test_started_at = Some(Instant::now());
+        self.live_row = Some(LiveRunRow {
+            started_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            is_bloat: bufferbloat_mode,
+            failed: None,
+        });
         self.runner.reset_cancel();
         {
             let mut st = self.runner.state.lock().unwrap();
             st.phase = TestPhase::Ping;
             st.progress = 0.05;
-            st.status = "Starting speed test...".to_string();
+            st.status = if bufferbloat_mode {
+                "Starting bufferbloat soak test...".to_string()
+            } else {
+                "Starting speed test...".to_string()
+            };
             st.ping_val = "--".to_string();
             st.jitter_val = "--".to_string();
             st.loss_val = "--".to_string();
@@ -253,17 +936,33 @@ impl BlipTuiApp {
             st.live_up_samples.clear();
         }
         let preset = SIZE_PRESETS[self.size_idx];
+        let base_dur = self.duration_override.unwrap_or(preset.duration_secs);
+        let default_down_bytes = if bufferbloat_mode {
+            preset.down_bytes.max(SIZE_PRESETS[2].down_bytes)
+        } else {
+            preset.down_bytes
+        };
+        let default_up_bytes = if bufferbloat_mode {
+            preset.up_bytes.max(SIZE_PRESETS[2].up_bytes)
+        } else {
+            preset.up_bytes
+        };
         let opts = TestOptions {
-            duration_secs: self.duration_override.unwrap_or(preset.duration_secs),
+            duration_secs: if bufferbloat_mode {
+                base_dur.max(12)
+            } else {
+                base_dur
+            },
             streams: self.streams_override,
             max_down_bytes: self
                 .max_bytes_override
                 .map(|mb| mb * 1_000_000)
-                .unwrap_or(preset.down_bytes),
+                .unwrap_or(default_down_bytes),
             max_up_bytes: self
                 .max_bytes_override
                 .map(|mb| mb * 1_000_000)
-                .unwrap_or(preset.up_bytes),
+                .unwrap_or(default_up_bytes),
+            bufferbloat_mode,
         };
         let worker_runner = self.runner.clone();
         let server_clone = self.server.clone();
@@ -284,6 +983,13 @@ impl BlipTuiApp {
                 match res {
                     Ok(r) => {
                         let st_snap = self.runner.snapshot();
+                        let score = compute_blip_score(
+                            r.ping_ms,
+                            r.down_latency_ms,
+                            r.up_latency_ms,
+                            r.down_latency_stats.as_ref().map(|s| s.p95_ms),
+                            r.up_latency_stats.as_ref().map(|s| s.p95_ms),
+                        );
                         let metrics = DelayMetrics {
                             jitter_ms: r.jitter_ms,
                             packet_loss_pct: r.packet_loss_pct,
@@ -292,6 +998,19 @@ impl BlipTuiApp {
                             loss_source: r.loss_source.clone(),
                             down_latency_ms: r.down_latency_ms,
                             up_latency_ms: r.up_latency_ms,
+                            bufferbloat_grade: score.as_ref().map(|b| b.grade.to_string()),
+                            down_lat_mean_ms: r.down_latency_stats.as_ref().map(|s| s.mean_ms),
+                            down_lat_p95_ms: r.down_latency_stats.as_ref().map(|s| s.p95_ms),
+                            down_lat_max_ms: r.down_latency_stats.as_ref().map(|s| s.max_ms),
+                            down_lat_jitter_ms: r.down_latency_stats.as_ref().map(|s| s.jitter_ms),
+                            up_lat_mean_ms: r.up_latency_stats.as_ref().map(|s| s.mean_ms),
+                            up_lat_p95_ms: r.up_latency_stats.as_ref().map(|s| s.p95_ms),
+                            up_lat_max_ms: r.up_latency_stats.as_ref().map(|s| s.max_ms),
+                            up_lat_jitter_ms: r.up_latency_stats.as_ref().map(|s| s.jitter_ms),
+                            gw_idle_ms: r.gateway.as_ref().and_then(|g| g.idle_ms),
+                            gw_down_ms: r.gateway.as_ref().and_then(|g| g.down_ms),
+                            gw_up_ms: r.gateway.as_ref().and_then(|g| g.up_ms),
+                            diagnosis: r.gateway.as_ref().map(|g| g.diagnosis.clone()),
                         };
                         let _ = self.store.save_with_metrics(
                             r.ping_ms,
@@ -305,12 +1024,47 @@ impl BlipTuiApp {
                             r.actual_down_mb,
                             r.actual_up_mb,
                             &st_snap.colo_display,
-                            &self.server.id,
+                            &r.server_id,
                             &metrics,
                         );
                         self.rows = self.store.fetch_all().unwrap_or_default();
+                        self.live_row = None;
+                        self.hist_sort = HistorySort::Id;
+                        self.hist_desc = true;
                         self.selected_idx = 0;
                         self.scroll_offset = 0;
+
+                        let done_status = if let Some(ref sc) = score {
+                            let bloat_pair = match (sc.down_bloat_ms, sc.up_bloat_ms) {
+                                (Some(d), Some(u)) => format!(" (+{d:.0}/+{u:.0} ms)"),
+                                (Some(d), None) => format!(" (+{d:.0} ms)"),
+                                (None, Some(u)) => format!(" (+{u:.0} ms)"),
+                                (None, None) => String::new(),
+                            };
+                            let diag_short = metrics
+                                .diagnosis
+                                .as_deref()
+                                .map(|d| {
+                                    if d.contains("Clean") {
+                                        " · Clean"
+                                    } else if d.contains("local") {
+                                        " · Likely local"
+                                    } else if d.contains("upstream") {
+                                        " · Likely upstream"
+                                    } else if d.contains("Mixed") {
+                                        " · Mixed lag"
+                                    } else {
+                                        ""
+                                    }
+                                })
+                                .unwrap_or("");
+                            to_ascii(&format!(
+                                "Done · Score {}{bloat_pair}{diag_short} · [Enter] Details",
+                                sc.grade
+                            ))
+                        } else {
+                            to_ascii("Test complete · [Enter] Details · [R] Run again")
+                        };
 
                         let mut st = self.runner.state.lock().unwrap();
                         st.phase = TestPhase::Done;
@@ -318,19 +1072,32 @@ impl BlipTuiApp {
                         st.ping_val = format!("{:.1}", r.ping_ms);
                         st.down_val = format!("{:.2}", r.down_mbps);
                         st.up_val = format!("{:.2}", r.up_mbps);
-                        st.status = "Test complete — Press [r] to run again".to_string();
+                        st.status = done_status;
                     }
                     Err(TestError::Cancelled) => {
+                        self.live_row = None;
                         let mut st = self.runner.state.lock().unwrap();
                         st.phase = TestPhase::Idle;
                         st.progress = 0.0;
                         st.status = "Test cancelled — Press [r] to run speed test".to_string();
                     }
                     Err(e) => {
+                        let err_str = e.to_string();
+                        if let Some(ref mut lr) = self.live_row {
+                            lr.failed = Some((err_str.clone(), Instant::now()));
+                        } else {
+                            self.live_row = Some(LiveRunRow {
+                                started_at: chrono::Local::now()
+                                    .format("%Y-%m-%d %H:%M")
+                                    .to_string(),
+                                is_bloat: false,
+                                failed: Some((err_str.clone(), Instant::now())),
+                            });
+                        }
                         let mut st = self.runner.state.lock().unwrap();
                         st.phase = TestPhase::Error;
                         st.progress = 0.0;
-                        st.status = format!("Error: {e}");
+                        st.status = format!("Error: {err_str}");
                     }
                 }
             }
@@ -347,6 +1114,16 @@ impl BlipTuiApp {
             if let Ok(list) = rx.try_recv() {
                 self.servers_catalog = list;
                 self.servers_rx = None;
+                if let Some(saved_id) = self.pending_saved_server_id.clone() {
+                    if !self.testing {
+                        if let Ok(resolved) =
+                            resolve_server(Some(&saved_id), None, &self.servers_catalog)
+                        {
+                            self.apply_selected_server(resolved, false);
+                        }
+                    }
+                    self.pending_saved_server_id = None;
+                }
             }
         }
 
@@ -370,26 +1147,101 @@ impl BlipTuiApp {
                 self.clipboard_msg = None;
             }
         }
+        if let Some(ref lr) = self.live_row {
+            if let Some((_, at)) = lr.failed {
+                if at.elapsed() > Duration::from_secs(12) {
+                    self.live_row = None;
+                }
+            }
+        }
     }
 
-    fn handle_key(&mut self, code: KeyCode) -> bool {
+    fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        let is_ctrl_f = modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(code, KeyCode::Char('f' | 'F'));
+        if self.hist_filtering {
+            if is_ctrl_f {
+                self.hist_filtering = false;
+                self.hist_tab_base = None;
+                self.hist_tab_idx = 0;
+                return false;
+            }
+            match code {
+                KeyCode::Esc => {
+                    self.hist_filter.clear();
+                    self.hist_filtering = false;
+                    self.hist_tab_base = None;
+                    self.hist_tab_idx = 0;
+                    self.selected_idx = 0;
+                    self.scroll_offset = 0;
+                }
+                KeyCode::Enter => {
+                    self.hist_filtering = false;
+                    self.hist_tab_base = None;
+                    self.hist_tab_idx = 0;
+                    self.selected_idx = 0;
+                    self.scroll_offset = 0;
+                }
+                KeyCode::Backspace => {
+                    self.hist_filter.pop();
+                    self.hist_tab_base = None;
+                    self.hist_tab_idx = 0;
+                    self.selected_idx = 0;
+                    self.scroll_offset = 0;
+                }
+                KeyCode::Tab => {
+                    if self.hist_filter.trim_start().starts_with('@') {
+                        let raw_after_at = self.hist_filter.trim_start()[1..].to_string();
+                        if !raw_after_at.contains(|c: char| SCOPED_SEPARATORS.contains(&c))
+                            || self.hist_tab_base.is_some()
+                        {
+                            let base = self
+                                .hist_tab_base
+                                .clone()
+                                .unwrap_or_else(|| raw_after_at.clone());
+                            let matches = matching_filter_fields(&base);
+                            if !matches.is_empty() {
+                                let idx = self.hist_tab_idx % matches.len();
+                                self.hist_filter = format!("@{}:", matches[idx]);
+                                self.hist_tab_base = Some(base);
+                                self.hist_tab_idx = (idx + 1) % matches.len();
+                                self.selected_idx = 0;
+                                self.scroll_offset = 0;
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.hist_filter.push(c);
+                    self.hist_tab_base = None;
+                    self.hist_tab_idx = 0;
+                    self.selected_idx = 0;
+                    self.scroll_offset = 0;
+                }
+                _ => {}
+            }
+            return false;
+        }
+
         if self.modal == ModalKind::Detail {
             match code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q' | 'c' | 'C') => {
                     self.modal = ModalKind::None;
                 }
                 KeyCode::Up | KeyCode::Left => {
-                    if !self.rows.is_empty() {
+                    let len = self.visible_row_indices().len();
+                    if len > 0 {
                         self.selected_idx = if self.selected_idx == 0 {
-                            self.rows.len() - 1
+                            len - 1
                         } else {
                             self.selected_idx - 1
                         };
                     }
                 }
                 KeyCode::Down | KeyCode::Right => {
-                    if !self.rows.is_empty() {
-                        self.selected_idx = (self.selected_idx + 1) % self.rows.len();
+                    let len = self.visible_row_indices().len();
+                    if len > 0 {
+                        self.selected_idx = (self.selected_idx + 1) % len;
                     }
                 }
                 KeyCode::Char('p' | 'P') => {
@@ -398,12 +1250,217 @@ impl BlipTuiApp {
                         .store
                         .set_pref("privacy", if self.privacy { "true" } else { "false" });
                 }
+                KeyCode::Char('?') => {
+                    self.modal = ModalKind::Explain;
+                }
+                KeyCode::Char('e' | 'E') => {
+                    self.open_export_modal(ExportScope::Selected);
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if self.modal == ModalKind::Export {
+            if let Some(res) = self.export_result.clone() {
+                match (res, code) {
+                    (ExportFeedback::Saved { ref path, .. }, KeyCode::Char('y' | 'Y')) => {
+                        let p = path.display().to_string();
+                        let msg = if copy_to_clipboard(&p) {
+                            format!("Copied path: {p}")
+                        } else {
+                            "Clipboard unavailable — copy path manually".to_string()
+                        };
+                        self.clipboard_msg = Some((msg, Instant::now()));
+                    }
+                    (ExportFeedback::Saved { ref path, .. }, KeyCode::Char('o' | 'O')) => {
+                        if let Some(parent) = path.parent() {
+                            let _ = open_url(&parent.display().to_string());
+                        }
+                    }
+                    (ExportFeedback::Error(_), KeyCode::Char('b' | 'B') | KeyCode::Backspace) => {
+                        self.export_result = None;
+                    }
+                    (
+                        ExportFeedback::Saved { ref path, count, .. },
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q'),
+                    ) => {
+                        self.clipboard_msg = Some((
+                            format!("Exported {count} row(s) → {}", path.display()),
+                            Instant::now(),
+                        ));
+                        self.export_result = None;
+                        self.modal = ModalKind::None;
+                    }
+                    (_, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q')) => {
+                        self.export_result = None;
+                        self.modal = ModalKind::None;
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+
+            match code {
+                KeyCode::Esc | KeyCode::Char('q' | 'Q') => {
+                    self.modal = ModalKind::None;
+                }
+                KeyCode::Char('1') => {
+                    self.export_scope = ExportScope::Selected;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('2') => {
+                    self.export_scope = ExportScope::Visible;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('3') => {
+                    self.export_scope = ExportScope::All;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('c' | 'C') => {
+                    self.export_format = ExportFormat::Csv;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('j' | 'J') => {
+                    self.export_format = ExportFormat::Json;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('m' | 'M') => {
+                    self.export_format = ExportFormat::Markdown;
+                    self.export_scroll = 0;
+                }
+                KeyCode::Tab | KeyCode::Right => {
+                    self.export_format = match self.export_format {
+                        ExportFormat::Csv => ExportFormat::Json,
+                        ExportFormat::Json => ExportFormat::Markdown,
+                        ExportFormat::Markdown => ExportFormat::Csv,
+                    };
+                    self.export_scroll = 0;
+                }
+                KeyCode::BackTab | KeyCode::Left => {
+                    self.export_format = match self.export_format {
+                        ExportFormat::Csv => ExportFormat::Markdown,
+                        ExportFormat::Json => ExportFormat::Csv,
+                        ExportFormat::Markdown => ExportFormat::Json,
+                    };
+                    self.export_scroll = 0;
+                }
+                KeyCode::Char('p' | 'P') => {
+                    self.privacy = !self.privacy;
+                    let _ = self
+                        .store
+                        .set_pref("privacy", if self.privacy { "true" } else { "false" });
+                    self.export_scroll = 0;
+                }
+                KeyCode::Up => {
+                    self.export_scroll = self.export_scroll.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    self.export_scroll = self.export_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.export_scroll = self.export_scroll.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    self.export_scroll = self.export_scroll.saturating_add(10);
+                }
+                KeyCode::Char('y' | 'Y') => {
+                    let rows = self.export_rows();
+                    let count = rows.len();
+                    let content = render_export(&rows, self.export_format, self.privacy);
+                    if copy_to_clipboard(&content) {
+                        self.export_result = Some(ExportFeedback::Copied {
+                            count,
+                            format: self.export_format,
+                        });
+                    } else {
+                        self.export_result = Some(ExportFeedback::Error(
+                            "Clipboard unavailable — press [S] to save to a file instead."
+                                .to_string(),
+                        ));
+                    }
+                }
+                KeyCode::Char('s' | 'S') => {
+                    let rows = self.export_rows();
+                    let count = rows.len();
+                    let selected_id = rows.first().map(|r| r.id);
+                    let content = render_export(&rows, self.export_format, self.privacy);
+                    let path = default_export_path(self.export_scope, selected_id, self.export_format);
+                    match atomic_write_file(&path, &content) {
+                        Ok(()) => {
+                            self.export_result = Some(ExportFeedback::Saved {
+                                path,
+                                count,
+                                format: self.export_format,
+                            });
+                        }
+                        Err(e) => {
+                            self.export_result = Some(ExportFeedback::Error(format!(
+                                "Could not write {}: {e}",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if self.modal == ModalKind::Explain {
+            match code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q' | '?') => {
+                    self.modal = ModalKind::None;
+                }
+                KeyCode::Char('1') => {
+                    self.help_tab = 0;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Char('2') => {
+                    self.help_tab = 1;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Char('3') => {
+                    self.help_tab = 2;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l' | 'L') => {
+                    self.help_tab = (self.help_tab + 1) % 3;
+                    self.help_scroll = 0;
+                }
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h' | 'H') => {
+                    self.help_tab = if self.help_tab == 0 {
+                        2
+                    } else {
+                        self.help_tab - 1
+                    };
+                    self.help_scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                    self.help_scroll = self.help_scroll.saturating_add(1);
+                }
                 _ => {}
             }
             return false;
         }
 
         if self.modal == ModalKind::Update {
+            let open_release = |app: &mut Self| {
+                let url = app
+                    .update_info
+                    .as_ref()
+                    .map(|u| effective_release_notes_and_url(u).1)
+                    .unwrap_or_else(|| format!("{RELEASES_URL}/latest"));
+                let msg = if open_url(&url) {
+                    "Opened release page in browser!".to_string()
+                } else {
+                    format!("Could not launch browser — see {url}")
+                };
+                app.clipboard_msg = Some((msg, Instant::now()));
+            };
             match code {
                 KeyCode::Esc | KeyCode::Char('q' | 'Q') => {
                     self.modal = ModalKind::None;
@@ -417,6 +1474,9 @@ impl BlipTuiApp {
                     };
                     self.clipboard_msg = Some((msg, Instant::now()));
                 }
+                KeyCode::Char('o' | 'O') | KeyCode::Enter => {
+                    open_release(self);
+                }
                 KeyCode::Char('r' | 'R') => {
                     if let Some(latest) = self.update_info.as_ref().and_then(|u| u.latest.as_ref())
                     {
@@ -424,14 +1484,17 @@ impl BlipTuiApp {
                     }
                     self.modal = ModalKind::None;
                 }
-                KeyCode::Enter => {
-                    if release_notes_enabled() {
-                        if let Some(url) = self.update_info.as_ref().and_then(|u| u.url.as_ref()) {
-                            let _ = open_url(url);
-                        }
-                    } else {
-                        self.modal = ModalKind::None;
-                    }
+                KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                    self.update_scroll = self.update_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                    self.update_scroll = self.update_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.update_scroll = self.update_scroll.saturating_sub(5);
+                }
+                KeyCode::PageDown => {
+                    self.update_scroll = self.update_scroll.saturating_add(5);
                 }
                 _ => {}
             }
@@ -440,9 +1503,29 @@ impl BlipTuiApp {
 
         if self.modal == ModalKind::Servers {
             let filtered_len = filter_servers(&self.servers_catalog, &self.server_filter).len();
+            let is_ctrl = modifiers.contains(KeyModifiers::CONTROL);
             match code {
                 KeyCode::Esc => {
                     self.modal = ModalKind::None;
+                }
+                KeyCode::Char('u' | 'U') if is_ctrl => {
+                    self.server_filter.clear();
+                    self.server_selected_idx = 0;
+                    self.server_scroll = 0;
+                }
+                KeyCode::Char('r' | 'R') if is_ctrl => {
+                    if self.servers_rx.is_none() {
+                        let (srv_tx, srv_rx) = mpsc::channel();
+                        let custom_bg = self.custom_servers.clone();
+                        std::thread::spawn(move || {
+                            let list = force_refresh_server_catalog_with_custom(
+                                &default_servers_cache_path(),
+                                &custom_bg,
+                            );
+                            let _ = srv_tx.send(list);
+                        });
+                        self.servers_rx = Some(srv_rx);
+                    }
                 }
                 KeyCode::Up => {
                     if self.server_selected_idx > 0 {
@@ -452,6 +1535,24 @@ impl BlipTuiApp {
                 KeyCode::Down => {
                     if self.server_selected_idx + 1 < filtered_len {
                         self.server_selected_idx += 1;
+                    }
+                }
+                KeyCode::PageUp => {
+                    self.server_selected_idx = self.server_selected_idx.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    if filtered_len > 0 {
+                        self.server_selected_idx =
+                            (self.server_selected_idx + 8).min(filtered_len - 1);
+                    }
+                }
+                KeyCode::Home => {
+                    self.server_selected_idx = 0;
+                    self.server_scroll = 0;
+                }
+                KeyCode::End => {
+                    if filtered_len > 0 {
+                        self.server_selected_idx = filtered_len - 1;
                     }
                 }
                 KeyCode::Backspace => {
@@ -464,23 +1565,11 @@ impl BlipTuiApp {
                         .get(self.server_selected_idx)
                         .map(|s| (*s).clone());
                     if let Some(srv) = picked {
-                        self.server = srv;
-                        let _ = self.store.set_pref("server", &self.server.id);
-                        if let Ok(mut st) = self.runner.state.lock() {
-                            st.edge_server = self.server.edge_label();
-                            if !self.server.is_cloudflare() {
-                                st.colo_code = self.server.country.clone();
-                                st.colo_display = self.server.colo_label();
-                            }
-                            st.status = format!(
-                                "Server: {} ({})",
-                                self.server.name, self.server.country
-                            );
-                        }
+                        self.apply_selected_server(srv, true);
                         self.modal = ModalKind::None;
                     }
                 }
-                KeyCode::Char(c) if !c.is_control() => {
+                KeyCode::Char(c) if !c.is_control() && !is_ctrl => {
                     self.server_filter.push(c);
                     self.server_selected_idx = 0;
                     self.server_scroll = 0;
@@ -498,10 +1587,15 @@ impl BlipTuiApp {
                     if let Ok(mut st) = self.runner.state.lock() {
                         st.status = "Cancelling test...".to_string();
                     }
+                } else if self.live_row.as_ref().is_some_and(|lr| lr.failed.is_some()) {
+                    self.live_row = None;
                 }
             }
             KeyCode::Char('r' | 'R') => {
                 self.start_test();
+            }
+            KeyCode::Char('b' | 'B') => {
+                self.start_test_mode(true);
             }
             KeyCode::Char('s' | 'S') => {
                 if !self.testing {
@@ -536,6 +1630,37 @@ impl BlipTuiApp {
                 if !self.testing {
                     if let Ok(mut st) = self.runner.state.lock() {
                         st.status = format!("Theme: {}", self.theme);
+                    }
+                }
+            }
+            KeyCode::Char('n' | 'N') => {
+                let mode = cycle_glyph_mode();
+                let _ = self.store.set_pref("glyphs", mode);
+                if !self.testing {
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = match mode {
+                            "nerd" => "Glyphs: Nerd Font (requires a Nerd Font)".to_string(),
+                            "ascii" => "Glyphs: ASCII".to_string(),
+                            _ => "Glyphs: Unicode".to_string(),
+                        };
+                    }
+                }
+            }
+            KeyCode::Char('w' | 'W') => {
+                self.text_weight = (self.text_weight + 1) % 3;
+                let pref = match self.text_weight {
+                    1 => "soft",
+                    2 => "light",
+                    _ => "crisp",
+                };
+                let _ = self.store.set_pref("text_weight", pref);
+                if !self.testing {
+                    if let Ok(mut st) = self.runner.state.lock() {
+                        st.status = match self.text_weight {
+                            1 => "Text weight: Soft (no bold)".to_string(),
+                            2 => "Text weight: Light (no bold + dim muted)".to_string(),
+                            _ => "Text weight: Crisp (default bold)".to_string(),
+                        };
                     }
                 }
             }
@@ -575,42 +1700,64 @@ impl BlipTuiApp {
                 }
             }
             KeyCode::Char('u' | 'U') => {
-                if self.check_updates && self.update_info.is_none() {
-                    let info = check_for_update(false, true, &default_update_cache_path(), None);
-                    self.update_info = Some(info);
+                // Non-blocking: spawn background check if enabled and not yet loaded (or prior check failed),
+                // and always open the Update / Release Notes modal so users can read changelog notes
+                // or open the GitHub Release page anytime.
+                let needs_fetch = self
+                    .update_info
+                    .as_ref()
+                    .is_none_or(|i| i.latest.is_none());
+                if self.check_updates && needs_fetch && self.update_rx.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let info =
+                            check_for_update(true, true, &default_update_cache_path(), None);
+                        let _ = tx.send(info);
+                    });
+                    self.update_rx = Some(rx);
                 }
-                if let Some(ref info) = self.update_info {
-                    if info.update_available {
-                        self.modal = ModalKind::Update;
-                    } else if let Some(ref latest) = info.latest {
-                        if let Ok(mut st) = self.runner.state.lock() {
-                            st.status = format!("blip v{VERSION} is up to date (latest {latest})");
-                        }
-                    } else if let Ok(mut st) = self.runner.state.lock() {
-                        st.status = format!(
-                            "Could not check for updates — {}/latest",
-                            crate::update::RELEASES_URL
-                        );
-                    }
-                } else if let Ok(mut st) = self.runner.state.lock() {
-                    st.status = format!(
-                        "Could not check for updates — {}/latest",
-                        crate::update::RELEASES_URL
-                    );
-                }
+                self.update_scroll = 0;
+                self.clipboard_msg = None;
+                self.modal = ModalKind::Update;
             }
             KeyCode::Enter => {
-                if !self.rows.is_empty() {
+                if !self.visible_row_indices().is_empty() {
                     self.modal = ModalKind::Detail;
                 }
             }
+            KeyCode::Char('o') => {
+                self.hist_sort = self.hist_sort.next();
+                self.hist_desc = self.hist_sort.default_desc();
+                self.selected_idx = 0;
+                self.scroll_offset = 0;
+            }
+            KeyCode::Char('O') => {
+                self.hist_desc = !self.hist_desc;
+                self.selected_idx = 0;
+                self.scroll_offset = 0;
+            }
+            KeyCode::Char('f' | 'F' | '/') => {
+                self.hist_filtering = true;
+                self.hist_tab_base = None;
+                self.hist_tab_idx = 0;
+                self.selected_idx = 0;
+                self.scroll_offset = 0;
+            }
+            KeyCode::Char('?') => {
+                self.modal = ModalKind::Explain;
+            }
+            KeyCode::Char('e' | 'E') => {
+                self.open_export_modal(ExportScope::Visible);
+            }
             KeyCode::Char('d' | 'D') => {
-                if !self.rows.is_empty() && self.selected_idx < self.rows.len() {
-                    let id = self.rows[self.selected_idx].id;
+                let vis = self.visible_row_indices();
+                if let Some(&real_idx) = vis.get(self.selected_idx) {
+                    let id = self.rows[real_idx].id;
                     let _ = self.store.delete(id);
                     self.rows = self.store.fetch_all().unwrap_or_default();
-                    if self.selected_idx >= self.rows.len() && !self.rows.is_empty() {
-                        self.selected_idx = self.rows.len() - 1;
+                    let new_len = self.visible_row_indices().len();
+                    if self.selected_idx >= new_len && new_len > 0 {
+                        self.selected_idx = new_len - 1;
                     }
                     if !self.testing {
                         if let Ok(mut st) = self.runner.state.lock() {
@@ -790,7 +1937,19 @@ impl BlipTuiApp {
             ModalKind::Detail => self.render_detail_modal(f, area, &colors, border_type),
             ModalKind::Update => self.render_update_modal(f, area, &colors, border_type),
             ModalKind::Servers => self.render_servers_modal(f, area, &colors, border_type),
+            ModalKind::Explain => self.render_explain_modal(f, area, &colors, border_type),
+            ModalKind::Export => self.render_export_modal(f, area, &colors, border_type),
             ModalKind::None => {}
+        }
+
+        if self.text_weight > 0 {
+            let buf = f.buffer_mut();
+            for cell in buf.content.iter_mut() {
+                cell.modifier.remove(Modifier::BOLD);
+                if self.text_weight == 2 && cell.fg == colors.muted {
+                    cell.modifier.insert(Modifier::DIM);
+                }
+            }
         }
     }
 
@@ -944,7 +2103,7 @@ impl BlipTuiApp {
             let disp_vpn = if st.vpn_name.is_empty() {
                 String::new()
             } else if self.privacy {
-                "░░░".to_string()
+                MASK_VISUAL_SHORT.to_string()
             } else {
                 st.vpn_name.clone()
             };
@@ -1247,9 +2406,9 @@ impl BlipTuiApp {
 
         let disp_isp = if self.privacy {
             if st.asn.is_empty() {
-                "░░░░░░░░░░░░".to_string()
+                MASK_VISUAL.to_string()
             } else {
-                "░░░░░░░░░░░░ (AS░░░░░)".to_string()
+                MASK_VISUAL_ASN.to_string()
             }
         } else if !st.asn.is_empty() && !st.isp.contains(&st.asn) {
             format!("{} ({})", st.isp, st.asn)
@@ -1257,7 +2416,7 @@ impl BlipTuiApp {
             st.isp.clone()
         };
         let disp_loc = if self.privacy {
-            "░░░░░░░░░░░░"
+            MASK_VISUAL
         } else {
             &st.location
         };
@@ -1267,14 +2426,14 @@ impl BlipTuiApp {
             st.iface_summary.clone()
         };
         let disp_lan = if self.privacy {
-            "░░░.░░░.░░░.░░░"
+            MASK_VISUAL_IP
         } else {
             &st.lan_ip
         };
         let disp_vpn = if st.vpn_name.is_empty() {
             String::new()
         } else if self.privacy {
-            "░░░".to_string()
+            MASK_VISUAL_SHORT.to_string()
         } else {
             st.vpn_name.clone()
         };
@@ -1319,7 +2478,7 @@ impl BlipTuiApp {
             self.server.colo_label()
         };
         let disp_node = if self.privacy {
-            "░░░ (░░░░░░░░░░)".to_string()
+            MASK_VISUAL_EDGE.to_string()
         } else {
             node_str
         };
@@ -1329,7 +2488,7 @@ impl BlipTuiApp {
             self.server.edge_label()
         };
         let disp_ip = if self.privacy {
-            "░░░.░░░.░░░.░░░"
+            MASK_VISUAL_IP
         } else {
             &st.ip
         };
@@ -1791,26 +2950,133 @@ impl BlipTuiApp {
         ])
         .alignment(Alignment::Right);
 
+        let visible = self.visible_row_indices();
+        let arrow = if self.hist_desc {
+            if use_unicode() { "▼" } else { "v" }
+        } else if use_unicode() {
+            "▲"
+        } else {
+            "^"
+        };
+        let q_trim = self.hist_filter.trim().to_lowercase();
+        let unknown_scoped_field = parse_scoped_filter(&q_trim)
+            .map(|(f, _)| !is_known_filter_field(f))
+            .unwrap_or(false);
+        let tab_hint = if self.hist_filtering && q_trim.starts_with('@') && parse_scoped_filter(&q_trim).is_none() {
+            let matches = matching_filter_fields(&q_trim[1..]);
+            if matches.is_empty() {
+                Some("unknown".to_string())
+            } else {
+                let preview: Vec<&str> = matches.iter().copied().take(3).collect();
+                let more = if matches.len() > 3 { "…" } else { "" };
+                Some(format!("Tab→ {}{more}", preview.join(" ")))
+            }
+        } else {
+            None
+        };
+        let title_sep = if use_unicode() { " · " } else { " | " };
+        let mut title_spans = vec![
+            Span::styled(
+                " HISTORY ",
+                Style::default()
+                    .fg(colors.white)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(title_sep, Style::default().fg(colors.muted)),
+            Span::styled(
+                to_ascii(&format!("[o] {} {arrow}", self.hist_sort.label())),
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(title_sep, Style::default().fg(colors.muted)),
+        ];
+        if self.hist_filtering {
+            let filter_col = if unknown_scoped_field
+                || (tab_hint.as_deref() == Some("unknown"))
+                || (!q_trim.is_empty() && visible.is_empty())
+            {
+                colors.warn
+            } else {
+                colors.white
+            };
+            title_spans.push(Span::styled(
+                to_ascii(&format!("[Filter: {}_]", self.hist_filter)),
+                Style::default().fg(filter_col).add_modifier(Modifier::BOLD),
+            ));
+            if let Some(hint) = &tab_hint {
+                title_spans.push(Span::styled(
+                    to_ascii(&format!(" {hint}")),
+                    Style::default().fg(if hint == "unknown" {
+                        colors.warn
+                    } else {
+                        colors.muted
+                    }),
+                ));
+            } else if unknown_scoped_field {
+                title_spans.push(Span::styled(
+                    " (unknown field)",
+                    Style::default().fg(colors.warn),
+                ));
+            }
+            title_spans.push(Span::raw(" "));
+        } else if !self.hist_filter.is_empty() {
+            let filter_col = if unknown_scoped_field || visible.is_empty() {
+                colors.warn
+            } else {
+                colors.accent
+            };
+            title_spans.push(Span::styled(
+                to_ascii(&format!(
+                    "[Filter: {} · {}/{}] ",
+                    self.hist_filter,
+                    visible.len(),
+                    self.rows.len()
+                )),
+                Style::default().fg(filter_col).add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            let hint = if area.width >= 94 {
+                "[/] Filter · [E] Export "
+            } else {
+                "[/] · [E] "
+            };
+            title_spans.push(Span::styled(
+                to_ascii(hint),
+                Style::default().fg(colors.muted),
+            ));
+        }
+
+        let border_col = if self.hist_filtering {
+            if unknown_scoped_field
+                || tab_hint.as_deref() == Some("unknown")
+                || (!q_trim.is_empty() && visible.is_empty())
+            {
+                colors.warn
+            } else {
+                colors.accent
+            }
+        } else if !self.hist_filter.is_empty() && (unknown_scoped_field || visible.is_empty()) {
+            colors.warn
+        } else {
+            colors.muted
+        };
+
         let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
             .padding(Padding::horizontal(1))
-            .border_style(Style::default().fg(colors.muted))
-            .title(Span::styled(
-                " TEST HISTORY ",
-                Style::default()
-                    .fg(colors.white)
-                    .add_modifier(Modifier::BOLD),
-            ))
+            .border_style(Style::default().fg(border_col))
+            .title(Line::from(title_spans))
             .title_top(stats_title);
 
         let est_list_h = area.height.saturating_sub(4) as usize;
-        if self.rows.len() > est_list_h && est_list_h > 0 {
-            let start = (self.scroll_offset + 1).min(self.rows.len());
-            let end = (self.scroll_offset + est_list_h).min(self.rows.len());
+        if visible.len() > est_list_h && est_list_h > 0 {
+            let start = (self.scroll_offset + 1).min(visible.len());
+            let end = (self.scroll_offset + est_list_h).min(visible.len());
             block = block.title_bottom(
                 Line::from(Span::styled(
-                    to_ascii(&format!(" {start}–{end} / {} ", self.rows.len())),
+                    to_ascii(&format!(" {start}–{end} / {} ", visible.len())),
                     Style::default().fg(colors.muted),
                 ))
                 .alignment(Alignment::Right),
@@ -1824,44 +3090,265 @@ impl BlipTuiApp {
             return;
         }
 
-        let compact = inner.width < 100;
-        let show_vpn = self
-            .rows
-            .iter()
-            .any(|r| !split_legacy_iface_vpn(&r.iface, &r.vpn).1.is_empty());
+        let trunc_cell = |s: &str, max_w: usize, uni: bool| -> String {
+            let count = s.chars().count();
+            if count <= max_w {
+                s.to_string()
+            } else if max_w <= 1 {
+                s.chars().take(max_w).collect()
+            } else {
+                let ell = if uni { "…" } else { "." };
+                let cut: String = s.chars().take(max_w - 1).collect();
+                format!("{cut}{ell}")
+            }
+        };
+
+        let avail_w = inner.width as usize;
+        let compact = avail_w < 122;
+        let show_bloat = !compact || avail_w >= 87;
+        let show_hint = !compact || avail_w >= 98;
+        let show_mb = !compact || avail_w >= 107;
+        let show_p95 = !compact && avail_w >= 133;
+        let show_server = !compact && avail_w >= 151;
+        let show_edge = !compact && avail_w >= 159;
+        let show_iface = !compact && avail_w >= 175;
+        let show_isp = !compact && avail_w >= 196;
+
+        let mut server_w: usize = if show_server { 16 } else { 0 };
+        let mut iface_w: usize = if show_iface { 14 } else { 0 };
+        let mut isp_w: usize = if show_isp { 19 } else { 0 };
+        let edge_w: usize = if show_edge { 6 } else { 0 };
+
+        let gap_count = if compact {
+            7 + usize::from(show_bloat) + usize::from(show_hint) + usize::from(show_mb)
+        } else {
+            11 + usize::from(show_p95)
+                + usize::from(show_server)
+                + usize::from(show_edge)
+                + usize::from(show_iface)
+                + usize::from(show_isp)
+        };
+        let mut base_w = if compact {
+            // prefix(2) + #(3) + Date(11) + Ping(8) + Jitter(8) + Down(8) + Up(8) + Loss(6) + Score(6)
+            let mut w = 60 + gap_count * 2;
+            if show_mb {
+                w += 7;
+            }
+            if show_bloat {
+                w += 11;
+            }
+            if show_hint {
+                w += 9;
+            }
+            w
+        } else {
+            let mut w = 100 + 11 * 2; // base wide columns + 11 gaps
+            if show_p95 {
+                w += 9 + 2;
+            }
+            if show_server {
+                w += server_w + 2;
+            }
+            if show_edge {
+                w += edge_w + 2;
+            }
+            if show_iface {
+                w += iface_w + 2;
+            }
+            if show_isp {
+                w += isp_w + 2;
+            }
+            w
+        };
+
+        let mut extra = avail_w.saturating_sub(base_w);
+        if show_server && extra > 0 {
+            let add = extra.min(12);
+            server_w += add;
+            base_w += add;
+            extra -= add;
+        }
+        if show_iface && extra > 0 {
+            let add = extra.min(6);
+            iface_w += add;
+            base_w += add;
+            extra -= add;
+        }
+        if show_isp && extra > 0 {
+            isp_w += extra;
+            base_w += extra;
+            extra = 0;
+        }
+
+        // Distribute modest extra breathing room across gaps and pin Score flush right.
+        let gap_bonus = if !show_isp && gap_count > 0 {
+            (extra / gap_count).min(2)
+        } else {
+            0
+        };
+        let gap_w = 2 + gap_bonus;
+        let used_with_gaps = base_w + gap_bonus * gap_count;
+        let score_pad = avail_w.saturating_sub(used_with_gaps);
+        let gap_str = " ".repeat(gap_w);
+        let score_gap_str = " ".repeat(gap_w + score_pad);
+
         let peak_id = self
             .rows
             .iter()
             .max_by(|a, b| a.download_mbps.total_cmp(&b.download_mbps))
             .map(|r| r.id);
 
-        let mut hdr = if compact {
-            format!(
-                "  {:>3}  {:<11}  {:>8}  {:>9}  {:>9}  {:<12}",
-                "#", "Date", "Ping", "Down", "Up", "Interface"
-            )
-        } else {
-            format!(
-                "  {:>3}  {:<16}  {:>8}  {:>12}  {:>12}  {:>7}  {:<22}  {:<12}",
-                "#", "Date & Time", "Ping", "Down", "Up", "Size", "Server", "Interface"
-            )
+        let hdr_base_style = Style::default()
+            .fg(colors.muted)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        let hdr_sort_style = Style::default()
+            .fg(colors.accent)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        let col_style = |sort: HistorySort| -> Style {
+            if self.hist_sort == sort {
+                hdr_sort_style
+            } else {
+                hdr_base_style
+            }
         };
-        if show_vpn {
-            hdr.push_str(&format!("  {:<6}", "VPN"));
+
+        let mut hdr_spans: Vec<Span<'static>> = vec![
+            Span::styled("  ", hdr_base_style),
+            Span::styled(format!("{:>3}", "#"), col_style(HistorySort::Id)),
+            Span::styled(gap_str.clone(), hdr_base_style),
+        ];
+        if compact {
+            hdr_spans.push(Span::styled(format!("{:<11}", "Date"), hdr_base_style));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(format!("{:>8}", "Ping"), col_style(HistorySort::Ping)));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:>8}", "Jitter"),
+                col_style(HistorySort::Jitter),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>8}", "↓ Down")),
+                col_style(HistorySort::Down),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>8}", "↑ Up")),
+                col_style(HistorySort::Up),
+            ));
+            if show_mb {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    to_ascii(&format!("{:>7}", "↓/↑ MB")),
+                    hdr_base_style,
+                ));
+            }
+            if show_bloat {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    to_ascii(&format!("{:>11}", "↓/↑ Bloat")),
+                    hdr_base_style,
+                ));
+            }
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:>6}", "Loss"),
+                col_style(HistorySort::Loss),
+            ));
+            if show_hint {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(format!("{:<9}", "Hint"), hdr_base_style));
+            }
+            hdr_spans.push(Span::styled(score_gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:^6}", "Score"),
+                col_style(HistorySort::Score),
+            ));
+        } else {
+            hdr_spans.push(Span::styled(format!("{:<16}", "Date & Time"), hdr_base_style));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(format!("{:>8}", "Ping"), col_style(HistorySort::Ping)));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:>8}", "Jitter"),
+                col_style(HistorySort::Jitter),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>12}", "↓ Down")),
+                col_style(HistorySort::Down),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>12}", "↑ Up")),
+                col_style(HistorySort::Up),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>7}", "↓/↑ MB")),
+                hdr_base_style,
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                to_ascii(&format!("{:>11}", "↓/↑ Bloat")),
+                hdr_base_style,
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:>6}", "Loss"),
+                col_style(HistorySort::Loss),
+            ));
+            hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(format!("{:<9}", "Hint"), hdr_base_style));
+            if show_p95 {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    to_ascii(&format!("{:>9}", "↓/↑ p95")),
+                    hdr_base_style,
+                ));
+            }
+            if show_server {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    format!("{:<width$}", "Server", width = server_w),
+                    hdr_base_style,
+                ));
+            }
+            if show_edge {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    format!("{:<width$}", "Edge", width = edge_w),
+                    hdr_base_style,
+                ));
+            }
+            if show_iface {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    format!("{:<width$}", "Interface", width = iface_w),
+                    hdr_base_style,
+                ));
+            }
+            if show_isp {
+                hdr_spans.push(Span::styled(gap_str.clone(), hdr_base_style));
+                hdr_spans.push(Span::styled(
+                    format!("{:<width$}", "ISP & Location", width = isp_w),
+                    hdr_base_style,
+                ));
+            }
+            hdr_spans.push(Span::styled(score_gap_str.clone(), hdr_base_style));
+            hdr_spans.push(Span::styled(
+                format!("{:^6}", "Score"),
+                col_style(HistorySort::Score),
+            ));
         }
-        hdr.push_str("  ISP & Location");
-        let hdr_len = hdr.chars().count();
-        if (inner.width as usize) > hdr_len {
-            hdr.push_str(&" ".repeat((inner.width as usize) - hdr_len));
+
+        let hdr_len: usize = hdr_spans.iter().map(|s| s.content.chars().count()).sum();
+        if avail_w > hdr_len {
+            hdr_spans.push(Span::styled(" ".repeat(avail_w - hdr_len), hdr_base_style));
         }
 
         f.render_widget(
-            Paragraph::new(Span::styled(
-                hdr,
-                Style::default()
-                    .fg(colors.muted)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            )),
+            Paragraph::new(Line::from(hdr_spans)),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
 
@@ -1869,50 +3356,202 @@ impl BlipTuiApp {
         let list_h = inner
             .height
             .saturating_sub(if show_preview { 2 } else { 1 }) as usize;
+        let has_live_row = self.live_row.is_some() && list_h > 0;
+        let saved_list_h = list_h.saturating_sub(usize::from(has_live_row));
         if self.selected_idx < self.scroll_offset {
             self.scroll_offset = self.selected_idx;
-        } else if list_h > 0 && self.selected_idx >= self.scroll_offset + list_h {
-            self.scroll_offset = self.selected_idx + 1 - list_h;
+        } else if saved_list_h > 0 && self.selected_idx >= self.scroll_offset + saved_list_h {
+            self.scroll_offset = self.selected_idx + 1 - saved_list_h;
         }
 
-        for (vis_idx, row) in self
-            .rows
+        if let Some(ref lr) = self.live_row {
+            if list_h > 0 {
+                let uni = use_unicode();
+                let st_snap = self.runner.snapshot();
+                let is_failed = lr.failed.is_some();
+                let rose = ratatui::style::Color::Indexed(174);
+                let pill_bg = ratatui::style::Color::Indexed(235);
+                let row_rect = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+
+                let (prefix, prefix_col) = if is_failed {
+                    (if uni { "✖ " } else { "x " }.to_string(), rose)
+                } else {
+                    let frames: &[&str] = if uni {
+                        &["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ "]
+                    } else {
+                        &["| ", "/ ", "- ", "\\ "]
+                    };
+                    let idx = self.tick % frames.len();
+                    let col = if lr.is_bloat {
+                        colors.warn
+                    } else {
+                        match st_snap.phase {
+                            TestPhase::Download => colors.down,
+                            TestPhase::Upload => colors.up,
+                            _ => colors.accent,
+                        }
+                    };
+                    (frames[idx].to_string(), col)
+                };
+
+                let base_fg = if is_failed { rose } else { colors.muted };
+                let fmt_live_num = |raw: &str, unit: &str, width: usize, active_fg: ratatui::style::Color| -> (String, Style) {
+                    if raw == "--" || raw.is_empty() {
+                        let placeholder = if is_failed { "—" } else { "…" };
+                        (format!("{placeholder:>width$}"), Style::default().fg(base_fg))
+                    } else {
+                        let txt = format!("{raw}{unit}");
+                        let fg = if is_failed { rose } else { active_fg };
+                        (format!("{txt:>width$}"), Style::default().fg(fg))
+                    }
+                };
+                let disp_dt = if let Some((d, t)) = lr.started_at.split_once(' ') {
+                    let short_d = if compact && d.len() >= 10 { &d[5..] } else { d };
+                    format!("{short_d} {t}")
+                } else if compact {
+                    format!("{:<11}", lr.started_at)
+                } else {
+                    format!("{:<16}", lr.started_at)
+                };
+                let id_txt = if uni { "···" } else { "..." };
+                let (ping_s, ping_st) = fmt_live_num(&st_snap.ping_val, " ms", 8, colors.warn);
+                let (jit_s, jit_st) = fmt_live_num(&st_snap.jitter_val, " ms", 8, colors.accent);
+                let (down_s, down_st) = if compact {
+                    fmt_live_num(&st_snap.down_val, " M", 8, colors.down)
+                } else {
+                    fmt_live_num(&st_snap.down_val, " Mbps", 12, colors.down)
+                };
+                let (up_s, up_st) = if compact {
+                    fmt_live_num(&st_snap.up_val, " M", 8, colors.up)
+                } else {
+                    fmt_live_num(&st_snap.up_val, " Mbps", 12, colors.up)
+                };
+                let (loss_s, loss_st) = fmt_live_num(&st_snap.loss_val, "%", 6, colors.warn);
+                let badge = if is_failed {
+                    let st = if self.no_color {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                            .fg(rose)
+                            .bg(pill_bg)
+                            .add_modifier(Modifier::BOLD)
+                    };
+                    (" FAIL ".to_string(), st)
+                } else {
+                    let txt = if uni { "  …   " } else { " ...  " };
+                    (txt.to_string(), Style::default().fg(colors.muted))
+                };
+
+                let mut live_cols: Vec<(String, Style)> = vec![
+                    (prefix, Style::default().fg(prefix_col)),
+                    (format!("{id_txt:>3}{gap_str}"), Style::default().fg(base_fg)),
+                    (format!("{disp_dt}{gap_str}"), Style::default().fg(base_fg)),
+                    (format!("{ping_s}{gap_str}"), ping_st),
+                    (format!("{jit_s}{gap_str}"), jit_st),
+                    (format!("{down_s}{gap_str}"), down_st),
+                    (format!("{up_s}{gap_str}"), up_st),
+                ];
+                if compact {
+                    if show_mb {
+                        let ph = if is_failed { "—" } else { "…" };
+                        live_cols.push((format!("{ph:>7}{gap_str}"), Style::default().fg(base_fg)));
+                    }
+                    if show_bloat {
+                        let ph = if is_failed { "—" } else { "…" };
+                        live_cols.push((format!("{ph:>11}{gap_str}"), Style::default().fg(base_fg)));
+                    }
+                    live_cols.push((loss_s, loss_st));
+                    if show_hint {
+                        let h = if is_failed {
+                            "Failed"
+                        } else if lr.is_bloat {
+                            "Bloat…"
+                        } else {
+                            "Testing…"
+                        };
+                        live_cols.push((format!("{gap_str}{h:<9}"), Style::default().fg(if is_failed { rose } else { prefix_col })));
+                    }
+                } else {
+                    let ph = if is_failed { "—" } else { "…" };
+                    live_cols.push((format!("{ph:>7}{gap_str}"), Style::default().fg(base_fg)));
+                    live_cols.push((format!("{ph:>11}{gap_str}"), Style::default().fg(base_fg)));
+                    live_cols.push((format!("{loss_s}{gap_str}"), loss_st));
+                    let h = if is_failed {
+                        "Failed"
+                    } else if lr.is_bloat {
+                        "Bloat…"
+                    } else {
+                        "Testing…"
+                    };
+                    live_cols.push((
+                        format!("{h:<9}"),
+                        Style::default().fg(if is_failed { rose } else { prefix_col }),
+                    ));
+                    if show_p95 {
+                        live_cols.push((format!("{gap_str}{ph:>9}"), Style::default().fg(base_fg)));
+                    }
+                    if show_server {
+                        live_cols.push((
+                            format!("{gap_str}{:<width$}", ph, width = server_w),
+                            Style::default().fg(base_fg),
+                        ));
+                    }
+                    if show_edge {
+                        live_cols.push((
+                            format!("{gap_str}{:<width$}", ph, width = edge_w),
+                            Style::default().fg(base_fg),
+                        ));
+                    }
+                    if show_iface {
+                        live_cols.push((
+                            format!("{gap_str}{:<width$}", ph, width = iface_w),
+                            Style::default().fg(base_fg),
+                        ));
+                    }
+                    if show_isp {
+                        live_cols.push((
+                            format!("{gap_str}{:<width$}", ph, width = isp_w),
+                            Style::default().fg(base_fg),
+                        ));
+                    }
+                }
+                live_cols.push((score_gap_str.clone(), Style::default().fg(base_fg)));
+                live_cols.push(badge);
+
+                let spans: Vec<Span<'static>> = live_cols
+                    .into_iter()
+                    .map(|(s, st)| Span::styled(to_ascii(&s), st))
+                    .collect();
+                f.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+            }
+        }
+
+        for (vis_idx, &real_idx) in visible
             .iter()
             .skip(self.scroll_offset)
-            .take(list_h)
+            .take(saved_list_h)
             .enumerate()
         {
+            let row = &self.rows[real_idx];
             let actual_idx = self.scroll_offset + vis_idx;
             let selected = actual_idx == self.selected_idx;
             let is_peak = peak_id == Some(row.id) && self.rows.len() > 1;
-            let (clean_iface, clean_vpn) = split_legacy_iface_vpn(&row.iface, &row.vpn);
-
-            let disp_iface = if self.privacy {
-                mask_iface(&clean_iface)
-            } else {
-                clean_iface
-            };
-            let disp_vpn = if clean_vpn.is_empty() {
-                String::new()
-            } else if self.privacy {
-                "░░░".to_string()
-            } else {
-                clean_vpn
-            };
-            let disp_isp_loc_raw = if self.privacy {
-                "░░░░░░░░░░░░ (░░░░░░░░░░░░)".to_string()
-            } else {
-                format!("{} ({})", row.isp, row.location)
-            };
-
-            let row_rect = Rect::new(inner.x, inner.y + 1 + vis_idx as u16, inner.width, 1);
-            let iface_col: String = disp_iface.chars().take(12).collect();
-            let vpn_col: String = disp_vpn.chars().take(6).collect();
+            let row_rect = Rect::new(
+                inner.x,
+                inner.y + 1 + usize::from(has_live_row) as u16 + vis_idx as u16,
+                inner.width,
+                1,
+            );
             let (prefix, prefix_col) = if selected {
                 (to_ascii("▸ "), colors.accent)
             } else if is_peak {
                 (
                     if use_unicode() { "★ " } else { "* " }.to_string(),
+                    colors.warn,
+                )
+            } else if is_bloat_run(row) {
+                (
+                    if use_unicode() { "◆ " } else { "B " }.to_string(),
                     colors.warn,
                 )
             } else {
@@ -1935,20 +3574,87 @@ impl BlipTuiApp {
             let fmt_speed = |mbps: f64| -> String {
                 if compact {
                     if mbps >= 1000.0 {
-                        format!("{:>6.1} M ", mbps)
+                        format!("{:>6.1} M", mbps)
                     } else {
-                        format!("{:>6.2} M ", mbps)
+                        format!("{:>6.2} M", mbps)
                     }
                 } else if mbps >= 1000.0 {
-                    format!("{:>7.1} Mbps  ", mbps)
+                    format!("{:>7.1} Mbps", mbps)
                 } else {
-                    format!("{:>7.2} Mbps  ", mbps)
+                    format!("{:>7.2} Mbps", mbps)
                 }
+            };
+
+            let score_obj = compute_blip_score(
+                row.ping_ms,
+                row.down_latency_ms,
+                row.up_latency_ms,
+                row.down_lat_p95_ms,
+                row.up_lat_p95_ms,
+            );
+            let score_opt = row
+                .bufferbloat_grade
+                .clone()
+                .or_else(|| score_obj.as_ref().map(|b| b.grade.to_string()));
+            let uni = use_unicode();
+            let (score_inner, score_fg, score_bg) = match score_opt.as_deref() {
+                Some("A+") => (
+                    if uni { "★ A+" } else { "* A+" },
+                    colors.down,
+                    ratatui::style::Color::Indexed(235),
+                ),
+                Some("A") => (
+                    if uni { "● A " } else { "o A " },
+                    colors.down,
+                    ratatui::style::Color::Indexed(235),
+                ),
+                Some("B") => (
+                    if uni { "◐ B " } else { "~ B " },
+                    colors.accent,
+                    ratatui::style::Color::Indexed(235),
+                ),
+                Some("C") => (
+                    if uni { "▲ C " } else { "! C " },
+                    colors.warn,
+                    ratatui::style::Color::Indexed(235),
+                ),
+                Some("D") => (
+                    if uni { "▲ D " } else { "! D " },
+                    colors.warn,
+                    ratatui::style::Color::Indexed(235),
+                ),
+                Some("F") => (
+                    if uni { "✖ F " } else { "x F " },
+                    ratatui::style::Color::Indexed(174),
+                    ratatui::style::Color::Indexed(235),
+                ),
+                _ => (" —  ", colors.muted, ratatui::style::Color::Reset),
+            };
+            let score_style = if self.no_color {
+                style_cell(colors.select_fg, score_opt.is_some())
+            } else if score_opt.is_some() {
+                Style::default()
+                    .fg(score_fg)
+                    .bg(score_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                style_cell(colors.muted, false)
+            };
+            let score_spans: Vec<(String, Style)> = vec![(format!(" {score_inner} "), score_style)];
+
+            let loss_str = row
+                .packet_loss_pct
+                .map(|l| format!("{l:>5.1}%"))
+                .unwrap_or_else(|| format!("{:>6}", "—"));
+            let loss_col = if row.packet_loss_pct.unwrap_or(0.0) > 0.0 {
+                colors.warn
+            } else {
+                colors.muted
             };
 
             let mut cols_data: Vec<(String, Style)> = vec![
                 (prefix, style_cell(prefix_col, selected)),
-                (format!("{:>3}  ", row.id), style_cell(colors.muted, false)),
+                (format!("{:>3}{gap_str}", row.id), style_cell(colors.muted, false)),
             ];
 
             let disp_dt = if let Some((d, t)) = row.tested_at.split_once(' ') {
@@ -1957,64 +3663,180 @@ impl BlipTuiApp {
                 } else {
                     d
                 };
-                format!("{short_d} {t}  ")
+                format!("{short_d} {t}{gap_str}")
+            } else if compact {
+                format!("{:<11}{gap_str}", row.tested_at)
             } else {
-                format!("{:<16}  ", row.tested_at)
+                format!("{:<16}{gap_str}", row.tested_at)
             };
             cols_data.push((disp_dt, style_cell(colors.muted, false)));
 
             cols_data.push((
-                format!("{:>5.1} ms  ", row.ping_ms),
+                format!("{:>5.1} ms{gap_str}", row.ping_ms),
                 style_cell(colors.warn, false),
             ));
-            cols_data.push((fmt_speed(row.download_mbps), style_cell(colors.down, true)));
-            cols_data.push((fmt_speed(row.upload_mbps), style_cell(colors.up, true)));
-            if !compact {
+
+            let jit_str = row
+                .jitter_ms
+                .map(|j| format!("{j:>5.1} ms{gap_str}"))
+                .unwrap_or_else(|| format!("{:>8}{gap_str}", "—"));
+            cols_data.push((jit_str, style_cell(colors.accent, false)));
+            cols_data.push((
+                format!("{}{gap_str}", fmt_speed(row.download_mbps)),
+                style_cell(colors.down, true),
+            ));
+            cols_data.push((
+                format!("{}{gap_str}", fmt_speed(row.upload_mbps)),
+                style_cell(colors.up, true),
+            ));
+
+            if compact {
+                if show_mb {
+                    cols_data.push((
+                        format!("{:>3.0}/{:<3.0}{gap_str}", row.down_mb, row.up_mb),
+                        style_cell(colors.muted, false),
+                    ));
+                }
+                if show_bloat {
+                    let bloat_pair = match (
+                        score_obj.as_ref().and_then(|b| b.down_bloat_ms),
+                        score_obj.as_ref().and_then(|b| b.up_bloat_ms),
+                    ) {
+                        (Some(d), Some(u)) => {
+                            format!("{:>5}/{:<5}", format!("+{d:.0}"), format!("+{u:.0}"))
+                        }
+                        (Some(d), None) => format!("{:>5}/{:<5}", format!("+{d:.0}"), "—"),
+                        (None, Some(u)) => format!("{:>5}/{:<5}", "—", format!("+{u:.0}")),
+                        (None, None) => format!("{:>11}", "—"),
+                    };
+                    cols_data.push((format!("{bloat_pair}{gap_str}"), style_cell(colors.muted, false)));
+                }
+                cols_data.push((loss_str, style_cell(loss_col, false)));
+                if show_hint {
+                    let (hint_txt, hint_col) = match row.diagnosis.as_deref() {
+                        Some(d) if d.contains("Clean") => ("Clean", colors.down),
+                        Some(d) if d.contains("local") => ("Local", colors.warn),
+                        Some(d) if d.contains("upstream") => ("Upstream", colors.warn),
+                        Some(d) if d.contains("Mixed") => ("Mixed", colors.warn),
+                        _ => ("—", colors.muted),
+                    };
+                    cols_data.push((
+                        format!("{gap_str}{hint_txt:<9}"),
+                        style_cell(hint_col, false),
+                    ));
+                }
+                cols_data.push((score_gap_str.clone(), style_cell(colors.muted, false)));
+                cols_data.extend(score_spans);
+            } else {
                 cols_data.push((
-                    format!("{:>3.0}/{:<3.0}  ", row.down_mb, row.up_mb),
+                    format!("{:>3.0}/{:<3.0}{gap_str}", row.down_mb, row.up_mb),
                     style_cell(colors.muted, false),
                 ));
-                if self.privacy {
-                    cols_data.push((format!("{:<22}  ", "░░░░░░░░░░░░"), style_cell(colors.warn, false)));
-                } else {
-                    let (srv_name, _) = self.server_display_parts(&row.server);
-                    let name_fit = if srv_name.chars().count() > 22 {
-                        let ell = if use_unicode() { "…" } else { "." };
-                        let cut: String = srv_name.chars().take(21).collect();
-                        format!("{cut}{ell}")
-                    } else {
-                        srv_name
+                let bloat_pair = match (
+                    score_obj.as_ref().and_then(|b| b.down_bloat_ms),
+                    score_obj.as_ref().and_then(|b| b.up_bloat_ms),
+                ) {
+                    (Some(d), Some(u)) => format!("{:>5}/{:<5}", format!("+{d:.0}"), format!("+{u:.0}")),
+                    (Some(d), None) => format!("{:>5}/{:<5}", format!("+{d:.0}"), "—"),
+                    (None, Some(u)) => format!("{:>5}/{:<5}", "—", format!("+{u:.0}")),
+                    (None, None) => format!("{:>11}", "—"),
+                };
+                cols_data.push((format!("{bloat_pair}{gap_str}"), style_cell(colors.muted, false)));
+                cols_data.push((format!("{loss_str}{gap_str}"), style_cell(loss_col, false)));
+
+                let (hint_txt, hint_col) = match row.diagnosis.as_deref() {
+                    Some(d) if d.contains("Clean") => ("Clean", colors.down),
+                    Some(d) if d.contains("local") => ("Local", colors.warn),
+                    Some(d) if d.contains("upstream") => ("Upstream", colors.warn),
+                    Some(d) if d.contains("Mixed") => ("Mixed", colors.warn),
+                    _ => ("—", colors.muted),
+                };
+                cols_data.push((format!("{hint_txt:<9}"), style_cell(hint_col, false)));
+
+                if show_p95 {
+                    let p95_pair = match (row.down_lat_p95_ms, row.up_lat_p95_ms) {
+                        (Some(d), Some(u)) => format!("{:>4.0}/{:<4.0}", d, u),
+                        (Some(d), None) => format!("{:>4.0}/{:<4}", d, "—"),
+                        (None, Some(u)) => format!("{:>4}/{:<4.0}", "—", u),
+                        (None, None) => format!("{:>9}", "—"),
                     };
-                    let name_col = if row.server == "cloudflare" {
+                    cols_data.push((format!("{gap_str}{p95_pair}"), style_cell(colors.muted, false)));
+                }
+                if show_server {
+                    let srv_txt = if self.privacy {
+                        trunc_cell(MASK_VISUAL, server_w, uni)
+                    } else {
+                        let (srv_name, _) = self.server_display_parts(&row.server);
+                        trunc_cell(&srv_name, server_w, uni)
+                    };
+                    let srv_col = if self.privacy {
+                        colors.warn
+                    } else if row.server == "cloudflare" {
                         colors.muted
                     } else {
                         colors.accent
                     };
-                    cols_data.push((format!("{name_fit:<22}  "), style_cell(name_col, false)));
+                    cols_data.push((
+                        format!("{gap_str}{srv_txt:<width$}", width = server_w),
+                        style_cell(srv_col, false),
+                    ));
                 }
+                if show_edge {
+                    let edge_txt = if self.privacy {
+                        MASK_VISUAL_SHORT.to_string()
+                    } else {
+                        let e = format_edge_node(&row.edge, false);
+                        let code = e.split_whitespace().next().unwrap_or("—");
+                        trunc_cell(code, edge_w, uni)
+                    };
+                    let edge_col = if self.privacy {
+                        colors.warn
+                    } else {
+                        colors.accent
+                    };
+                    cols_data.push((
+                        format!("{gap_str}{edge_txt:<width$}", width = edge_w),
+                        style_cell(edge_col, false),
+                    ));
+                }
+                if show_iface {
+                    let (ci, _cv) = split_legacy_iface_vpn(&row.iface, &row.vpn);
+                    let iface_txt = if self.privacy {
+                        trunc_cell(&to_ascii(&mask_iface(&ci)), iface_w, uni)
+                    } else {
+                        trunc_cell(&to_ascii(&ci), iface_w, uni)
+                    };
+                    cols_data.push((
+                        format!("{gap_str}{iface_txt:<width$}", width = iface_w),
+                        style_cell(colors.accent, false),
+                    ));
+                }
+                if show_isp {
+                    let isp_txt = if self.privacy {
+                        trunc_cell(MASK_VISUAL, isp_w, uni)
+                    } else {
+                        let combined = if row.location.is_empty() {
+                            row.isp.clone()
+                        } else if row.isp.is_empty() {
+                            row.location.clone()
+                        } else {
+                            format!("{} · {}", row.isp, row.location)
+                        };
+                        trunc_cell(&to_ascii(&combined), isp_w, uni)
+                    };
+                    let isp_col = if self.privacy {
+                        colors.warn
+                    } else {
+                        colors.white
+                    };
+                    cols_data.push((
+                        format!("{gap_str}{isp_txt:<width$}", width = isp_w),
+                        style_cell(isp_col, false),
+                    ));
+                }
+                cols_data.push((score_gap_str.clone(), style_cell(colors.muted, false)));
+                cols_data.extend(score_spans);
             }
-            cols_data.push((
-                format!("{iface_col:<12}  "),
-                style_cell(colors.accent, false),
-            ));
-            if show_vpn {
-                cols_data.push((format!("{vpn_col:<6}  "), style_cell(colors.accent, false)));
-            }
-
-            let prefix_w: usize = cols_data.iter().map(|(s, _)| s.chars().count()).sum();
-            let max_isp_w = (inner.width as usize).saturating_sub(prefix_w);
-            let disp_isp_loc = if max_isp_w > 1 && disp_isp_loc_raw.chars().count() > max_isp_w {
-                let ell = if use_unicode() { "…" } else { "..." };
-                let ell_w = ell.chars().count();
-                let cut: String = disp_isp_loc_raw
-                    .chars()
-                    .take(max_isp_w.saturating_sub(ell_w))
-                    .collect();
-                format!("{cut}{ell}")
-            } else {
-                disp_isp_loc_raw
-            };
-            cols_data.push((disp_isp_loc, style_cell(colors.white, selected)));
 
             let used_w: usize = cols_data.iter().map(|(s, _)| s.chars().count()).sum();
             let mut spans: Vec<Span<'static>> = cols_data
@@ -2030,21 +3852,26 @@ impl BlipTuiApp {
             f.render_widget(Paragraph::new(Line::from(spans)), row_rect);
         }
 
-        if self.rows.is_empty() && list_h > 0 {
+        if visible.is_empty() && !has_live_row && list_h > 0 {
             let empty_y = inner.y + 1 + (list_h as u16 / 2);
+            let empty_msg = if self.rows.is_empty() {
+                "No speed tests recorded yet — press [R] to start"
+            } else {
+                "No runs match filter — press [F] to edit or [Esc] to clear"
+            };
             f.render_widget(
-                Paragraph::new(Span::styled(
-                    "No speed tests recorded yet — press [R] to start",
-                    Style::default().fg(colors.muted),
-                ))
-                .alignment(Alignment::Center),
+                Paragraph::new(Span::styled(empty_msg, Style::default().fg(colors.muted)))
+                    .alignment(Alignment::Center),
                 Rect::new(inner.x, empty_y, inner.width, 1),
             );
         }
 
         // Bottom preview bar inside history box
         if show_preview {
-            if let Some(sel) = self.rows.get(self.selected_idx) {
+            if let Some(sel) = visible
+                .get(self.selected_idx)
+                .and_then(|&i| self.rows.get(i))
+            {
             let (ci, cv) = split_legacy_iface_vpn(&sel.iface, &sel.vpn);
             let sep = Span::styled(to_ascii(" • "), Style::default().fg(colors.muted));
             let mut preview_spans = vec![Span::styled(
@@ -2053,12 +3880,12 @@ impl BlipTuiApp {
             )];
             if self.privacy {
                 preview_spans.push(Span::styled(
-                    "░░░░░░░░░░░░",
+                    MASK_VISUAL,
                     Style::default().fg(colors.warn),
                 ));
                 preview_spans.push(sep.clone());
                 preview_spans.push(Span::styled(
-                    "░░░ (░░░░░░░░░░)",
+                    MASK_VISUAL_EDGE,
                     Style::default().fg(colors.warn),
                 ));
                 preview_spans.push(sep.clone());
@@ -2069,7 +3896,7 @@ impl BlipTuiApp {
                 if !cv.is_empty() {
                     preview_spans.push(sep);
                     preview_spans.push(Span::styled("VPN: ", Style::default().fg(colors.muted)));
-                    preview_spans.push(Span::styled("░░░", Style::default().fg(colors.warn)));
+                    preview_spans.push(Span::styled(MASK_VISUAL_SHORT, Style::default().fg(colors.warn)));
                 }
             } else {
                 preview_spans.push(Span::styled(
@@ -2109,11 +3936,16 @@ impl BlipTuiApp {
         } else {
             keys.push(("[R]", "Run".to_string(), colors.accent));
             keys.push((
+                "[B]",
+                if use_unicode() { "◆ Bloat" } else { "Bloat" }.to_string(),
+                colors.warn,
+            ));
+            keys.push((
                 "[S]",
                 if inner_w < 116 {
-                    format!("Size:{}", preset.label.replace(' ', ""))
+                    preset.short_label.to_string()
                 } else {
-                    format!("Size: {}", preset.label)
+                    format!("Mode: {}", preset.short_label)
                 },
                 colors.down,
             ));
@@ -2172,6 +4004,7 @@ impl BlipTuiApp {
             if !self.testing {
                 keys.push(("[G]", "Server".to_string(), colors.accent));
             }
+            keys.push(("[?]", "Help".to_string(), colors.accent));
         }
         keys.push(("[Q]", "Quit".to_string(), colors.accent));
 
@@ -2207,39 +4040,118 @@ impl BlipTuiApp {
         colors: &TuiColors,
         border_type: BorderType,
     ) {
-        let Some(row) = self.rows.get(self.selected_idx) else {
+        let vis = self.visible_row_indices();
+        let Some(&real_idx) = vis.get(self.selected_idx) else {
             return;
         };
-        let w = 66u16.min(area.width.saturating_sub(4));
-        let h = 19u16.min(area.height.saturating_sub(4));
-        let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+        let row = &self.rows[real_idx];
+        let two_col = area.width >= 88;
+        let w = if two_col {
+            84u16.min(area.width.saturating_sub(4))
+        } else {
+            70u16.min(area.width.saturating_sub(4))
+        };
+        let h = if two_col {
+            21u16.min(area.height.saturating_sub(2))
+        } else {
+            22u16.min(area.height.saturating_sub(2))
+        };
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
         f.render_widget(Clear, rect);
 
-        let block = Block::default()
+        let blip_score = compute_blip_score(
+            row.ping_ms,
+            row.down_latency_ms,
+            row.up_latency_ms,
+            row.down_lat_p95_ms,
+            row.up_lat_p95_ms,
+        );
+        let suitability = compute_suitability(
+            row.download_mbps,
+            row.upload_mbps,
+            row.ping_ms,
+            blip_score.as_ref().and_then(|b| b.down_bloat_ms),
+            blip_score.as_ref().and_then(|b| b.up_bloat_ms),
+            blip_score.as_ref().and_then(|b| b.p95_basis_ms),
+            row.jitter_ms,
+            row.packet_loss_pct,
+        );
+        let score_title = match &blip_score {
+            Some(bs) if bs.tail_spike => {
+                if two_col || !is_bloat_run(row) {
+                    to_ascii(&format!(
+                        " blip Score: {} (+{:.1} ms · ▲p95) ",
+                        bs.grade, bs.basis_ms
+                    ))
+                } else {
+                    to_ascii(&format!(" {} (+{:.0}ms · ▲p95) ", bs.grade, bs.basis_ms))
+                }
+            }
+            Some(bs) => format!(" blip Score: {} (+{:.1} ms) ", bs.grade, bs.basis_ms),
+            None => String::new(),
+        };
+        let score_color = match blip_score.as_ref().map(|b| b.grade) {
+            Some("A+" | "A") => colors.down,
+            Some("B") => colors.accent,
+            _ => colors.warn,
+        };
+
+        let mode_tag = if is_bloat_run(row) {
+            if use_unicode() {
+                " · ◆ Bloat Test"
+            } else {
+                " | B Bloat Test"
+            }
+        } else {
+            ""
+        };
+        let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
-            .padding(Padding::new(2, 2, 1, 1))
             .border_style(Style::default().fg(colors.accent))
             .title(Span::styled(
-                format!(" RUN #{} DETAILS ", row.id),
+                format!(
+                    " RUN #{} DETAILS{mode_tag} ({}/{}) ",
+                    row.id,
+                    self.selected_idx + 1,
+                    self.rows.len()
+                ),
                 Style::default()
                     .fg(colors.accent)
                     .add_modifier(Modifier::BOLD),
             ));
+        if !score_title.is_empty() {
+            block = block.title(
+                Line::from(Span::styled(
+                    score_title,
+                    Style::default()
+                        .fg(score_color)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            );
+        }
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
 
         let (ci, cv) = split_legacy_iface_vpn(&row.iface, &row.vpn);
         let disp_isp = if self.privacy {
-            "░░░░░░░░░░░░"
+            MASK_VISUAL
         } else {
             &row.isp
         };
         let disp_loc = if self.privacy {
-            "░░░░░░░░░░░░"
+            MASK_VISUAL
         } else {
             &row.location
         };
         let disp_ip = if self.privacy {
-            "░░░.░░░.░░░.░░░"
+            MASK_VISUAL_IP
         } else if row.ip.is_empty() {
             "Unavailable"
         } else {
@@ -2249,11 +4161,16 @@ impl BlipTuiApp {
         let disp_vpn = if cv.is_empty() {
             String::new()
         } else if self.privacy {
-            "░░░".to_string()
+            MASK_VISUAL_SHORT.to_string()
         } else {
             cv
         };
         let disp_edge = format_edge_node(&row.edge, self.privacy);
+        let srv_disp = if self.privacy {
+            MASK_VISUAL.to_string()
+        } else {
+            self.server_display_parts(&row.server).0
+        };
 
         let kv = |label: &'static str, val: String, col: ratatui::style::Color| -> Line<'static> {
             Line::from(vec![
@@ -2263,113 +4180,911 @@ impl BlipTuiApp {
         };
 
         let lat_detail = match (row.ping_min_ms, row.ping_max_ms) {
-            (Some(min), Some(max)) => format!("{:.1} ms (min {min:.1} / max {max:.1})", row.ping_ms),
+            (Some(min), Some(max)) => format!("{:.1} ms ({min:.1}–{max:.1})", row.ping_ms),
             _ => format!("{:.1} ms", row.ping_ms),
         };
-        let jit_detail = row
-            .jitter_ms
-            .map(|j| format!("{j:.1} ms"))
-            .unwrap_or_else(|| "—".to_string());
+        let jit_detail = {
+            let idle_str = row
+                .jitter_ms
+                .map(|j| format!("{j:.1} ms"))
+                .unwrap_or_else(|| "—".to_string());
+            let loaded_jit = match (row.down_lat_jitter_ms, row.up_lat_jitter_ms) {
+                (Some(dj), Some(uj)) => Some(format!("(↓{dj:.1} ↑{uj:.1})")),
+                (Some(dj), None) => Some(format!("(↓{dj:.1})")),
+                (None, Some(uj)) => Some(format!("(↑{uj:.1})")),
+                (None, None) => None,
+            };
+            match loaded_jit {
+                Some(lj) => to_ascii(&format!("{idle_str} {lj}")),
+                None => idle_str,
+            }
+        };
         let loss_detail = match (row.packet_loss_pct, row.loss_source.as_deref()) {
             (Some(l), Some(s)) => format!("{l:.1}% ({})", s.to_uppercase()),
             (Some(l), None) => format!("{l:.1}%"),
             _ => "—".to_string(),
         };
-        let loss_col = if row.packet_loss_pct.unwrap_or(0.0) > 0.0 {
-            colors.warn
-        } else {
-            colors.white
+        let fmt_opt = |v: Option<f64>| {
+            v.map(|x| {
+                if x >= 100.0 {
+                    format!("{x:>6.0}")
+                } else {
+                    format!("{x:>6.1}")
+                }
+            })
+            .unwrap_or_else(|| format!("{:>6}", "—"))
         };
-        let loaded_detail = match (row.down_latency_ms, row.up_latency_ms) {
-            (Some(d), Some(u)) => to_ascii(&format!("↓ {d:.1} ms  ↑ {u:.1} ms")),
-            (Some(d), None) => to_ascii(&format!("↓ {d:.1} ms  ↑ —")),
-            (None, Some(u)) => to_ascii(&format!("↓ —  ↑ {u:.1} ms")),
-            (None, None) => "—".to_string(),
+        let fmt_row = |arrow: &str,
+                       med: Option<f64>,
+                       mean: Option<f64>,
+                       p95: Option<f64>,
+                       max: Option<f64>,
+                       bloat: Option<f64>| {
+            let bloat_str = bloat
+                .map(|b| format!("+{b:.0}"))
+                .unwrap_or_else(|| "—".to_string());
+            to_ascii(&format!(
+                "{arrow}{}{}{}{}{bloat_str:>7}",
+                fmt_opt(med),
+                fmt_opt(mean),
+                fmt_opt(p95),
+                fmt_opt(max),
+            ))
+        };
+        let down_row_str = fmt_row(
+            "↓",
+            row.down_latency_ms,
+            row.down_lat_mean_ms,
+            row.down_lat_p95_ms,
+            row.down_lat_max_ms,
+            blip_score.as_ref().and_then(|b| b.down_bloat_ms),
+        );
+        let up_row_str = fmt_row(
+            "↑",
+            row.up_latency_ms,
+            row.up_lat_mean_ms,
+            row.up_lat_p95_ms,
+            row.up_lat_max_ms,
+            blip_score.as_ref().and_then(|b| b.up_bloat_ms),
+        );
+        let uni = use_unicode();
+        let rating_line = |a: &crate::bufferbloat::AppRating| -> Line<'static> {
+            let col = match a.rating {
+                Rating::Good => colors.down,
+                Rating::Fair => colors.warn,
+                Rating::Poor => colors.warn,
+            };
+            let suffix = match &a.reason {
+                Some(r) => format!(" ({r})"),
+                None => String::new(),
+            };
+            Line::from(vec![
+                Span::styled(format!("{} ", a.rating.dot(uni)), Style::default().fg(col)),
+                Span::styled(format!("{:<8}", a.label), Style::default().fg(colors.white)),
+                Span::styled(
+                    format!("{}{suffix}", a.rating.label()),
+                    Style::default().fg(col),
+                ),
+            ])
         };
 
-        let lines = vec![
-            kv("Tested At", row.tested_at.clone(), colors.white),
-            Line::from(vec![
-                Span::styled("Latency    ", Style::default().fg(colors.muted)),
-                Span::styled(
-                    lat_detail,
-                    Style::default()
-                        .fg(colors.warn)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            kv("Jitter", jit_detail, colors.accent),
-            kv("Loss", loss_detail, loss_col),
-            kv("Loaded", loaded_detail, colors.accent),
-            Line::from(vec![
-                Span::styled("Download   ", Style::default().fg(colors.muted)),
-                Span::styled(
-                    format!("{:.2} Mbps ({:.1} MB)", row.download_mbps, row.down_mb),
-                    Style::default()
-                        .fg(colors.down)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("Upload     ", Style::default().fg(colors.muted)),
-                Span::styled(
-                    format!("{:.2} Mbps ({:.1} MB)", row.upload_mbps, row.up_mb),
-                    Style::default().fg(colors.up).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            kv("ISP", disp_isp.to_string(), colors.white),
-            kv("Location", disp_loc.to_string(), colors.white),
-            if self.privacy {
-                kv("Server", "░░░░░░░░░░░░".to_string(), colors.warn)
+        let footer_area = Rect::new(
+            inner.x + 1,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width.saturating_sub(2),
+            1,
+        );
+        let sep_area = Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(2),
+            inner.width,
+            1,
+        );
+        let hint_text: Option<(String, ratatui::style::Color)> =
+            if let Some(ref diag) = row.diagnosis {
+                let uni = use_unicode();
+                let (icon, col) = if diag.contains("Clean") {
+                    (if uni { "● " } else { "* " }, colors.down)
+                } else if diag.contains("local")
+                    || diag.contains("upstream")
+                    || diag.contains("Mixed")
+                {
+                    (if uni { "▲ " } else { "! " }, colors.warn)
+                } else {
+                    ("", colors.muted)
+                };
+                Some((format!("{icon}{diag}"), col))
             } else {
-                let (srv_name, _) = self.server_display_parts(&row.server);
-                kv("Server", srv_name, colors.accent)
-            },
-            kv("Edge Node", disp_edge, colors.accent),
-            kv("Interface", disp_iface, colors.accent),
-            kv("VPN", disp_vpn, colors.accent),
-            kv("Public IP", disp_ip.to_string(), colors.white),
-            Line::from(""),
-            Line::from(Span::styled(
-                to_ascii("←/↑ Prev   →/↓ Next   P Privacy   Esc/Enter Close"),
-                Style::default().fg(colors.muted),
-            )),
-        ];
+                blip_score.as_ref().map(|bs| {
+                    if bs.tail_spike {
+                        let p95_txt = bs
+                            .p95_basis_ms
+                            .map(|v| format!(" (+{v:.0} ms)"))
+                            .unwrap_or_default();
+                        let icon = if uni { "▲ " } else { "! " };
+                        (
+                            format!(
+                                "{icon}p95 spikes{p95_txt} under load — run [B] to check router vs. ISP"
+                            ),
+                            colors.warn,
+                        )
+                    } else {
+                        match bs.grade {
+                            "A+" | "A" | "B" => (
+                                "Smooth under load — no action needed".to_string(),
+                                colors.down,
+                            ),
+                            _ => (
+                                "Added lag under load — run [B] to check router/Wi-Fi vs. ISP"
+                                    .to_string(),
+                                colors.muted,
+                            ),
+                        }
+                    }
+                })
+            };
+        let has_hint = hint_text.is_some() && inner.height >= 6;
+        let content_h = inner.height.saturating_sub(if has_hint { 5 } else { 3 });
+        let content_y = inner.y + 1;
 
-        f.render_widget(Paragraph::new(lines).block(block), rect);
+        if two_col && inner.width >= 76 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+                .split(Rect::new(
+                    inner.x + 2,
+                    content_y,
+                    inner.width.saturating_sub(4),
+                    content_h,
+                ));
+            let left_lines = vec![
+                kv("Tested At", row.tested_at.clone(), colors.white),
+                Line::from(vec![
+                    Span::styled("Download   ", Style::default().fg(colors.muted)),
+                    Span::styled(
+                        format!("{:.2} Mbps ({:.1} MB)", row.download_mbps, row.down_mb),
+                        Style::default()
+                            .fg(colors.down)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Upload     ", Style::default().fg(colors.muted)),
+                    Span::styled(
+                        format!("{:.2} Mbps ({:.1} MB)", row.upload_mbps, row.up_mb),
+                        Style::default().fg(colors.up).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(""),
+                kv("ISP", disp_isp.to_string(), colors.white),
+                kv("Location", disp_loc.to_string(), colors.white),
+                kv("Server", srv_disp, colors.accent),
+                kv("Edge Node", disp_edge, colors.accent),
+                kv("Interface", disp_iface, colors.accent),
+                kv("VPN", disp_vpn, colors.accent),
+                kv("Public IP", disp_ip.to_string(), colors.white),
+            ];
+            let right_lines = vec![
+                Line::from(vec![
+                    Span::styled("Idle Ping  ", Style::default().fg(colors.muted)),
+                    Span::styled(
+                        lat_detail,
+                        Style::default()
+                            .fg(colors.warn)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                kv("Jitter", jit_detail, colors.accent),
+                kv("Loss", loss_detail, if row.packet_loss_pct.unwrap_or(0.0) > 0.0 { colors.warn } else { colors.white }),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(
+                        " {:>6}{:>6}{:>6}{:>6}{:>7}",
+                        "Med", "Mean", "p95", "Max", "+Bloat"
+                    ),
+                    Style::default()
+                        .fg(colors.muted)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(down_row_str, Style::default().fg(colors.down))),
+                Line::from(Span::styled(up_row_str, Style::default().fg(colors.up))),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "App Readiness",
+                    Style::default()
+                        .fg(colors.muted)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                rating_line(&suitability.web_streaming),
+                rating_line(&suitability.calls),
+                rating_line(&suitability.gaming),
+                rating_line(&suitability.remote_shell),
+            ];
+            f.render_widget(Paragraph::new(left_lines), cols[0]);
+            f.render_widget(Paragraph::new(right_lines), cols[1]);
+        } else {
+            let loaded_compact = format!(
+                "{}  {}",
+                to_ascii(&format!(
+                    "↓ {}",
+                    row.down_latency_ms
+                        .map(|v| format!("{v:.1}ms"))
+                        .unwrap_or_else(|| "—".to_string())
+                )),
+                to_ascii(&format!(
+                    "↑ {}",
+                    row.up_latency_ms
+                        .map(|v| format!("{v:.1}ms"))
+                        .unwrap_or_else(|| "—".to_string())
+                ))
+            );
+            let lines = vec![
+                kv("Tested At", row.tested_at.clone(), colors.white),
+                kv("Idle Ping", lat_detail, colors.warn),
+                kv("Jitter", jit_detail, colors.accent),
+                kv("Loss", loss_detail, colors.white),
+                kv("Loaded", loaded_compact, colors.accent),
+                kv(
+                    "Download",
+                    format!("{:.2} Mbps ({:.1} MB)", row.download_mbps, row.down_mb),
+                    colors.down,
+                ),
+                kv(
+                    "Upload",
+                    format!("{:.2} Mbps ({:.1} MB)", row.upload_mbps, row.up_mb),
+                    colors.up,
+                ),
+                kv("ISP", disp_isp.to_string(), colors.white),
+                kv("Location", disp_loc.to_string(), colors.white),
+                kv("Server", srv_disp, colors.accent),
+                kv("Edge Node", disp_edge, colors.accent),
+                kv("Interface", disp_iface, colors.accent),
+                kv("VPN", disp_vpn, colors.accent),
+                kv("Public IP", disp_ip.to_string(), colors.white),
+            ];
+            f.render_widget(
+                Paragraph::new(lines),
+                Rect::new(
+                    inner.x + 2,
+                    content_y,
+                    inner.width.saturating_sub(4),
+                    content_h,
+                ),
+            );
+        }
+
+        if let Some((hbody, hcol)) = hint_text {
+            if inner.height >= 6 {
+                let hint_sep_area = Rect::new(
+                    inner.x,
+                    inner.y + inner.height.saturating_sub(4),
+                    inner.width,
+                    1,
+                );
+                let hint_area = Rect::new(
+                    inner.x + 2,
+                    inner.y + inner.height.saturating_sub(3),
+                    inner.width.saturating_sub(4),
+                    1,
+                );
+                f.render_widget(
+                    Paragraph::new(to_ascii(&"─".repeat(inner.width as usize)))
+                        .style(Style::default().fg(colors.muted)),
+                    hint_sep_area,
+                );
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        to_ascii(&hbody),
+                        Style::default().fg(hcol),
+                    )))
+                    .centered(),
+                    hint_area,
+                );
+            }
+        }
+
+        if inner.height >= 4 {
+            f.render_widget(
+                Paragraph::new(to_ascii(&"─".repeat(inner.width as usize)))
+                    .style(Style::default().fg(colors.muted)),
+                sep_area,
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    to_ascii("←/→ Prev/Next   E Export   ? Explain   P Privacy   Esc/Enter Close"),
+                    Style::default().fg(colors.muted),
+                )))
+                .centered(),
+                footer_area,
+            );
+        }
     }
 
-    fn render_update_modal(
+    fn render_explain_modal(
         &self,
         f: &mut Frame,
         area: Rect,
         colors: &TuiColors,
         border_type: BorderType,
     ) {
-        let w = 68u16.min(area.width.saturating_sub(4));
-        let h = 13u16.min(area.height.saturating_sub(4));
-        let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+        let w = (area.width.saturating_sub(4)).clamp(74, 96);
+        let h = (area.height.saturating_sub(2)).clamp(20, 24);
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
         f.render_widget(Clear, rect);
 
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
-            .padding(Padding::new(2, 2, 1, 1))
-            .border_style(Style::default().fg(colors.warn))
+            .padding(Padding::horizontal(1))
+            .border_style(Style::default().fg(colors.accent))
             .title(Span::styled(
-                " BLIP UPDATE ",
+                " HELP & GUIDE ",
                 Style::default()
-                    .fg(colors.warn)
+                    .fg(colors.accent)
                     .add_modifier(Modifier::BOLD),
             ));
+
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.height < 6 {
+            return;
+        }
+
+        render_tab_bar(
+            f,
+            Rect::new(inner.x, inner.y, inner.width, 2),
+            &["Keys", "Metrics", "Tips & CLI"],
+            self.help_tab as usize,
+            Vec::new(),
+            colors,
+        );
+
+        let uni = use_unicode();
+        let key_st = Style::default()
+            .fg(colors.accent)
+            .add_modifier(Modifier::BOLD);
+        let desc_st = Style::default().fg(colors.white);
+        let muted_st = Style::default().fg(colors.muted);
+        let head_st = Style::default()
+            .fg(colors.white)
+            .add_modifier(Modifier::BOLD);
+
+        let content_lines: Vec<Line<'static>> = match self.help_tab {
+            0 => {
+                let pair = |lk: &str, ld: &str, rk: &str, rd: &str| -> Line<'static> {
+                    Line::from(vec![
+                        Span::styled(format!("  {lk:<6}"), key_st),
+                        Span::styled(format!("{ld:<27}"), desc_st),
+                        Span::raw("    "),
+                        Span::styled(format!("{rk:<12}"), key_st),
+                        Span::styled(rd.to_string(), desc_st),
+                    ])
+                };
+                vec![
+                    Line::from(vec![
+                        Span::styled("  TESTS & VIEW", head_st),
+                        Span::raw("                         "),
+                        Span::styled("HISTORY & ACTIONS", head_st),
+                    ]),
+                    pair("R", "Run speed test", "↑ / ↓", "Select run"),
+                    pair("B", "Bufferbloat soak test", "Enter", "Open run details"),
+                    pair("S", "Cycle duration (4/8/12s)", "o / O", "Sort / reverse column"),
+                    pair("G", "Choose test server", "f / / / ^F", "Filter history"),
+                    pair("T", "Trends (Speed / Latency)", "E", "Export preview modal"),
+                    pair("C", "Cycle color theme", "D", "Delete selected run"),
+                    pair("N", "Glyphs (Uni/Nerd/ASCII)", "?", "Open / close this help"),
+                    pair("W", "Weight (Crisp/Soft/Light)", "Q", "Quit blip"),
+                    pair("P", "Toggle Privacy Mode", "", ""),
+                    pair("U", "Check for updates", "", ""),
+                    pair("Esc", "Cancel running test", "", ""),
+                    Line::from(""),
+                    Line::from(Span::styled("  FILTER SYNTAX", head_st)),
+                    Line::from(vec![
+                        Span::styled("  text       ", key_st),
+                        Span::styled("Instant search across id, date, ISP, loc, server, edge, score", muted_st),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  #168       ", key_st),
+                        Span::styled("Jump/filter by run ID (exact floated first, then contains)", muted_st),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  @col:val   ", key_st),
+                        Span::styled("Scoped filter (Tab autocompletes; separators : = ; space)", muted_st),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  fields     ", Style::default().fg(colors.warn)),
+                        Span::styled("id date ping jitter down up mb bloat p95 loss score hint", muted_st),
+                    ]),
+                    Line::from(vec![
+                        Span::raw("             "),
+                        Span::styled("isp loc server edge iface vpn", muted_st),
+                    ]),
+                ]
+            }
+            1 => {
+                let pill = |txt: &str, fg: ratatui::style::Color, bg: ratatui::style::Color| -> Span<'static> {
+                    if self.no_color {
+                        Span::styled(txt.to_string(), Style::default().add_modifier(Modifier::BOLD))
+                    } else {
+                        Span::styled(
+                            txt.to_string(),
+                            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+                        )
+                    }
+                };
+                let term = |name: &'static str, desc: &'static str| -> Line<'static> {
+                    Line::from(vec![
+                        Span::styled(format!("  {name:<16}"), head_st),
+                        Span::styled(to_ascii(desc), muted_st),
+                    ])
+                };
+                vec![
+                    Line::from(Span::styled(
+                        "  BLIP SCORE  (Added latency under load · A+ best, F worst)",
+                        head_st,
+                    )),
+                    Line::from(vec![
+                        Span::raw("  "),
+                        pill(if uni { " ★ A+ " } else { " * A+ " }, colors.down, ratatui::style::Color::Indexed(235)),
+                        Span::styled(" <5ms  ", muted_st),
+                        pill(if uni { " ● A  " } else { " o A  " }, colors.down, ratatui::style::Color::Indexed(235)),
+                        Span::styled(" <30ms  ", muted_st),
+                        pill(if uni { " ◐ B  " } else { " ~ B  " }, colors.accent, ratatui::style::Color::Indexed(235)),
+                        Span::styled(" <60ms  ", muted_st),
+                        pill(if uni { " ▲ C  " } else { " ! C  " }, colors.warn, ratatui::style::Color::Indexed(235)),
+                        Span::styled(" <200ms  ", muted_st),
+                        pill(if uni { " ▲ D  " } else { " ! D  " }, colors.warn, ratatui::style::Color::Indexed(235)),
+                        Span::styled(" <400ms  ", muted_st),
+                        pill(if uni { " ✖ F  " } else { " x F  " }, ratatui::style::Color::Indexed(174), ratatui::style::Color::Indexed(235)),
+                        Span::styled(" >=400", muted_st),
+                    ]),
+                    Line::from(""),
+                    term("Idle Ping", "Median RTT (ms) when quiet. Lower = snappier calls & gaming."),
+                    term("Bufferbloat +Δ", "Loaded Latency minus Idle Ping; lag added when link is busy."),
+                    term("Jitter", "Bounce between consecutive pings. High = choppy voice/video."),
+                    term("Packet Loss", "% of probes lost (ICMP, HTTP fallback). Causes freezes."),
+                    term("p95 (95th %ile)", "Linear-interpolated loaded ping; catches tail spikes."),
+                    term("Hint (Local?)", "LAN gateway probe separates router/Wi-Fi lag vs ISP queue."),
+                    Line::from(""),
+                    Line::from(Span::styled("  SUITABILITY THRESHOLDS", head_st)),
+                    term("Web / 4K", ">=25 Mbps down, <=1% loss."),
+                    term("Calls", ">=5/3 Mbps, idle <150, bloat <60, jit <25, loss <1%."),
+                    term("Gaming", ">=5/1 Mbps, idle <50, bloat <30, p95 <60, jit <15, 0%."),
+                    term("SSH / RDP", "Idle <100, bloat <30, p95 <60, jit <20, loss <0.5%."),
+                ]
+            }
+            _ => {
+                let row = |k: &'static str, v: &'static str| -> Line<'static> {
+                    Line::from(vec![
+                        Span::styled(format!("  {k:<18}"), key_st),
+                        Span::styled(to_ascii(v), muted_st),
+                    ])
+                };
+                vec![
+                    Line::from(Span::styled("  POOR GRADE (C / D / F) — WHAT TO DO", head_st)),
+                    Line::from(Span::styled(
+                        "  1. Open Details [Enter] on a [B] bloat run and check Hint:",
+                        muted_st,
+                    )),
+                    Line::from(Span::styled(
+                        "     'Local' = your router/Wi-Fi is lagging  ·  'Upstream' = your modem/ISP.",
+                        muted_st,
+                    )),
+                    Line::from(Span::styled(
+                        "  2. Plug in an Ethernet cable and retest to rule out Wi-Fi lag.",
+                        muted_st,
+                    )),
+                    Line::from(Span::styled(
+                        "  3. Restart your router/modem, then enable SQM (CAKE / fq_codel) if available.",
+                        muted_st,
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled("  CLI EQUIVALENTS", head_st)),
+                    row("blip --bufferbloat", "Full bloat soak + gateway diagnosis (supports --json)"),
+                    row("blip --history", "Print history table (--json, --privacy, --db <path>)"),
+                    row("blip --doctor", "Check TLS, DNS, endpoints, SQLite, config & cache"),
+                    row("blip --explain", "Print glossary & formulas in terminal"),
+                    Line::from(""),
+                    Line::from(Span::styled("  PRIVACY MODE ([P])", head_st)),
+                    row("TUI / Details", "Visual mask using block glyphs (****** in ASCII mode)"),
+                    row("JSON / --json", "null for redacted PII; keeps media type (e.g. Wi-Fi)"),
+                    row("CSV / --csv", "Blank cells for redacted PII; keeps media type"),
+                    row("Markdown / CLI", "`******` in Markdown, ****** in pretty CLI text"),
+                    Line::from(""),
+                    Line::from(vec![
+                        Span::styled("  Docs: ", muted_st),
+                        Span::styled("docs/methodology.md", Style::default().fg(colors.accent)),
+                        Span::styled("   ·   by picogeeks", muted_st),
+                    ]),
+                ]
+            }
+        };
+
+        let body_h = inner.height.saturating_sub(4) as usize;
+        let total_lines = content_lines.len();
+        let max_scroll = total_lines.saturating_sub(body_h);
+        let scroll = self.help_scroll.min(max_scroll);
+        let visible_lines: Vec<Line<'static>> = content_lines
+            .into_iter()
+            .skip(scroll)
+            .take(body_h)
+            .collect();
+
+        f.render_widget(
+            Paragraph::new(visible_lines),
+            Rect::new(inner.x, inner.y + 2, inner.width, body_h as u16),
+        );
+
+        render_bottom_sep_with_scroll(
+            f,
+            inner.x,
+            inner.y + inner.height - 2,
+            inner.width,
+            scroll,
+            body_h,
+            total_lines,
+            colors,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                to_ascii("Tab / 1-3 Switch   ↑/↓ Scroll   Esc / Enter / ? Close"),
+                Style::default().fg(colors.muted),
+            )))
+            .centered(),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+    }
+
+    fn render_export_modal(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        colors: &TuiColors,
+        border_type: BorderType,
+    ) {
+        if let Some(ref res) = self.export_result {
+            let w = 72u16.min(area.width.saturating_sub(4));
+            let h = 10u16.min(area.height.saturating_sub(2));
+            let rect = Rect::new(
+                area.width.saturating_sub(w) / 2,
+                area.height.saturating_sub(h) / 2,
+                w,
+                h,
+            );
+            f.render_widget(Clear, rect);
+
+            let (title, border_col, lines) = match res {
+                ExportFeedback::Saved {
+                    path,
+                    count,
+                    format,
+                } => {
+                    let mut body = vec![
+                        Line::from(Span::styled(
+                            to_ascii(&format!(
+                                "✓ Saved {count} row(s) as {}",
+                                format.label()
+                            )),
+                            Style::default()
+                                .fg(colors.down)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            path.display().to_string(),
+                            Style::default().fg(colors.white),
+                        )),
+                    ];
+                    if let Some((ref msg, _)) = self.clipboard_msg {
+                        let col = if msg.starts_with("Copied") {
+                            colors.down
+                        } else {
+                            colors.warn
+                        };
+                        let label = if msg.starts_with("Copied") {
+                            to_ascii("✓ Path copied to clipboard!")
+                        } else {
+                            msg.clone()
+                        };
+                        body.push(Line::from(Span::styled(
+                            label,
+                            Style::default().fg(col).add_modifier(Modifier::BOLD),
+                        )));
+                    } else {
+                        body.push(Line::from(""));
+                    }
+                    body.push(Line::from(Span::styled(
+                        to_ascii("[Y] Copy path   [O] Open folder   [Enter]/[Esc] Done"),
+                        Style::default().fg(colors.muted),
+                    )));
+                    (" EXPORT SAVED ", colors.down, body)
+                }
+                ExportFeedback::Copied { count, format } => (
+                    " EXPORT COPIED ",
+                    colors.down,
+                    vec![
+                        Line::from(Span::styled(
+                            to_ascii(&format!(
+                                "✓ Copied {} ({count} row(s)) to clipboard",
+                                format.label()
+                            )),
+                            Style::default()
+                                .fg(colors.down)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            to_ascii("[Enter]/[Esc] Done"),
+                            Style::default().fg(colors.muted),
+                        )),
+                    ],
+                ),
+                ExportFeedback::Error(msg) => (
+                    " EXPORT FAILED ",
+                    colors.warn,
+                    vec![
+                        Line::from(Span::styled(
+                            to_ascii("✖ Export failed"),
+                            Style::default()
+                                .fg(colors.warn)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(""),
+                        Line::from(Span::styled(msg.clone(), Style::default().fg(colors.white))),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            to_ascii("[B] Back to preview   [Enter]/[Esc] Close"),
+                            Style::default().fg(colors.muted),
+                        )),
+                    ],
+                ),
+            };
+
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .padding(Padding::new(2, 2, 1, 1))
+                .border_style(Style::default().fg(border_col))
+                .title(Span::styled(
+                    title,
+                    Style::default()
+                        .fg(border_col)
+                        .add_modifier(Modifier::BOLD),
+                ));
+
+            f.render_widget(
+                Paragraph::new(lines)
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .block(block),
+                rect,
+            );
+            return;
+        }
+
+        let w = (area.width.saturating_sub(6)).clamp(60, 108);
+        let h = (area.height.saturating_sub(4)).clamp(14, 28);
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+
+        let rows = self.export_rows();
+        let vis_count = self.visible_row_indices().len();
+        let all_count = self.rows.len();
+        let priv_txt = if self.privacy { "ON" } else { "OFF" };
+        let title = format!(
+            " EXPORT PREVIEW · {} · {} ({}) · Privacy: {priv_txt} ",
+            self.export_format.label(),
+            self.export_scope.label(),
+            rows.len(),
+        );
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .padding(Padding::horizontal(1))
+            .border_style(Style::default().fg(colors.accent))
+            .title(Span::styled(
+                to_ascii(&title),
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.height < 5 {
+            return;
+        }
+
+        let style_opt = |active: bool| -> Style {
+            if active {
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(colors.muted)
+            }
+        };
+        let active_fmt_idx = match self.export_format {
+            ExportFormat::Csv => 0,
+            ExportFormat::Json => 1,
+            ExportFormat::Markdown => 2,
+        };
+        let right_controls = vec![
+            Span::styled(
+                "1 Sel",
+                style_opt(self.export_scope == ExportScope::Selected),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("2 Vis({vis_count})"),
+                style_opt(self.export_scope == ExportScope::Visible),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("3 All({all_count})"),
+                style_opt(self.export_scope == ExportScope::All),
+            ),
+            Span::styled(to_ascii("  │  "), Style::default().fg(colors.muted)),
+            Span::styled(
+                format!("Priv: {priv_txt}"),
+                if self.privacy {
+                    Style::default()
+                        .fg(colors.warn)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(colors.muted)
+                },
+            ),
+            Span::raw(" "),
+        ];
+        render_tab_bar(
+            f,
+            Rect::new(inner.x, inner.y, inner.width, 2),
+            &["CSV", "JSON", "Markdown"],
+            active_fmt_idx,
+            right_controls,
+            colors,
+        );
+
+        let preview_h = inner.height.saturating_sub(4) as usize;
+        let full_content = render_export(&rows, self.export_format, self.privacy);
+        let all_lines: Vec<&str> = full_content.lines().collect();
+        let cap = 400usize;
+        let mut display_lines: Vec<String> = all_lines
+            .iter()
+            .take(cap)
+            .map(|l| (*l).to_string())
+            .collect();
+        if all_lines.len() > cap {
+            display_lines.push(format!(
+                "... (+{} more lines in full export)",
+                all_lines.len() - cap
+            ));
+        }
+
+        let total_preview_lines = display_lines.len();
+        let max_scroll = total_preview_lines.saturating_sub(preview_h);
+        let scroll = self.export_scroll.min(max_scroll);
+        let slice_lines: Vec<Line<'static>> = display_lines
+            .into_iter()
+            .enumerate()
+            .skip(scroll)
+            .take(preview_h)
+            .map(|(idx, l)| {
+                if all_lines.len() > cap && idx == cap {
+                    Line::from(Span::styled(l, Style::default().fg(colors.muted)))
+                } else {
+                    style_export_preview_line(&l, idx, self.export_format, colors)
+                }
+            })
+            .collect();
+
+        f.render_widget(
+            Paragraph::new(slice_lines),
+            Rect::new(inner.x, inner.y + 2, inner.width, preview_h as u16),
+        );
+
+        render_bottom_sep_with_scroll(
+            f,
+            inner.x,
+            inner.y + inner.height - 2,
+            inner.width,
+            scroll,
+            preview_h,
+            total_preview_lines,
+            colors,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                to_ascii("[S] Save   [Y] Copy   Tab Format   [P] Privacy   ↑/↓ Scroll   Esc Close"),
+                Style::default().fg(colors.muted),
+            )))
+            .centered(),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+    }
+
+    fn render_update_modal(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        colors: &TuiColors,
+        border_type: BorderType,
+    ) {
+        let current_notes = current_version_changelog();
+        let (is_update_avail, release_url, notes_heading, raw_notes) = match &self.update_info {
+            Some(info) if info.update_available => {
+                let tag = info.latest.as_deref().unwrap_or("latest");
+                let (notes, url) = effective_release_notes_and_url(info);
+                (true, url, format!("What's New in {tag}"), notes)
+            }
+            Some(info) => {
+                let (notes, url) = effective_release_notes_and_url(info);
+                (false, url, format!("Changelog (v{VERSION})"), notes)
+            }
+            None => (
+                false,
+                format!("{RELEASES_URL}/latest"),
+                format!("Changelog (v{VERSION})"),
+                current_notes,
+            ),
+        };
+
+        let has_notes = raw_notes.as_ref().is_some_and(|s| !s.trim().is_empty());
+        let w = 72u16.min(area.width.saturating_sub(4));
+        let desired_h: u16 = if has_notes { 19 } else { 13 };
+        let h = desired_h.min(area.height.saturating_sub(4));
+        let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+        f.render_widget(Clear, rect);
+
+        let border_col = if is_update_avail {
+            colors.warn
+        } else {
+            colors.accent
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .padding(Padding::new(2, 2, 1, 1))
+            .border_style(Style::default().fg(border_col))
+            .title(Span::styled(
+                if is_update_avail {
+                    " BLIP UPDATE "
+                } else {
+                    " BLIP RELEASE & CHANGELOG "
+                },
+                Style::default()
+                    .fg(border_col)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.height < 5 || inner.width < 20 {
+            return;
+        }
 
         let channel = detect_install_channel();
         let cmd = upgrade_command(&channel);
 
-        let mut lines = Vec::new();
-        if let Some(ref info) = self.update_info {
+        let mut header_lines = Vec::new();
+        if self.update_rx.is_some() {
+            header_lines.push(Line::from(Span::styled(
+                "Checking GitHub Releases for updates...",
+                Style::default().fg(colors.muted),
+            )));
+        } else if let Some(ref info) = self.update_info {
             if info.update_available {
-                lines.push(Line::from(Span::styled(
+                header_lines.push(Line::from(Span::styled(
                     to_ascii(&format!(
                         "Update available: v{VERSION} → {}",
                         info.latest.as_deref().unwrap_or("")
@@ -2379,45 +5094,165 @@ impl BlipTuiApp {
                         .add_modifier(Modifier::BOLD),
                 )));
             } else if let Some(ref latest) = info.latest {
-                lines.push(Line::from(Span::styled(
+                header_lines.push(Line::from(Span::styled(
                     format!("blip v{VERSION} is up to date (latest {latest})"),
                     Style::default()
                         .fg(colors.down)
                         .add_modifier(Modifier::BOLD),
                 )));
             } else {
-                lines.push(Line::from(Span::styled(
+                header_lines.push(Line::from(Span::styled(
                     "Update check unavailable right now.",
                     Style::default().fg(colors.warn),
                 )));
             }
         } else {
-            lines.push(Line::from("Checking for updates..."));
+            header_lines.push(Line::from(Span::styled(
+                "Update checks disabled (--no-update-check).",
+                Style::default().fg(colors.muted),
+            )));
         }
 
-        lines.push(Line::from(vec![
+        header_lines.push(Line::from(vec![
             Span::styled("Channel  ", Style::default().fg(colors.muted)),
             Span::styled(channel_label(&channel), Style::default().fg(colors.white)),
         ]));
-        lines.push(Line::from(vec![
-            Span::styled("Upgrade  ", Style::default().fg(colors.muted)),
-            Span::styled(cmd, Style::default().fg(colors.accent)),
-        ]));
-        if let Some((ref msg, _)) = self.clipboard_msg {
-            lines.push(Line::from(Span::styled(
-                msg.as_str(),
-                Style::default().fg(colors.down),
-            )));
-        } else {
-            lines.push(Line::from(""));
+        if is_update_avail || !has_notes {
+            header_lines.push(Line::from(vec![
+                Span::styled("Upgrade  ", Style::default().fg(colors.muted)),
+                Span::styled(cmd, Style::default().fg(colors.accent)),
+            ]));
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "[C] Copy command  [R] Remind next launch  [Esc] Close",
-            Style::default().fg(colors.muted),
-        )));
+        header_lines.push(Line::from(vec![
+            Span::styled("Release  ", Style::default().fg(colors.muted)),
+            Span::styled(release_url, Style::default().fg(colors.accent)),
+        ]));
 
-        f.render_widget(Paragraph::new(lines).block(block), rect);
+        let header_h = header_lines.len() as u16;
+        f.render_widget(
+            Paragraph::new(header_lines),
+            Rect::new(inner.x, inner.y, inner.width, header_h.min(inner.height)),
+        );
+
+        let mut can_scroll = false;
+        // Reserve bottom 2 rows: feedback line + footer keybinds
+        let notes_y = inner.y + header_h + 1;
+        let footer_y = inner.y + inner.height.saturating_sub(1);
+        let msg_y = footer_y.saturating_sub(1);
+
+        if let Some(ref notes) = raw_notes {
+            if msg_y > notes_y + 1 {
+                let wrap_w = (inner.width as usize).saturating_sub(2).max(16);
+                let mut wrapped: Vec<(String, bool)> = Vec::new();
+                for raw_line in notes.lines() {
+                    let clean = to_ascii(raw_line.trim_end());
+                    let is_hdr = clean.starts_with('#');
+                    let display = if is_hdr {
+                        clean.trim_start_matches('#').trim().to_string()
+                    } else {
+                        clean
+                    };
+                    if display.is_empty() {
+                        if wrapped.last().is_some_and(|(s, _)| !s.is_empty()) {
+                            wrapped.push((String::new(), false));
+                        }
+                        continue;
+                    }
+                    // Simple word-wrap to fit modal width cleanly
+                    let mut cur = String::new();
+                    for word in display.split_whitespace() {
+                        if cur.is_empty() {
+                            cur.push_str(word);
+                        } else if cur.chars().count() + 1 + word.chars().count() <= wrap_w {
+                            cur.push(' ');
+                            cur.push_str(word);
+                        } else {
+                            wrapped.push((cur, is_hdr));
+                            cur = format!("  {word}");
+                        }
+                    }
+                    if !cur.is_empty() {
+                        wrapped.push((cur, is_hdr));
+                    }
+                }
+
+                let view_h = (msg_y - notes_y - 1) as usize;
+                can_scroll = wrapped.len() > view_h;
+                let max_scroll = wrapped.len().saturating_sub(view_h);
+                if self.update_scroll > max_scroll {
+                    self.update_scroll = max_scroll;
+                }
+                let scroll_tag = if can_scroll {
+                    format!(
+                        " ({}-{}/{})",
+                        self.update_scroll + 1,
+                        (self.update_scroll + view_h).min(wrapped.len()),
+                        wrapped.len()
+                    )
+                } else {
+                    String::new()
+                };
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            notes_heading,
+                            Style::default()
+                                .fg(colors.white)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(scroll_tag, Style::default().fg(colors.muted)),
+                    ])),
+                    Rect::new(inner.x, notes_y, inner.width, 1),
+                );
+                let visible_lines: Vec<Line<'static>> = wrapped
+                    .into_iter()
+                    .skip(self.update_scroll)
+                    .take(view_h)
+                    .map(|(txt, is_hdr)| {
+                        let st = if is_hdr {
+                            Style::default()
+                                .fg(colors.down)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(colors.muted)
+                        };
+                        Line::from(Span::styled(txt, st))
+                    })
+                    .collect();
+                f.render_widget(
+                    Paragraph::new(visible_lines),
+                    Rect::new(inner.x, notes_y + 1, inner.width, view_h as u16),
+                );
+            }
+        }
+
+        if let Some((ref msg, _)) = self.clipboard_msg {
+            let col = if msg.starts_with("Could not") || msg.starts_with("Clipboard unavailable") {
+                colors.warn
+            } else {
+                colors.down
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(msg.as_str(), Style::default().fg(col))),
+                Rect::new(inner.x, msg_y, inner.width, 1),
+            );
+        }
+
+        let mut footer_parts = vec!["[C] Copy", "[O] Open release"];
+        if is_update_avail {
+            footer_parts.push("[R] Remind");
+        }
+        if can_scroll {
+            footer_parts.push("↑/↓ Scroll");
+        }
+        footer_parts.push("[Esc] Close");
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                to_ascii(&footer_parts.join("  ")),
+                Style::default().fg(colors.muted),
+            )),
+            Rect::new(inner.x, footer_y, inner.width, 1),
+        );
     }
 
     fn render_servers_modal(
@@ -2458,6 +5293,11 @@ impl BlipTuiApp {
             self.server_selected_idx = filtered.len() - 1;
         }
 
+        let count_label = if self.servers_rx.is_some() {
+            format!("   ({} available · refreshing...)", filtered.len())
+        } else {
+            format!("   ({} available)", filtered.len())
+        };
         let filter_line = Line::from(vec![
             Span::styled("Filter: ", Style::default().fg(colors.muted)),
             Span::styled(
@@ -2466,17 +5306,22 @@ impl BlipTuiApp {
                     .fg(colors.white)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!("   ({} available)", filtered.len()),
-                Style::default().fg(colors.muted),
-            ),
+            Span::styled(to_ascii(&count_label), Style::default().fg(colors.muted)),
         ]);
         f.render_widget(
             Paragraph::new(filter_line),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
 
-        let list_h = inner.height.saturating_sub(3) as usize;
+        let selected_cross_up = filtered
+            .get(self.server_selected_idx)
+            .and_then(|s| s.cross_host_upload_host());
+        let reserved_bottom: u16 = if selected_cross_up.is_some() && inner.height >= 6 {
+            3
+        } else {
+            2
+        };
+        let list_h = inner.height.saturating_sub(reserved_bottom + 1) as usize;
         if self.server_selected_idx < self.server_scroll {
             self.server_scroll = self.server_selected_idx;
         } else if list_h > 0 && self.server_selected_idx >= self.server_scroll + list_h {
@@ -2563,9 +5408,23 @@ impl BlipTuiApp {
             }
         }
 
+        if let Some(ref up_host) = selected_cross_up {
+            if inner.height >= 6 {
+                f.render_widget(
+                    Paragraph::new(Span::styled(
+                        to_ascii(&format!(
+                            "Note: static HTTP node — upload uses {up_host}"
+                        )),
+                        Style::default().fg(colors.warn),
+                    )),
+                    Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+                );
+            }
+        }
+
         f.render_widget(
             Paragraph::new(Span::styled(
-                to_ascii("Type to filter  •  ↑/↓ Select  •  Enter Apply  •  Esc Close"),
+                to_ascii("Type filter • ↑/↓/PgUp/Dn • Enter Apply • Ctrl+R Refresh • Esc"),
                 Style::default().fg(colors.muted),
             )),
             Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
@@ -2618,7 +5477,7 @@ pub fn run_tui(
 
             if event::poll(Duration::from_millis(80))? {
                 if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press && app.handle_key(key.code) {
+                    if key.kind == KeyEventKind::Press && app.handle_key(key.code, key.modifiers) {
                         break;
                     }
                 }

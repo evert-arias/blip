@@ -11,3 +11,4 @@ benchmarks/latest.md
 benchmarks/report.html
 __pycache__/
 *.py[cod]
+plans/
