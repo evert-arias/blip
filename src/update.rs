@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{blip_dir, env_truthy};
-use crate::constants::VERSION;
+use crate::constants::{strip_terminal_escapes, VERSION};
 
 pub const REPO: &str = "picogeeks/blip";
 pub const RELEASES_URL: &str = "https://github.com/picogeeks/blip/releases";
@@ -74,7 +74,8 @@ pub fn current_version_changelog() -> Option<String> {
 
 fn sanitize_notes(raw: &str) -> Option<String> {
     let normalized = raw.replace("\r\n", "\n");
-    let trimmed = normalized.trim();
+    let cleaned = strip_terminal_escapes(&normalized, true);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -229,10 +230,12 @@ pub struct UpdateCache {
 
 pub fn read_update_cache(path: &Path) -> Option<UpdateCache> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let cache: UpdateCache = serde_json::from_str(&raw).ok()?;
+    let mut cache: UpdateCache = serde_json::from_str(&raw).ok()?;
+    cache.latest = strip_terminal_escapes(&cache.latest, false).trim().to_string();
     if cache.latest.is_empty() {
         return None;
     }
+    cache.notes = cache.notes.as_deref().and_then(sanitize_notes);
     Some(cache)
 }
 

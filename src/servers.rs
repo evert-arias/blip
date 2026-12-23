@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{blip_dir, CustomServerEntry};
-use crate::constants::USER_AGENT_BROWSER;
+use crate::constants::{strip_terminal_escapes, USER_AGENT_BROWSER};
 
 const LIBRESPEED_SERVERS_URL: &str = "https://librespeed.org/backend-servers/servers.php";
 const SERVERS_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
@@ -192,19 +192,25 @@ pub fn parse_librespeed_json(raw: &str) -> Vec<ServerSpec> {
             continue;
         }
         let base_trimmed = base_https.trim_end_matches('/');
-        let host = base_trimmed
-            .strip_prefix("https://")
-            .unwrap_or(base_trimmed)
-            .split('/')
-            .next()
-            .unwrap_or("librespeed")
-            .to_string();
+        let host = strip_terminal_escapes(
+            base_trimmed
+                .strip_prefix("https://")
+                .unwrap_or(base_trimmed)
+                .split('/')
+                .next()
+                .unwrap_or("librespeed"),
+            false,
+        )
+        .trim()
+        .to_string();
 
-        let name = item
-            .name
-            .unwrap_or_else(|| host.clone())
-            .trim()
-            .to_string();
+        let name = strip_terminal_escapes(
+            item.name.as_deref().unwrap_or(&host),
+            false,
+        )
+        .trim()
+        .to_string();
+        let name = if name.is_empty() { host.clone() } else { name };
         let country = item
             .country
             .as_deref()

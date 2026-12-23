@@ -10,7 +10,9 @@ use crate::bufferbloat::{
     compute_blip_score, compute_loaded_stats, compute_loaded_stats_with_timeouts,
     diagnose_bufferbloat_directional, median_sorted, GatewayReport, LoadedLatencyStats,
 };
-use crate::constants::{parse_colo_info, USER_AGENT_BROWSER, VERSION, VPN_PREFIXES};
+use crate::constants::{
+    parse_colo_info, strip_terminal_escapes, USER_AGENT_BROWSER, VERSION, VPN_PREFIXES,
+};
 use crate::servers::{ProviderKind, ServerSpec};
 
 #[derive(Debug, Clone, Copy)]
@@ -315,10 +317,12 @@ impl SpeedTestRunner {
                         .to_string();
 
                     let mut st = self.state.lock().unwrap();
-                    st.isp = isp;
-                    st.asn = asn_str;
-                    st.location = location;
-                    st.ip = ip;
+                    st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
+                    st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
+                    st.location = strip_terminal_escapes(&location, false).trim().to_string();
+                    st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
+                    let colo_code = strip_terminal_escapes(&colo_code, false).trim().to_string();
+                    let colo_disp = strip_terminal_escapes(&colo_disp, false).trim().to_string();
                     st.cf_colo_code = colo_code.clone();
                     st.cf_colo_display = colo_disp.clone();
                     if st.edge_server.starts_with("speed.cloudflare.com") {
@@ -367,10 +371,10 @@ impl SpeedTestRunner {
                         .to_string();
 
                     let mut st = self.state.lock().unwrap();
-                    st.isp = isp;
-                    st.asn = asn_str;
-                    st.location = location;
-                    st.ip = ip;
+                    st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
+                    st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
+                    st.location = strip_terminal_escapes(&location, false).trim().to_string();
+                    st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
                     st.cf_colo_code = colo_code.clone();
                     st.cf_colo_display = colo_disp.clone();
                     if st.edge_server.starts_with("speed.cloudflare.com") {

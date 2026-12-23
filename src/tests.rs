@@ -2433,5 +2433,68 @@ fn test_release_url_validation_and_safe_openers() {
     assert_eq!(resolved_url, format!("{RELEASES_URL}/tag/v0.10.0"));
 }
 
+#[test]
+fn test_strip_terminal_escapes_and_remote_sanitization() {
+    use crate::constants::strip_terminal_escapes;
+    use crate::servers::parse_librespeed_json;
+    use crate::update::read_update_cache;
+
+    // CSI colors/clear screen, OSC 52 (BEL and ST), DCS, 2-byte ESC, C1 CSI, BiDi, and NUL/CR/BS
+    assert_eq!(
+        strip_terminal_escapes("\x1b[31mEvil\x1b[0m \x1b[2JISP", false),
+        "Evil ISP"
+    );
+    assert_eq!(
+        strip_terminal_escapes("Ok\x1b]52;c;cHduZWQ=\x07Node", false),
+        "OkNode"
+    );
+    assert_eq!(
+        strip_terminal_escapes("Ok\x1b]0;Fake Title\x1b\\Node", false),
+        "OkNode"
+    );
+    assert_eq!(
+        strip_terminal_escapes("A\x1bPdcs-payload\x1b\\B\x1bcC\u{009B}31mD", false),
+        "ABCD"
+    );
+    assert_eq!(
+        strip_terminal_escapes("Hello\u{202E}dlroW\x00\x08\r\nLine2", false),
+        "HellodlroW Line2"
+    );
+    assert_eq!(
+        strip_terminal_escapes("Line1\r\n\x1b[32mLine2\x1b[0m", true),
+        "Line1\nLine2"
+    );
+    // Normal international UTF-8 and typography preserved
+    assert_eq!(
+        strip_terminal_escapes("São Paulo — München • v0.9.0 → v0.10.0", false),
+        "São Paulo — München • v0.9.0 → v0.10.0"
+    );
+
+    // LibreSpeed catalog entry with embedded OSC 52 + CSI in server name
+    let raw_catalog = r#"[{
+        "id": 42,
+        "name": "\u001b]52;c;YmFk\u0007\u001b[31mBerlin\u001b[0m, DE",
+        "server": "https://speed.example.de/",
+        "dlURL": "garbage.php",
+        "ulURL": "empty.php",
+        "pingURL": "empty.php"
+    }]"#;
+    let parsed = parse_librespeed_json(raw_catalog);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "Berlin, DE");
+    assert!(!parsed[0].name.contains('\x1b'));
+
+    // Cached update.json with ANSI/OSC escapes in release notes is sanitized on read
+    let dir = TempDir::new().unwrap();
+    let cache_path = dir.path().join("update.json");
+    std::fs::write(
+        &cache_path,
+        r####"{"checked_at":1700000000,"latest":"v0.10.0","notes":"### Added\n- \u001b]52;c;YmFk\u0007Clean feature\u001b[31m!\u001b[0m"}"####,
+    )
+    .unwrap();
+    let cache = read_update_cache(&cache_path).unwrap();
+    assert_eq!(cache.notes.as_deref(), Some("### Added\n- Clean feature!"));
+}
+
 
 
