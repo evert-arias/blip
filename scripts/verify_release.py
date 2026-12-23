@@ -853,45 +853,83 @@ class Verifier:
                     pz_res.stdout or pz_res.stderr,
                 )
 
-            # --- 4h. Atomic in-use upgrade while old binary is actively executing (Linux ETXTBSY lock test) ---
-            sleep_bin = shutil.which("sleep")
-            if sleep_bin:
-                home_inuse = root / "home-inuse"
-                (home_inuse / ".local" / "bin").mkdir(parents=True)
-                target_inuse = home_inuse / ".local" / "bin" / "blip"
-                shutil.copy2(sleep_bin, target_inuse)
-                target_inuse.chmod(0o755)
-                # Pass argv[0]="sleep" while executing target_inuse so multicall binaries
-                # (like Ubuntu's Rust uutils-coreutils or BusyBox) recognize the applet
-                # while the kernel still holds an execution lock on target_inuse's inode.
-                running_proc = subprocess.Popen(["sleep", "30"], executable=str(target_inuse))
-                try:
-                    env_inuse = dict(env4)
-                    env_inuse["HOME"] = str(home_inuse)
-                    inuse_res = subprocess.run(
-                        ["bash", str(install_sh), "--no-desktop", "--no-modify-path"],
-                        env=env_inuse,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    ver_after = subprocess.run(
-                        [str(target_inuse), "--version"],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                    )
-                    self.check(
-                        "atomic upgrade succeeds while old binary is actively running (zero ETXTBSY)",
-                        inuse_res.returncode == 0
-                        and running_proc.poll() is None
-                        and ver_after.returncode == 0
-                        and "blip" in ver_after.stdout,
-                        inuse_res.stderr or ver_after.stderr,
-                    )
-                finally:
-                    running_proc.terminate()
-                    running_proc.wait(timeout=5)
+            # --- 4h. Atomic in-use upgrade while blip itself is actively running (ETXTBSY / Mach-O lock test) ---
+            import socket
+
+            hold_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            hold_sock.bind(("127.0.0.1", 0))
+            hold_sock.listen(8)
+            hold_port = hold_sock.getsockname()[1]
+            accepted_conns: list[socket.socket] = []
+            stop_hold = threading.Event()
+
+            def _hold_accept_loop() -> None:
+                hold_sock.settimeout(0.2)
+                while not stop_hold.is_set():
+                    try:
+                        conn, _ = hold_sock.accept()
+                        accepted_conns.append(conn)
+                    except OSError:
+                        pass
+
+            hold_thread = threading.Thread(target=_hold_accept_loop, daemon=True)
+            hold_thread.start()
+
+            home_inuse = root / "home-inuse"
+            (home_inuse / ".local" / "bin").mkdir(parents=True)
+            target_inuse = home_inuse / ".local" / "bin" / "blip"
+            target_inuse.write_bytes(bin_bytes)
+            target_inuse.chmod(0o755)
+            env_inuse = dict(env4)
+            env_inuse["HOME"] = str(home_inuse)
+            env_inuse["BLIP_NO_UPDATE_CHECK"] = "1"
+            running_proc = subprocess.Popen(
+                [
+                    str(target_inuse),
+                    "--cli",
+                    "--server",
+                    f"http://127.0.0.1:{hold_port}/",
+                    "--duration",
+                    "10",
+                    "--no-save",
+                    "--json",
+                ],
+                env=env_inuse,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                inuse_res = subprocess.run(
+                    ["bash", str(install_sh), "--no-desktop", "--no-modify-path"],
+                    env=env_inuse,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                ver_after = subprocess.run(
+                    [str(target_inuse), "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.check(
+                    "atomic upgrade succeeds while blip binary is actively running (zero ETXTBSY)",
+                    inuse_res.returncode == 0
+                    and running_proc.poll() is None
+                    and ver_after.returncode == 0
+                    and "blip" in ver_after.stdout,
+                    inuse_res.stderr or ver_after.stderr,
+                )
+            finally:
+                stop_hold.set()
+                running_proc.kill()
+                running_proc.wait(timeout=5)
+                for c in accepted_conns:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+                hold_sock.close()
 
             # --- 4i. wget fallbacks (GNU wget with >128KB --help under pipefail, and BusyBox wget exiting 1 on --help) ---
             for mode in ("gnu", "busybox"):
