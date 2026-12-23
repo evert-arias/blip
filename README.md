@@ -412,7 +412,6 @@ blip --no-update-check
 | uv tool | `uv tool upgrade blip-speedtest` |
 | npm | `npm install -g @picogeeks/blip-speedtest@latest` |
 | Homebrew | `brew upgrade blip-speedtest` |
-| Scoop (Windows) | `scoop update blip` |
 | AUR (planned) | `yay -Syu blip-speedtest-bin` |
 
 Set `BLIP_NO_UPDATE_CHECK=1` to disable the check permanently. During
