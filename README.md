@@ -160,7 +160,7 @@ irm https://github.com/picogeeks/blip/releases/latest/download/install.ps1 | iex
 To pin a specific release (e.g., an RC):
 
 ```powershell
-$env:BLIP_VERSION = "v0.9.0-rc.1"
+$env:BLIP_VERSION = "v0.10.0"
 irm "https://github.com/picogeeks/blip/releases/download/$env:BLIP_VERSION/install.ps1" | iex
 ```
 
@@ -220,7 +220,9 @@ Or install with `pip`:
 python3 -m pip install --user blip-speedtest
 ```
 
-#### AUR *(planned)*
+#### AUR *(planned — unofficial community package available)*
+
+Official `blip-speedtest-bin` packaging is planned. A community-maintained package (`blip-bin`) is also available on the AUR.
 
 ```bash
 yay -S blip-speedtest-bin
@@ -469,7 +471,7 @@ metadata, and exits non-zero if a check fails.
 | `W` | Cycle text weight (`Crisp` / `Soft` / `Light`) |
 | `G` | Open Server / Country picker modal |
 | `P` | Toggle Privacy Mode |
-| `D` | Delete the selected run from SQLite history |
+| `D` | Delete the selected run from SQLite history (opens confirmation modal) |
 | `?` | Open tabbed Help & Guide modal (`Keys`, `Metrics`, `Tips & CLI`) |
 | `Q` | Quit `blip` |
 

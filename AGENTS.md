@@ -173,7 +173,7 @@ All box borders use `BorderType::Rounded` (`╭─╮│╰─╯`) in Unicode m
   - `N`: Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`, persisted in `preferences`)
   - `W`: Cycle text weight (`Crisp` / `Soft` / `Light`, persisted in `preferences`)
   - `P`: Toggle Privacy Mode
-  - `D`: Delete selected run from SQLite
+  - `D`: Delete selected run from SQLite (opens confirmation modal; `Y`/`Enter` confirm, `N`/`Esc` cancel)
   - `?`: Open tabbed Help & Guide modal (`Keys`, `Metrics`, `Tips & CLI`)
   - `Q`: Quit application
 

@@ -4738,7 +4738,7 @@ impl BlipTuiApp {
                     pair("S", "Cycle duration (4/8/12s)", "o / O", "Sort / reverse column"),
                     pair("G", "Choose test server", "f / / / ^F", "Filter history"),
                     pair("T", "Trends (Speed / Latency)", "E", "Export preview modal"),
-                    pair("C", "Cycle color theme", "D", "Delete selected run"),
+                    pair("C", "Cycle color theme", "D", "Delete run (confirm)"),
                     pair("N", "Glyphs (Uni/Nerd/ASCII)", "?", "Open / close this help"),
                     pair("W", "Weight (Crisp/Soft/Light)", "Q", "Quit blip"),
                     pair("P", "Toggle Privacy Mode", "", ""),

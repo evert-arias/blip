@@ -24,6 +24,9 @@ All notable changes to `blip` — including pre-releases — are documented in t
   - Owner-only local state permissions (`0700` on `~/.blip/`, `0600` on `history.db`, `update.json`, and `servers.json` on Unix), unique `create_new` atomic temp files, and a `5s` SQLite busy timeout for safer concurrent CLI/TUI runs.
   - Validated public LibreSpeed catalog endpoints, ping/gateway targets, and release URLs; bounded HTTP response reads; direct OS link and folder launchers; sanitized external metadata and release notes; spreadsheet-safe CSV formatting; and complete `--privacy` redaction of gateway IP and database paths in JSON output.
   - Escaped Linux `.desktop` launcher entries and least-privilege CI/release workflow permissions.
+- **TUI Polish:**
+  - Added a Privacy Mode-aware delete confirmation modal on `[D]` (`Y`/`Enter` confirm, `N`/`Esc` cancel) to prevent accidental history removal.
+  - Added a subtle fixed-width sweeping status ellipsis (`480 ms`/step), startup network profile detection indicator, and `warn` amber status coloring while cancelling tests.
 
 ## [v0.9.0] - 2026-12-22
 
