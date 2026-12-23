@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{blip_dir, env_truthy};
-use crate::constants::{strip_terminal_escapes, VERSION};
+use crate::constants::{read_bounded_string, strip_terminal_escapes, VERSION};
 
 pub const REPO: &str = "picogeeks/blip";
 pub const RELEASES_URL: &str = "https://github.com/picogeeks/blip/releases";
@@ -24,6 +24,9 @@ pub const SHOW_RELEASE_NOTES: bool = true;
 pub const EMBEDDED_CHANGELOG: &str = include_str!("../CHANGELOG.md");
 
 const MAX_RELEASE_NOTES_BYTES: usize = 16 * 1024;
+const MAX_RELEASE_ASSET_BYTES: usize = 256 * 1024;
+const MAX_CHANGELOG_BYTES: usize = 512 * 1024;
+const MAX_API_JSON_BYTES: usize = 256 * 1024;
 
 pub fn default_update_cache_path() -> PathBuf {
     blip_dir().join("update.json")
@@ -297,7 +300,9 @@ pub fn fetch_release_notes_from(
     let asset_url = format!("{releases_base}/download/{tag}/RELEASE_NOTES.md");
     if let Ok(resp) = agent.get(&asset_url).call() {
         if resp.status() == 200 {
-            if let Ok(body) = resp.into_string() {
+            if let Some(body) =
+                read_bounded_string(resp.into_reader(), MAX_RELEASE_ASSET_BYTES)
+            {
                 if let Some(clean) = sanitize_notes(&body) {
                     return Some(clean);
                 }
@@ -308,7 +313,7 @@ pub fn fetch_release_notes_from(
     let raw_cl_url = format!("{raw_repo_base}/{tag}/CHANGELOG.md");
     if let Ok(resp) = agent.get(&raw_cl_url).call() {
         if resp.status() == 200 {
-            if let Ok(body) = resp.into_string() {
+            if let Some(body) = read_bounded_string(resp.into_reader(), MAX_CHANGELOG_BYTES) {
                 if let Some(sec) = extract_changelog_section(&body, tag) {
                     if let Some(clean) = sanitize_notes(&sec) {
                         return Some(clean);
@@ -325,10 +330,12 @@ pub fn fetch_release_notes_from(
         .call()
     {
         if resp.status() == 200 {
-            if let Ok(data) = resp.into_json::<Value>() {
-                if let Some(body) = data.get("body").and_then(|v| v.as_str()) {
-                    if let Some(clean) = sanitize_notes(body) {
-                        return Some(clean);
+            if let Some(raw) = read_bounded_string(resp.into_reader(), MAX_API_JSON_BYTES) {
+                if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(body) = data.get("body").and_then(|v| v.as_str()) {
+                        if let Some(clean) = sanitize_notes(body) {
+                            return Some(clean);
+                        }
                     }
                 }
             }
@@ -404,27 +411,29 @@ pub fn fetch_latest_release_from(
         .call()
     {
         if resp.status() == 200 {
-            if let Ok(data) = resp.into_json::<Value>() {
-                if let Some(tag) = data.get("tag_name").and_then(|v| v.as_str()) {
-                    if parse_version(tag).is_some() {
-                        let fallback_url = format!("{releases_base}/tag/{tag}");
-                        let expected_prefix = format!("{releases_base}/");
-                        let official_prefix = format!("{RELEASES_URL}/");
-                        let url = data
-                            .get("html_url")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|u| {
-                                (u.starts_with(&official_prefix) && is_safe_https_url(u))
-                                    || (u.starts_with(&expected_prefix) && is_safe_url_chars(u))
-                            })
-                            .map(str::to_string)
-                            .unwrap_or(fallback_url);
-                        let notes = data
-                            .get("body")
-                            .and_then(|v| v.as_str())
-                            .and_then(sanitize_notes);
-                        return Some((tag.to_string(), url, notes));
+            if let Some(raw) = read_bounded_string(resp.into_reader(), MAX_API_JSON_BYTES) {
+                if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(tag) = data.get("tag_name").and_then(|v| v.as_str()) {
+                        if parse_version(tag).is_some() {
+                            let fallback_url = format!("{releases_base}/tag/{tag}");
+                            let expected_prefix = format!("{releases_base}/");
+                            let official_prefix = format!("{RELEASES_URL}/");
+                            let url = data
+                                .get("html_url")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|u| {
+                                    (u.starts_with(&official_prefix) && is_safe_https_url(u))
+                                        || (u.starts_with(&expected_prefix) && is_safe_url_chars(u))
+                                })
+                                .map(str::to_string)
+                                .unwrap_or(fallback_url);
+                            let notes = data
+                                .get("body")
+                                .and_then(|v| v.as_str())
+                                .and_then(sanitize_notes);
+                            return Some((tag.to_string(), url, notes));
+                        }
                     }
                 }
             }

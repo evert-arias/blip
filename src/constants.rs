@@ -671,3 +671,17 @@ pub fn strip_terminal_escapes(input: &str, allow_newlines: bool) -> String {
     }
     out
 }
+
+/// Read at most `max_bytes` UTF-8 bytes from `reader`, returning `None` if the stream
+/// exceeds `max_bytes`, fails I/O, or is not valid UTF-8.
+pub fn read_bounded_string<R: std::io::Read>(reader: R, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    reader.take(limit).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+

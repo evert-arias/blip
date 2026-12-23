@@ -2561,5 +2561,173 @@ fn test_csv_formula_neutralization() {
     assert!(csv.contains("7,2026-12-23 12:00,12.3,1.5,0.0,icmp,100.50,50.25,"));
 }
 
+#[test]
+fn test_bounded_http_response_reads() {
+    use crate::constants::read_bounded_string;
+    use crate::servers::fetch_librespeed_servers_from;
+    use crate::update::{fetch_latest_release_from, fetch_release_notes_from};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Direct helper checks: exact boundary, overflow by 1 byte, and invalid UTF-8
+    assert_eq!(
+        read_bounded_string("hello".as_bytes(), 5).as_deref(),
+        Some("hello")
+    );
+    assert_eq!(read_bounded_string("hello!".as_bytes(), 5), None);
+    assert_eq!(read_bounded_string([0xff, 0xfe].as_slice(), 8), None);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = [0u8; 2048];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (status, ctype, body): (&str, &str, Vec<u8>) = match path {
+                        "/releases/latest" => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                        "/api/releases/latest" => {
+                            let pad = "a".repeat(260 * 1024);
+                            let json = format!(r#"{{"tag_name":"v9.9.9","body":"{pad}"}}"#);
+                            ("200 OK", "application/json", json.into_bytes())
+                        }
+                        "/releases/download/v1.0.0/RELEASE_NOTES.md" => {
+                            ("200 OK", "text/plain", vec![b'x'; 260 * 1024])
+                        }
+                        "/raw/v1.0.0/CHANGELOG.md" => {
+                            let mut bytes = b"## [v1.0.0]\n- note\n".to_vec();
+                            bytes.resize(520 * 1024, b'y');
+                            ("200 OK", "text/plain", bytes)
+                        }
+                        "/api/releases/tags/v1.0.0" => {
+                            let pad = "z".repeat(260 * 1024);
+                            let json = format!(r#"{{"body":"{pad}"}}"#);
+                            ("200 OK", "application/json", json.into_bytes())
+                        }
+                        "/servers-small.json" => (
+                            "200 OK",
+                            "application/json",
+                            br#"[{"id":1,"name":"Paris, FR","server":"https://speed.example.fr/"}]"#
+                                .to_vec(),
+                        ),
+                        "/servers-huge.json" => (
+                            "200 OK",
+                            "application/json",
+                            vec![b' '; 2 * 1024 * 1024 + 64],
+                        ),
+                        _ => ("404 Not Found", "text/plain", Vec::new()),
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let base = format!("http://{addr}");
+    assert!(
+        fetch_latest_release_from(&format!("{base}/releases"), &format!("{base}/api"), 3).is_none()
+    );
+    assert!(fetch_release_notes_from(
+        &format!("{base}/releases"),
+        &format!("{base}/raw"),
+        &format!("{base}/api"),
+        "v1.0.0",
+        3,
+    )
+    .is_none());
+
+    let small = fetch_librespeed_servers_from(&format!("{base}/servers-small.json")).unwrap();
+    assert!(small.contains("speed.example.fr"));
+    assert!(fetch_librespeed_servers_from(&format!("{base}/servers-huge.json")).is_none());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}
+
+#[test]
+fn test_librespeed_catalog_url_validation_and_url_host() {
+    use crate::servers::{parse_librespeed_json, resolve_server, url_host};
+
+    let catalog_json = r#"[
+        {"id": 1, "name": "Valid Relative", "server": "//speed.example.be/backend/", "dlURL": "garbage.php", "ulURL": "empty.php", "pingURL": "empty.php"},
+        {"id": 2, "name": "Valid Port+Query", "server": "https://speed.example.org:8443/", "dlURL": "/backend/garbage.php?cors=true", "ulURL": "empty.php", "pingURL": "empty.php"},
+        {"id": 3, "name": "Valid Public IPv4", "server": "https://1.1.1.1/"},
+        {"id": 4, "name": "Valid Public IPv6", "server": "https://[2606:4700:4700::1111]/"},
+        {"id": 10, "name": "Plain HTTP", "server": "http://speed.example.com/"},
+        {"id": 11, "name": "FTP", "server": "ftp://speed.example.com/"},
+        {"id": 12, "name": "Loopback v4", "server": "https://127.0.0.1/"},
+        {"id": 13, "name": "Cloud Metadata", "server": "https://169.254.169.254/"},
+        {"id": 14, "name": "RFC1918 10", "server": "https://10.0.0.1/"},
+        {"id": 15, "name": "RFC1918 192", "server": "https://192.168.1.1/"},
+        {"id": 16, "name": "CGNAT", "server": "https://100.64.0.1/"},
+        {"id": 17, "name": "Unspecified", "server": "https://0.0.0.0/"},
+        {"id": 18, "name": "Loopback v6", "server": "https://[::1]/"},
+        {"id": 19, "name": "Link-local v6", "server": "https://[fe80::1]/"},
+        {"id": 20, "name": "ULA v6", "server": "https://[fc00::1]/"},
+        {"id": 21, "name": "v4-mapped loopback", "server": "https://[::ffff:127.0.0.1]/"},
+        {"id": 22, "name": "localhost", "server": "https://localhost/"},
+        {"id": 23, "name": "sub localhost", "server": "https://api.localhost/"},
+        {"id": 24, "name": "mDNS local", "server": "https://printer.local/"},
+        {"id": 25, "name": "GCP internal", "server": "https://metadata.google.internal/"},
+        {"id": 26, "name": "Single label", "server": "https://intranet/"},
+        {"id": 27, "name": "Octal loopback", "server": "https://0177.0.0.1/"},
+        {"id": 28, "name": "Hex loopback", "server": "https://0x7f.0.0.1/"},
+        {"id": 29, "name": "Userinfo @", "server": "https://user:pass@speed.example.com/"},
+        {"id": 30, "name": "Base traversal", "server": "https://speed.example.com/a/../b"},
+        {"id": 31, "name": "Base query", "server": "https://speed.example.com/?x=1"},
+        {"id": 32, "name": "Poisoned dlURL //", "server": "https://speed.example.com/", "dlURL": "//evil.example/g.php"},
+        {"id": 33, "name": "Poisoned dlURL scheme", "server": "https://speed.example.com/", "dlURL": "https://evil.example/g.php"},
+        {"id": 34, "name": "Poisoned dlURL traversal", "server": "https://speed.example.com/", "dlURL": "../../etc/passwd"},
+        {"id": 35, "name": "Poisoned ulURL @", "server": "https://speed.example.com/", "ulURL": "@evil.example/empty.php"},
+        {"id": 36, "name": "Poisoned pingURL CRLF", "server": "https://speed.example.com/", "pingURL": "empty.php\r\nX-Inject: 1"}
+    ]"#;
+
+    let parsed = parse_librespeed_json(catalog_json);
+    let ids: Vec<&str> = parsed.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["ls-1", "ls-2", "ls-3", "ls-4"]);
+    assert_eq!(
+        parsed[1].down_url,
+        "https://speed.example.org:8443/backend/garbage.php?cors=true"
+    );
+
+    // Explicit user-supplied local --server URL still works for self-hosted / mock testing
+    let local = resolve_server(Some("http://127.0.0.1:8080/"), None, &parsed).unwrap();
+    assert_eq!(local.host, "127.0.0.1:8080");
+    assert_eq!(local.down_url, "http://127.0.0.1:8080/garbage.php");
+
+    // url_host strips userinfo@ and query/fragment
+    assert_eq!(
+        url_host("https://user:pass@speed.example.com:8443/path?a=1#frag"),
+        "speed.example.com:8443"
+    );
+    assert_eq!(url_host("https://speed.example.com?a=1"), "speed.example.com");
+}
+
 
 

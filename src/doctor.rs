@@ -1,4 +1,4 @@
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -111,7 +111,7 @@ fn check_endpoint() -> (&'static str, String) {
         Ok(resp) => {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let status = resp.status();
-            let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
+            let _ = std::io::copy(&mut resp.into_reader().take(4096), &mut std::io::sink());
             (
                 "ok",
                 format!("speed.cloudflare.com HTTP {status} ({ms:.0} ms)"),

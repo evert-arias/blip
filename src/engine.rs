@@ -11,9 +11,13 @@ use crate::bufferbloat::{
     diagnose_bufferbloat_directional, median_sorted, GatewayReport, LoadedLatencyStats,
 };
 use crate::constants::{
-    parse_colo_info, strip_terminal_escapes, USER_AGENT_BROWSER, VERSION, VPN_PREFIXES,
+    parse_colo_info, read_bounded_string, strip_terminal_escapes, USER_AGENT_BROWSER, VERSION,
+    VPN_PREFIXES,
 };
 use crate::servers::{ProviderKind, ServerSpec};
+
+const MAX_META_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_UPLOAD_RESP_DRAIN_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TestOptions {
@@ -278,111 +282,120 @@ impl SpeedTestRunner {
             Self::apply_browser_headers(agent.get("https://speed.cloudflare.com/meta")).call()
         {
             if resp.status() == 200 {
-                if let Ok(data) = resp.into_json::<serde_json::Value>() {
-                    let asn_str = data
-                        .get("asn")
-                        .and_then(|v| {
-                            v.as_u64()
-                                .map(|n| format!("AS{n}"))
-                                .or_else(|| v.as_str().map(|s| format!("AS{s}")))
-                        })
-                        .unwrap_or_default();
-                    let isp = data
-                        .get("asOrganization")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            if asn_str.is_empty() {
-                                "Unknown ISP".to_string()
-                            } else {
-                                asn_str.clone()
-                            }
-                        });
-                    let loc_parts: Vec<&str> = ["city", "region", "country"]
-                        .iter()
-                        .filter_map(|k| data.get(*k).and_then(|v| v.as_str()))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let location = if loc_parts.is_empty() {
-                        "Unknown Location".to_string()
-                    } else {
-                        loc_parts.join(", ")
-                    };
-                    let (colo_code, colo_disp) = parse_colo_info(data.get("colo"));
-                    let ip = data
-                        .get("clientIp")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Unknown")
-                        .to_string();
+                if let Some(raw) =
+                    read_bounded_string(resp.into_reader(), MAX_META_RESPONSE_BYTES)
+                {
+                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        let asn_str = data
+                            .get("asn")
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .map(|n| format!("AS{n}"))
+                                    .or_else(|| v.as_str().map(|s| format!("AS{s}")))
+                            })
+                            .unwrap_or_default();
+                        let isp = data
+                            .get("asOrganization")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                if asn_str.is_empty() {
+                                    "Unknown ISP".to_string()
+                                } else {
+                                    asn_str.clone()
+                                }
+                            });
+                        let loc_parts: Vec<&str> = ["city", "region", "country"]
+                            .iter()
+                            .filter_map(|k| data.get(*k).and_then(|v| v.as_str()))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let location = if loc_parts.is_empty() {
+                            "Unknown Location".to_string()
+                        } else {
+                            loc_parts.join(", ")
+                        };
+                        let (colo_code, colo_disp) = parse_colo_info(data.get("colo"));
+                        let ip = data
+                            .get("clientIp")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown")
+                            .to_string();
 
-                    let mut st = self.state.lock().unwrap();
-                    st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
-                    st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
-                    st.location = strip_terminal_escapes(&location, false).trim().to_string();
-                    st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
-                    let colo_code = strip_terminal_escapes(&colo_code, false).trim().to_string();
-                    let colo_disp = strip_terminal_escapes(&colo_disp, false).trim().to_string();
-                    st.cf_colo_code = colo_code.clone();
-                    st.cf_colo_display = colo_disp.clone();
-                    if st.edge_server.starts_with("speed.cloudflare.com") {
-                        st.colo_code = colo_code;
-                        st.colo_display = colo_disp;
-                        st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
-                        st.tls_version = "TLS 1.3".to_string();
+                        let mut st = self.state.lock().unwrap();
+                        st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
+                        st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
+                        st.location = strip_terminal_escapes(&location, false).trim().to_string();
+                        st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
+                        let colo_code = strip_terminal_escapes(&colo_code, false).trim().to_string();
+                        let colo_disp = strip_terminal_escapes(&colo_disp, false).trim().to_string();
+                        st.cf_colo_code = colo_code.clone();
+                        st.cf_colo_display = colo_disp.clone();
+                        if st.edge_server.starts_with("speed.cloudflare.com") {
+                            st.colo_code = colo_code;
+                            st.colo_display = colo_disp;
+                            st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
+                            st.tls_version = "TLS 1.3".to_string();
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
 
         if let Ok(resp) = agent.get("https://ipinfo.io/json").call() {
             if resp.status() == 200 {
-                if let Ok(data) = resp.into_json::<serde_json::Value>() {
-                    let org = data
-                        .get("org")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Unknown ISP");
-                    let (asn_str, isp) = if org.starts_with("AS") && org.contains(' ') {
-                        let mut parts = org.splitn(2, ' ');
-                        (
-                            parts.next().unwrap_or("").to_string(),
-                            parts.next().unwrap_or(org).to_string(),
-                        )
-                    } else {
-                        (String::new(), org.to_string())
-                    };
-                    let loc_parts: Vec<&str> = ["city", "region", "country"]
-                        .iter()
-                        .filter_map(|k| data.get(*k).and_then(|v| v.as_str()))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let location = if loc_parts.is_empty() {
-                        "Unknown".to_string()
-                    } else {
-                        loc_parts.join(", ")
-                    };
-                    let (colo_code, colo_disp) =
-                        parse_colo_info(Some(&serde_json::Value::String("Fallback".to_string())));
-                    let ip = data
-                        .get("ip")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Unknown")
-                        .to_string();
+                if let Some(raw) =
+                    read_bounded_string(resp.into_reader(), MAX_META_RESPONSE_BYTES)
+                {
+                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        let org = data
+                            .get("org")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown ISP");
+                        let (asn_str, isp) = if org.starts_with("AS") && org.contains(' ') {
+                            let mut parts = org.splitn(2, ' ');
+                            (
+                                parts.next().unwrap_or("").to_string(),
+                                parts.next().unwrap_or(org).to_string(),
+                            )
+                        } else {
+                            (String::new(), org.to_string())
+                        };
+                        let loc_parts: Vec<&str> = ["city", "region", "country"]
+                            .iter()
+                            .filter_map(|k| data.get(*k).and_then(|v| v.as_str()))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let location = if loc_parts.is_empty() {
+                            "Unknown".to_string()
+                        } else {
+                            loc_parts.join(", ")
+                        };
+                        let (colo_code, colo_disp) = parse_colo_info(Some(
+                            &serde_json::Value::String("Fallback".to_string()),
+                        ));
+                        let ip = data
+                            .get("ip")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown")
+                            .to_string();
 
-                    let mut st = self.state.lock().unwrap();
-                    st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
-                    st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
-                    st.location = strip_terminal_escapes(&location, false).trim().to_string();
-                    st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
-                    st.cf_colo_code = colo_code.clone();
-                    st.cf_colo_display = colo_disp.clone();
-                    if st.edge_server.starts_with("speed.cloudflare.com") {
-                        st.colo_code = colo_code;
-                        st.colo_display = colo_disp;
-                        st.tls_version = "TLS 1.3".to_string();
+                        let mut st = self.state.lock().unwrap();
+                        st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
+                        st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
+                        st.location = strip_terminal_escapes(&location, false).trim().to_string();
+                        st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
+                        st.cf_colo_code = colo_code.clone();
+                        st.cf_colo_display = colo_disp.clone();
+                        if st.edge_server.starts_with("speed.cloudflare.com") {
+                            st.colo_code = colo_code;
+                            st.colo_display = colo_disp;
+                            st.tls_version = "TLS 1.3".to_string();
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
@@ -1101,7 +1114,10 @@ impl SpeedTestRunner {
                             if srv.is_cloudflare() {
                                 runner.update_cf_ray_colo(resp.header("cf-ray"));
                             }
-                            let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
+                            let _ = std::io::copy(
+                                &mut resp.into_reader().take(MAX_UPLOAD_RESP_DRAIN_BYTES),
+                                &mut std::io::sink(),
+                            );
                             acked.fetch_add(this_chunk, Ordering::Relaxed);
                         }
                         Err(e) => {

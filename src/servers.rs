@@ -1,14 +1,17 @@
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{blip_dir, CustomServerEntry};
-use crate::constants::{strip_terminal_escapes, USER_AGENT_BROWSER};
+use crate::constants::{read_bounded_string, strip_terminal_escapes, USER_AGENT_BROWSER};
 
 const LIBRESPEED_SERVERS_URL: &str = "https://librespeed.org/backend-servers/servers.php";
 const SERVERS_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
+const MAX_LIBRESPEED_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -171,6 +174,218 @@ pub fn builtin_servers() -> Vec<ServerSpec> {
     out
 }
 
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    let is_reserved = octets[0] == 0 || octets[0] >= 240;
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_benchmark
+        || is_reserved)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    let segs = ip.segments();
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+    let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_v4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0];
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_link_local
+        || is_site_local
+        || is_unique_local
+        || is_doc
+        || is_v4_compat)
+}
+
+fn validate_public_librespeed_base(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("//") {
+        r
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        trimmed
+    };
+
+    let (authority, path_raw) = match rest.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (rest, None),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+
+    let (host_part, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr_str, tail) = after_open.split_once(']')?;
+        let ip = Ipv6Addr::from_str(addr_str).ok()?;
+        if !is_public_ipv6(ip) {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?)
+        };
+        (format!("[{addr_str}]"), port)
+    } else {
+        let (host_only, port) = match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return None;
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        };
+        let host_clean = host_only.trim_end_matches('.');
+        if host_clean.is_empty() || host_clean.len() > 253 {
+            return None;
+        }
+        let host_lower = host_clean.to_ascii_lowercase();
+        if let Ok(ip) = Ipv4Addr::from_str(&host_lower) {
+            if !is_public_ipv4(ip) {
+                return None;
+            }
+        } else {
+            if host_lower == "localhost"
+                || host_lower.ends_with(".localhost")
+                || host_lower.ends_with(".local")
+                || host_lower.ends_with(".internal")
+            {
+                return None;
+            }
+            let labels: Vec<&str> = host_lower.split('.').collect();
+            if labels.len() < 2 {
+                return None;
+            }
+            for label in &labels {
+                if label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    return None;
+                }
+            }
+            let tld = *labels.last().unwrap_or(&"");
+            let valid_tld = (tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+                || (tld.starts_with("xn--") && tld.len() > 4);
+            if !valid_tld {
+                return None;
+            }
+        }
+        (host_only.to_string(), port)
+    };
+
+    let authority_norm = if let Some(p) = port_opt {
+        if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let port_num: u16 = p.parse().ok()?;
+        if port_num == 0 {
+            return None;
+        }
+        format!("{host_part}:{port_num}")
+    } else {
+        host_part
+    };
+
+    let path_norm = if let Some(p) = path_raw {
+        let p_trimmed = p.trim_end_matches('/');
+        if p_trimmed.is_empty() {
+            String::new()
+        } else {
+            for seg in p_trimmed.split('/') {
+                if seg.is_empty()
+                    || seg == "."
+                    || seg == ".."
+                    || !seg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+                {
+                    return None;
+                }
+            }
+            format!("/{p_trimmed}")
+        }
+    } else {
+        String::new()
+    };
+
+    let base_url = format!("https://{authority_norm}{path_norm}");
+    Some((base_url, authority_norm))
+}
+
+fn validate_librespeed_rel_path(raw: Option<&str>, default: &str) -> Option<String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(default.to_string());
+    };
+    if s.len() > 256
+        || s.starts_with("//")
+        || s.contains("://")
+        || s.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '@' | '#'))
+    {
+        return None;
+    }
+    let (path_raw, query_opt) = match s.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (s, None),
+    };
+    let path = path_raw.strip_prefix('/').unwrap_or(path_raw);
+    if path.is_empty() {
+        return None;
+    }
+    for seg in path.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+        {
+            return None;
+        }
+    }
+    if let Some(q) = query_opt {
+        if !q.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '=' | '&' | '+' | '%')
+        }) {
+            return None;
+        }
+        Some(format!("{path}?{q}"))
+    } else {
+        Some(path.to_string())
+    }
+}
+
 pub fn parse_librespeed_json(raw: &str) -> Vec<ServerSpec> {
     let Ok(items) = serde_json::from_str::<Vec<LibreSpeedRaw>>(raw) else {
         return Vec::new();
@@ -180,36 +395,24 @@ pub fn parse_librespeed_json(raw: &str) -> Vec<ServerSpec> {
         let Some(base_raw) = item.server else {
             continue;
         };
-        let base = base_raw.trim();
-        let base_https = if base.starts_with("//") {
-            format!("https:{base}")
-        } else if base.starts_with("http://") || base.starts_with("https://") {
-            base.to_string()
-        } else {
-            format!("https://{base}")
-        };
-        if !base_https.starts_with("https://") {
+        let Some((base_trimmed, host)) = validate_public_librespeed_base(&base_raw) else {
             continue;
-        }
-        let base_trimmed = base_https.trim_end_matches('/');
-        let host = strip_terminal_escapes(
-            base_trimmed
-                .strip_prefix("https://")
-                .unwrap_or(base_trimmed)
-                .split('/')
-                .next()
-                .unwrap_or("librespeed"),
-            false,
-        )
-        .trim()
-        .to_string();
+        };
+        let Some(dl_rel) = validate_librespeed_rel_path(item.dl_url.as_deref(), "garbage.php")
+        else {
+            continue;
+        };
+        let Some(ul_rel) = validate_librespeed_rel_path(item.ul_url.as_deref(), "empty.php") else {
+            continue;
+        };
+        let Some(ping_rel) = validate_librespeed_rel_path(item.ping_url.as_deref(), "empty.php")
+        else {
+            continue;
+        };
 
-        let name = strip_terminal_escapes(
-            item.name.as_deref().unwrap_or(&host),
-            false,
-        )
-        .trim()
-        .to_string();
+        let name = strip_terminal_escapes(item.name.as_deref().unwrap_or(&host), false)
+            .trim()
+            .to_string();
         let name = if name.is_empty() { host.clone() } else { name };
         let country = item
             .country
@@ -225,21 +428,6 @@ pub fn parse_librespeed_json(raw: &str) -> Vec<ServerSpec> {
             }
             _ => format!("ls-{}", idx + 1),
         };
-        let dl_rel = item
-            .dl_url
-            .unwrap_or_else(|| "garbage.php".to_string())
-            .trim_start_matches('/')
-            .to_string();
-        let ul_rel = item
-            .ul_url
-            .unwrap_or_else(|| "empty.php".to_string())
-            .trim_start_matches('/')
-            .to_string();
-        let ping_rel = item
-            .ping_url
-            .unwrap_or_else(|| "empty.php".to_string())
-            .trim_start_matches('/')
-            .to_string();
 
         out.push(ServerSpec {
             id: raw_id,
@@ -423,14 +611,20 @@ fn infer_country_from_name(name: &str) -> Option<String> {
     None
 }
 
-fn url_host(url: &str) -> String {
-    url.strip_prefix("https://")
+pub(crate) fn url_host(url: &str) -> String {
+    let authority = url
+        .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url)
-        .split('/')
+        .split(['/', '?', '#'])
         .next()
-        .unwrap_or("custom")
-        .to_string()
+        .unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() {
+        "custom".to_string()
+    } else {
+        host.to_string()
+    }
 }
 
 fn is_static_file_url(url: &str) -> bool {
@@ -607,15 +801,22 @@ fn load_server_catalog_inner(
 }
 
 fn fetch_librespeed_servers() -> Option<String> {
+    fetch_librespeed_servers_from(LIBRESPEED_SERVERS_URL)
+}
+
+pub(crate) fn fetch_librespeed_servers_from(url: &str) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(6))
         .build();
     let resp = agent
-        .get(LIBRESPEED_SERVERS_URL)
+        .get(url)
         .set("User-Agent", USER_AGENT_BROWSER)
         .call()
         .ok()?;
-    resp.into_string().ok()
+    if resp.status() != 200 {
+        return None;
+    }
+    read_bounded_string(resp.into_reader(), MAX_LIBRESPEED_CATALOG_BYTES)
 }
 
 pub fn filter_servers<'a>(catalog: &'a [ServerSpec], query: &str) -> Vec<&'a ServerSpec> {
