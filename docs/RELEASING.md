@@ -16,15 +16,17 @@
 
 ## Pre-Release (`RC` → `Stable`)
 
-1. **Bump the version once** in all three manifests (e.g., `0.7.5` → `0.7.6`):
+1. **Bump the version once** in all three manifests and add the `## [vX.Y.Z]` section in `CHANGELOG.md`:
    - `Cargo.toml` (`version = "X.Y.Z"`)
    - `pyproject.toml` (`version = "X.Y.Z"`)
    - `npm/blip/package.json` (`"version": "X.Y.Z"`, plus `optionalDependencies` or let CI stage them)
+   - `CHANGELOG.md` (`## [vX.Y.Z]` — embedded into `--changelog` and extracted as `RELEASE_NOTES.md` by CI)
 2. **Verify locally:**
    ```bash
    cargo test
    cargo clippy --all-targets -- -D warnings
    cargo build --release
+   python3 scripts/verify_release.py --live
    ./target/release/blip --doctor --offline --no-color
    ./target/release/blip --json --no-save
    bash -n install.sh && ./install.sh --dry-run
@@ -55,7 +57,7 @@
    - Verifies the tag matches `Cargo.toml`, `pyproject.toml`, and `npm/blip/package.json`.
    - Exports `BLIP_BUILD_VERSION` (tag without leading `v`) so `blip --version`, the TUI header, `--doctor`, `--json`, and the update checker all match the exact git tag.
    - Builds `blip-macos-arm64`, `blip-macos-x86_64`, `blip-linux-x86_64`, `blip-linux-aarch64`, and `blip-windows-x86_64.exe`.
-   - Generates `SHA256SUMS` and `blip-speedtest.rb` (Homebrew formula), attaches `install.sh` and `install.ps1`, and publishes the GitHub Release (marking `-rc` / `-alpha` / `-beta` tags as prereleases).
+   - Extracts the matching section from `CHANGELOG.md` into `RELEASE_NOTES.md`, generates `SHA256SUMS` and `blip-speedtest.rb` (Homebrew formula), attaches `install.sh`, `install.ps1`, and `RELEASE_NOTES.md`, and publishes the GitHub Release (marking `-rc` / `-alpha` / `-beta` tags as prereleases).
    - On stable tags (no `-` suffix):
      - **PyPI (`publish-pypi`):** Builds `maturin` binary wheels for all four targets plus an `sdist`, and publishes `blip-speedtest` via Trusted Publishing (`pypi` GitHub environment).
      - **crates.io (`publish-crates`):** Runs `cargo publish --locked` when `CARGO_REGISTRY_TOKEN` is set.

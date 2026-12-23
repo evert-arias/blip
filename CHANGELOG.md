@@ -17,8 +17,8 @@ All notable changes to `blip` are documented in this file.
   - Exact throughput timing snapshotted before worker teardown grace wait, incompressible upload payloads, throughput-scaled POST chunks (`512 KB`–`16 MB`), wire-drain stream scaling, and slow-start exclusion on early-capped multi-gigabit downloads.
   - Automatic HTTP packet-loss fallback when ICMP is 100% blocked, locale-agnostic Windows `ping` parsing, cancellable `LC_ALL=C` Unix `ping` (`20`/`25` probes), and lowest-metric Linux route selection.
   - `5s` loaded latency probe timeout with timeout tracking, Hyndman & Fan Type 7 linear-interpolated `p95`, true even-length medians, directional/mixed gateway diagnosis, and persisted/displayed loaded jitter.
-- **Change Server Reliability:** Fixed `StaticHttp` ping probes (`GET Range: bytes=0-0` so Hetzner servers and Cloudflare fallback work cleanly), removed rate-limited `ovh-rbx`, fixed TUI server display race on startup and switching back to Cloudflare, and expanded country detection.
-- **Cross-Platform Update Channels:** Fixed Windows path detection and PowerShell upgrade command (`install.ps1`), added symlink canonicalization for Homebrew, and added `pip`, `uv`, `pnpm`, and `scoop` install channel detection.
+- **Change Server Reliability:** Fixed Hetzner `StaticHttp` nodes (rate-limit-free `/` ping, `/1GB.bin` plain streaming download avoiding `416`/`429`, `speed.cloudflare.com/__up` upload with 64 KB `postman-echo.com` fallback), removed rate-limited `ovh-rbx`, fixed TUI server display race on startup and switching back to Cloudflare, persisted actual fallback `server_id`, and expanded country detection.
+- **Cross-Platform Update Channels & CLI Polish:** Fixed Windows path detection and PowerShell upgrade command (`install.ps1`), added symlink canonicalization for Homebrew, added `pip` (virtualenv-safe), `uv`, `pnpm`, and `scoop` install channel detection, guarded headless Linux browser opens, and enclosed all `BLIP SUMMARY` rows inside auto-sized rounded borders.
 
 ## [v0.9.0]
 

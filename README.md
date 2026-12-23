@@ -459,7 +459,7 @@ metadata, and exits non-zero if a check fails.
 | `f` / `/` / `Ctrl+F` | Filter `HISTORY` (free text, `#id` jump, `@field:value` with `Tab` autocomplete, `@type:bloat`/`normal`) |
 | `E` | Open two-step Export Preview modal (`CSV`, `JSON`, `Markdown` tabs, live preview, save/copy) |
 | `Esc` | Cancel a running test (also closes a modal) |
-| `U` | Show the upgrade command when a newer release is available |
+| `U` | Open Update / Release Notes & Changelog modal (`[C]` copy command, `[O]` open release page) |
 | `T` | Toggle Trends box between Speed (`↓`/`↑`) and Latency & Jitter (`P`/`J`) |
 | `C` | Cycle color theme in main view; copy upgrade command in update popup |
 | `N` | Cycle glyph mode (`Unicode` / `Nerd Font` / `ASCII`) |
@@ -549,7 +549,7 @@ blip --country BE
 blip --server nuremberg
 blip --server nbg1-speed.hetzner.com
 blip --server https://speed.example.org/          # LibreSpeed base URL
-blip --server https://mirror.example.org/100MB.bin # Static file (Range GET)
+blip --server https://mirror.example.org/100MB.bin # Static file (streaming GET)
 ```
 
 In the TUI, press `G` to open the **Server / Country Picker** modal (type to filter, `Enter` to select; saved in `~/.blip/history.db`).
