@@ -118,18 +118,21 @@ blip --cli
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash
 ```
 
-The installer detects your OS and CPU, downloads the matching binary, verifies its SHA-256 checksum, clears the macOS quarantine attribute, installs the `blip(1)` manual page (`man blip`), and on Linux adds a `.desktop` application menu entry (`~/.local/share/applications/blip.desktop`) by default.
+The installer detects your OS and CPU, downloads the matching binary, verifies its SHA-256 checksum, clears the macOS quarantine attribute, installs the `blip(1)` manual page (`man blip`), configures `PATH` idempotently across `bash`, `zsh`, `fish`, and POSIX `sh` when needed, and on Linux adds a `.desktop` application menu entry (`~/.local/share/applications/blip.desktop`) by default.
 
 <details>
-<summary>Advanced installer options (custom dir, pinned version, dry run, ASCII mode)</summary>
+<summary>Advanced installer options (custom dir, pinned version, dry run, skip PATH/desktop, ASCII mode)</summary>
 
 ```bash
 # Custom install directory and a pinned release
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh \
-  | BLIP_INSTALL_DIR="$HOME/bin" BLIP_VERSION=v0.7.5 bash
+  | BLIP_INSTALL_DIR="$HOME/bin" BLIP_VERSION=v0.10.0 bash
 
-# Preview the detected platform and URLs
+# Preview the detected platform, URLs, and shell PATH targets
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash -s -- --dry-run
+
+# Skip modifying shell PATH profiles (or set BLIP_NO_MODIFY_PATH=1)
+curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash -s -- --no-modify-path
 
 # Skip installing the Linux .desktop application menu entry
 curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh | bash -s -- --no-desktop
@@ -425,7 +428,7 @@ curl -fsSL https://github.com/picogeeks/blip/releases/latest/download/install.sh
   | bash -s -- --uninstall
 ```
 
-Use the same `BLIP_INSTALL_DIR` you installed to if you overrode it. Your history at `~/.blip/history.db` is intentionally left in place; run `rm -rf ~/.blip` to remove it too. If you added the install directory to your `PATH`, undo that edit manually.
+Use the same `BLIP_INSTALL_DIR` you installed to if you overrode it. Uninstalling removes the binary, manual page, Linux `.desktop` entry, and any `PATH` block added by `install.sh` (pass `--no-modify-path` to skip touching shell profiles). Your history and settings in `~/.blip/` (`history.db`, `config.json`) are intentionally left in place; run `rm -rf ~/.blip` to remove them too.
 
 ---
 
@@ -658,7 +661,7 @@ Start with `blip --doctor`; it checks the runtime, TLS roots, DNS, endpoint reac
 
 | Symptom | Fix |
 | :--- | :--- |
-| `blip: command not found` | Add `~/.local/bin` or `~/.cargo/bin` to `PATH`, then restart your shell. |
+| `blip: command not found` / `Unknown command: blip` | Open a new terminal tab so your updated profile loads, or add `~/.local/bin` (`~/.cargo/bin` for Cargo) to `PATH` (`fish_add_path ~/.local/bin` in Fish; `export PATH="$HOME/.local/bin:$PATH"` in `~/.bashrc` or `~/.zshrc`). |
 | `Terminal window too small` | Resize to at least **80×24** characters, or zoom out the terminal font. |
 | Boxes or bars render as `?` or mojibake | Use `blip --no-unicode` / `install.sh --no-unicode`, or set `BLIP_NO_UNICODE=1`. |
 | macOS blocks the binary | Remove the quarantine flag: `xattr -d com.apple.quarantine "$(command -v blip)"`. |

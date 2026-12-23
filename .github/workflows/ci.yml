@@ -44,9 +44,19 @@ jobs:
           .\target\release\blip.exe --version
           .\target\release\blip.exe --doctor --offline --no-color
           .\target\release\blip.exe --history --json --db "$env:TEMP\blip-ci.db"
-      - name: Check install.sh
+      - name: Check install.sh & run offline release verifier (Unix)
         if: runner.os != 'Windows'
         run: |
           bash -n install.sh
           ./install.sh --dry-run
           ./install.sh --dry-run --no-unicode
+          ./install.sh --dry-run --no-modify-path
+          python3 scripts/verify_release.py
+      - name: Check install.ps1 & run offline release verifier (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { throw "install.ps1 parse errors: $errors" }
+          python scripts/verify_release.py
