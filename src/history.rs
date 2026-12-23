@@ -88,9 +88,15 @@ impl HistoryStore {
     pub fn open(db_path: impl AsRef<Path>) -> rusqlite::Result<Self> {
         let path = db_path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = crate::export::ensure_private_blip_dir(parent);
         }
         let conn = Connection::open(&path)?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        crate::export::set_private_file_permissions(&path);
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            crate::export::set_private_file_permissions(&path.with_file_name(format!("{name}-wal")));
+            crate::export::set_private_file_permissions(&path.with_file_name(format!("{name}-shm")));
+        }
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
         };

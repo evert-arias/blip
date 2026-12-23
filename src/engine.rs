@@ -10,8 +10,14 @@ use crate::bufferbloat::{
     compute_blip_score, compute_loaded_stats, compute_loaded_stats_with_timeouts,
     diagnose_bufferbloat_directional, median_sorted, GatewayReport, LoadedLatencyStats,
 };
-use crate::constants::{parse_colo_info, USER_AGENT_BROWSER, VERSION, VPN_PREFIXES};
+use crate::constants::{
+    parse_colo_info, read_bounded_string, strip_terminal_escapes, USER_AGENT_BROWSER, VERSION,
+    VPN_PREFIXES,
+};
 use crate::servers::{ProviderKind, ServerSpec};
+
+const MAX_META_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_UPLOAD_RESP_DRAIN_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TestOptions {
@@ -276,109 +282,120 @@ impl SpeedTestRunner {
             Self::apply_browser_headers(agent.get("https://speed.cloudflare.com/meta")).call()
         {
             if resp.status() == 200 {
-                if let Ok(data) = resp.into_json::<serde_json::Value>() {
-                    let asn_str = data
-                        .get("asn")
-                        .and_then(|v| {
-                            v.as_u64()
-                                .map(|n| format!("AS{n}"))
-                                .or_else(|| v.as_str().map(|s| format!("AS{s}")))
-                        })
-                        .unwrap_or_default();
-                    let isp = data
-                        .get("asOrganization")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            if asn_str.is_empty() {
-                                "Unknown ISP".to_string()
-                            } else {
-                                asn_str.clone()
-                            }
-                        });
-                    let loc_parts: Vec<&str> = ["city", "region", "country"]
-                        .iter()
-                        .filter_map(|k| data.get(*k).and_then(|v| v.as_str()))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let location = if loc_parts.is_empty() {
-                        "Unknown Location".to_string()
-                    } else {
-                        loc_parts.join(", ")
-                    };
-                    let (colo_code, colo_disp) = parse_colo_info(data.get("colo"));
-                    let ip = data
-                        .get("clientIp")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Unknown")
-                        .to_string();
+                if let Some(raw) =
+                    read_bounded_string(resp.into_reader(), MAX_META_RESPONSE_BYTES)
+                {
+                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        let asn_str = data
+                            .get("asn")
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .map(|n| format!("AS{n}"))
+                                    .or_else(|| v.as_str().map(|s| format!("AS{s}")))
+                            })
+                            .unwrap_or_default();
+                        let isp = data
+                            .get("asOrganization")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                if asn_str.is_empty() {
+                                    "Unknown ISP".to_string()
+                                } else {
+                                    asn_str.clone()
+                                }
+                            });
+                        let loc_parts: Vec<&str> = ["city", "region", "country"]
+                            .iter()
+                            .filter_map(|k| data.get(*k).and_then(|v| v.as_str()))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let location = if loc_parts.is_empty() {
+                            "Unknown Location".to_string()
+                        } else {
+                            loc_parts.join(", ")
+                        };
+                        let (colo_code, colo_disp) = parse_colo_info(data.get("colo"));
+                        let ip = data
+                            .get("clientIp")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown")
+                            .to_string();
 
-                    let mut st = self.state.lock().unwrap();
-                    st.isp = isp;
-                    st.asn = asn_str;
-                    st.location = location;
-                    st.ip = ip;
-                    st.cf_colo_code = colo_code.clone();
-                    st.cf_colo_display = colo_disp.clone();
-                    if st.edge_server.starts_with("speed.cloudflare.com") {
-                        st.colo_code = colo_code;
-                        st.colo_display = colo_disp;
-                        st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
-                        st.tls_version = "TLS 1.3".to_string();
+                        let mut st = self.state.lock().unwrap();
+                        st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
+                        st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
+                        st.location = strip_terminal_escapes(&location, false).trim().to_string();
+                        st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
+                        let colo_code = strip_terminal_escapes(&colo_code, false).trim().to_string();
+                        let colo_disp = strip_terminal_escapes(&colo_disp, false).trim().to_string();
+                        st.cf_colo_code = colo_code.clone();
+                        st.cf_colo_display = colo_disp.clone();
+                        if st.edge_server.starts_with("speed.cloudflare.com") {
+                            st.colo_code = colo_code;
+                            st.colo_display = colo_disp;
+                            st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
+                            st.tls_version = "TLS 1.3".to_string();
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
 
         if let Ok(resp) = agent.get("https://ipinfo.io/json").call() {
             if resp.status() == 200 {
-                if let Ok(data) = resp.into_json::<serde_json::Value>() {
-                    let org = data
-                        .get("org")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Unknown ISP");
-                    let (asn_str, isp) = if org.starts_with("AS") && org.contains(' ') {
-                        let mut parts = org.splitn(2, ' ');
-                        (
-                            parts.next().unwrap_or("").to_string(),
-                            parts.next().unwrap_or(org).to_string(),
-                        )
-                    } else {
-                        (String::new(), org.to_string())
-                    };
-                    let loc_parts: Vec<&str> = ["city", "region", "country"]
-                        .iter()
-                        .filter_map(|k| data.get(*k).and_then(|v| v.as_str()))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let location = if loc_parts.is_empty() {
-                        "Unknown".to_string()
-                    } else {
-                        loc_parts.join(", ")
-                    };
-                    let (colo_code, colo_disp) =
-                        parse_colo_info(Some(&serde_json::Value::String("Fallback".to_string())));
-                    let ip = data
-                        .get("ip")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Unknown")
-                        .to_string();
+                if let Some(raw) =
+                    read_bounded_string(resp.into_reader(), MAX_META_RESPONSE_BYTES)
+                {
+                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        let org = data
+                            .get("org")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown ISP");
+                        let (asn_str, isp) = if org.starts_with("AS") && org.contains(' ') {
+                            let mut parts = org.splitn(2, ' ');
+                            (
+                                parts.next().unwrap_or("").to_string(),
+                                parts.next().unwrap_or(org).to_string(),
+                            )
+                        } else {
+                            (String::new(), org.to_string())
+                        };
+                        let loc_parts: Vec<&str> = ["city", "region", "country"]
+                            .iter()
+                            .filter_map(|k| data.get(*k).and_then(|v| v.as_str()))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let location = if loc_parts.is_empty() {
+                            "Unknown".to_string()
+                        } else {
+                            loc_parts.join(", ")
+                        };
+                        let (colo_code, colo_disp) = parse_colo_info(Some(
+                            &serde_json::Value::String("Fallback".to_string()),
+                        ));
+                        let ip = data
+                            .get("ip")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown")
+                            .to_string();
 
-                    let mut st = self.state.lock().unwrap();
-                    st.isp = isp;
-                    st.asn = asn_str;
-                    st.location = location;
-                    st.ip = ip;
-                    st.cf_colo_code = colo_code.clone();
-                    st.cf_colo_display = colo_disp.clone();
-                    if st.edge_server.starts_with("speed.cloudflare.com") {
-                        st.colo_code = colo_code;
-                        st.colo_display = colo_disp;
-                        st.tls_version = "TLS 1.3".to_string();
+                        let mut st = self.state.lock().unwrap();
+                        st.isp = strip_terminal_escapes(&isp, false).trim().to_string();
+                        st.asn = strip_terminal_escapes(&asn_str, false).trim().to_string();
+                        st.location = strip_terminal_escapes(&location, false).trim().to_string();
+                        st.ip = strip_terminal_escapes(&ip, false).trim().to_string();
+                        st.cf_colo_code = colo_code.clone();
+                        st.cf_colo_display = colo_disp.clone();
+                        if st.edge_server.starts_with("speed.cloudflare.com") {
+                            st.colo_code = colo_code;
+                            st.colo_display = colo_disp;
+                            st.tls_version = "TLS 1.3".to_string();
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
@@ -1097,7 +1114,10 @@ impl SpeedTestRunner {
                             if srv.is_cloudflare() {
                                 runner.update_cf_ray_colo(resp.header("cf-ray"));
                             }
-                            let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
+                            let _ = std::io::copy(
+                                &mut resp.into_reader().take(MAX_UPLOAD_RESP_DRAIN_BYTES),
+                                &mut std::io::sink(),
+                            );
                             acked.fetch_add(this_chunk, Ordering::Relaxed);
                         }
                         Err(e) => {
@@ -1857,6 +1877,9 @@ pub fn extract_ping_host(host_or_url: &str) -> Option<String> {
         .or_else(|| s.strip_prefix("http://"))
         .unwrap_or(s);
     let authority = s.split('/').next().unwrap_or(s);
+    if authority.contains('@') {
+        return None;
+    }
     let host = if authority.starts_with('[') {
         authority
             .split(']')
@@ -1868,6 +1891,9 @@ pub fn extract_ping_host(host_or_url: &str) -> Option<String> {
     };
     let host = host.trim();
     if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('-')
+        || host.ends_with('-')
         || !host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':')
@@ -1976,7 +2002,20 @@ fn run_command_cancellable(
     }
 }
 
+fn is_safe_ping_target(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('-')
+        && !host.starts_with('/')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':' || c == '%')
+}
+
 fn measure_icmp_loss(host: &str, count: u32, cancel: &AtomicBool) -> Option<f64> {
+    if !is_safe_ping_target(host) {
+        return None;
+    }
     let count_str = count.to_string();
     let mut cmd = Command::new("ping");
     if cfg!(target_os = "windows") {
@@ -1988,7 +2027,7 @@ fn measure_icmp_loss(host: &str, count: u32, cancel: &AtomicBool) -> Option<f64>
             "1"
         };
         cmd.env("LC_ALL", "C")
-            .args(["-n", "-c", &count_str, "-i", "0.2", "-W", wait_val, host]);
+            .args(["-n", "-c", &count_str, "-i", "0.2", "-W", wait_val, "--", host]);
     }
     let (stdout, stderr) = run_command_cancellable(&mut cmd, cancel, None)?;
     parse_icmp_packet_loss(&stdout).or_else(|| parse_icmp_packet_loss(&stderr))
@@ -2175,7 +2214,10 @@ pub fn parse_macos_gateway(output: &str) -> Option<String> {
     for line in output.lines() {
         if let Some(rest) = line.trim().strip_prefix("gateway:") {
             let gw = rest.trim();
-            if !gw.is_empty() && gw.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':')
+            let ip_part = gw.split('%').next().unwrap_or("");
+            if !gw.is_empty()
+                && ip_part.parse::<std::net::IpAddr>().is_ok()
+                && is_safe_ping_target(gw)
             {
                 return Some(gw.to_string());
             }
@@ -2255,7 +2297,7 @@ fn detect_default_gateway() -> Option<String> {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() >= 3 && cols[0] == "0.0.0.0" && cols[1] == "0.0.0.0" {
                 let gw = cols[2];
-                if gw.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                if gw.parse::<std::net::IpAddr>().is_ok() {
                     return Some(gw.to_string());
                 }
             }
@@ -2272,6 +2314,9 @@ fn ping_single_rtt_ms(
     cancel: &AtomicBool,
     stop: Option<&AtomicBool>,
 ) -> Option<f64> {
+    if !is_safe_ping_target(host) {
+        return None;
+    }
     let mut cmd = Command::new("ping");
     if cfg!(target_os = "windows") {
         cmd.args(["-n", "1", "-w", &timeout_ms.to_string(), host]);
@@ -2282,7 +2327,7 @@ fn ping_single_rtt_ms(
             ((timeout_ms / 1000).max(1)).to_string()
         };
         cmd.env("LC_ALL", "C")
-            .args(["-n", "-c", "1", "-W", &wait_val, host]);
+            .args(["-n", "-c", "1", "-W", &wait_val, "--", host]);
     }
     let (stdout, _) = run_command_cancellable(&mut cmd, cancel, stop)?;
     parse_ping_rtt_ms(&stdout)
@@ -2291,6 +2336,9 @@ fn ping_single_rtt_ms(
 /// Measure idle RTT to the local default gateway using the median of 5 rapid pings
 /// (4 on Windows), avoiding single-ping ARP or Wi-Fi power-save wakeup skew.
 fn measure_gateway_idle_ms(host: &str, cancel: &AtomicBool) -> Option<f64> {
+    if !is_safe_ping_target(host) {
+        return None;
+    }
     let mut cmd = Command::new("ping");
     if cfg!(target_os = "windows") {
         cmd.args(["-n", "4", "-w", "500", host]);
@@ -2301,7 +2349,7 @@ fn measure_gateway_idle_ms(host: &str, cancel: &AtomicBool) -> Option<f64> {
             "1"
         };
         cmd.env("LC_ALL", "C")
-            .args(["-n", "-c", "5", "-i", "0.2", "-W", wait_val, host]);
+            .args(["-n", "-c", "5", "-i", "0.2", "-W", wait_val, "--", host]);
     }
     if let Some((stdout, _)) = run_command_cancellable(&mut cmd, cancel, None) {
         let mut rtts = parse_all_ping_rtts(&stdout);

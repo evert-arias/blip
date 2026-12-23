@@ -106,6 +106,28 @@ pub fn pulse_bars() -> &'static [[&'static str; 3]; 4] {
     }
 }
 
+/// Shared braille/ASCII spinner frame used by both the TUI status line and the
+/// in-memory live history row so both animate consistently at the exact same speed.
+pub fn spinner_frame_for(tick: usize, unicode: bool) -> &'static str {
+    if unicode {
+        const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+        FRAMES[tick % FRAMES.len()]
+    } else {
+        const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+        FRAMES[tick % FRAMES.len()]
+    }
+}
+
+pub fn spinner_frame(tick: usize) -> &'static str {
+    spinner_frame_for(tick, use_unicode())
+}
+
+/// Active dot index (`0..3`) for the subtle fixed-width `...` sweep on the
+/// TUI status line, paced at ~480 ms per step (`80 ms` tick × 6).
+pub fn ellipsis_active_dot(tick: usize) -> usize {
+    (tick / 6) % 3
+}
+
 pub const MASK_VISUAL: &str = "░░░░░░░░░░░░";
 pub const MASK_VISUAL_ASN: &str = "░░░░░░░░░░░░ (AS░░░░░)";
 pub const MASK_VISUAL_IP: &str = "░░░.░░░.░░░.░░░";
@@ -564,3 +586,124 @@ pub fn mask_iface_ascii(iface: &str) -> String {
         MASK_ASCII.to_string()
     }
 }
+
+/// Strip ANSI/VT100 CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC sequences, C0/C1 control
+/// characters, and Unicode BiDi override/isolate controls from untrusted external strings
+/// before printing or storing them. Preserves normal UTF-8 text and (when `allow_newlines`
+/// is true) LF newlines.
+pub fn strip_terminal_escapes(input: &str, allow_newlines: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    // CSI: ESC [ <params/intermediates 0x20..=0x3F>* <final 0x40..=0x7E>
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC: ESC ] ... (BEL | ESC \ | 0x9C)
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x07' || nc == '\u{009C}' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    // DCS / SOS / PM / APC string: ESC <intro> ... (ESC \ | 0x9C)
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\u{009C}' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(nc) if (' '..='/').contains(&nc) => {
+                    // Intermediate bytes followed by one final byte (e.g. ESC ( B)
+                    chars.next();
+                    for ic in chars.by_ref() {
+                        if ('0'..='~').contains(&ic) {
+                            break;
+                        }
+                    }
+                }
+                Some(nc) if ('0'..='~').contains(&nc) => {
+                    // Two-byte escape sequence (e.g. ESC c reset)
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\u{009B}' => {
+                // 8-bit C1 CSI
+                for nc in chars.by_ref() {
+                    if ('@'..='~').contains(&nc) {
+                        break;
+                    }
+                }
+            }
+            '\u{009D}' | '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
+                // 8-bit C1 OSC / DCS / SOS / PM / APC
+                while let Some(nc) = chars.next() {
+                    if nc == '\x07' || nc == '\u{009C}' {
+                        break;
+                    }
+                    if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            // Unicode BiDi override/isolate controls that can spoof displayed text direction
+            '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}' => {}
+            '\n' => {
+                if allow_newlines {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+            }
+            '\t' => {
+                if allow_newlines {
+                    out.push_str("  ");
+                } else {
+                    out.push(' ');
+                }
+            }
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Read at most `max_bytes` UTF-8 bytes from `reader`, returning `None` if the stream
+/// exceeds `max_bytes`, fails I/O, or is not valid UTF-8.
+pub fn read_bounded_string<R: std::io::Read>(reader: R, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    reader.take(limit).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+

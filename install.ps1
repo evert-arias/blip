@@ -23,6 +23,9 @@ $InstallDir = if ($env:BLIP_INSTALL_DIR) {
 }
 $NoModifyPath = ([string]$env:BLIP_NO_MODIFY_PATH).Trim() -match '^(1|true|yes|on)$'
 
+if ([string]::IsNullOrWhiteSpace($InstallDir) -or $InstallDir -match '[\x00-\x1F\x7F;]') {
+    throw "BLIP_INSTALL_DIR must be a valid path without control characters or ';'."
+}
 if ($Version -ne 'latest' -and $Version -notmatch '^v[0-9][0-9A-Za-z._+-]*$') {
     throw "BLIP_VERSION must be 'latest' or a valid release tag such as v0.10.0 (got '$Version')."
 }

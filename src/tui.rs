@@ -18,10 +18,11 @@ use ratatui::{Frame, Terminal};
 use crate::bufferbloat::{compute_blip_score, compute_suitability, Rating};
 use crate::config::CustomServerEntry;
 use crate::constants::{
-    build_logo_lines, cycle_glyph_mode, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars,
-    render_sparkline, render_sparkline_live, render_thick_bar, set_nerd_font, set_unicode,
-    size_preset_for_mb, split_legacy_iface_vpn, to_ascii, use_unicode, MASK_VISUAL,
-    MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP, MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
+    build_logo_lines, cycle_glyph_mode, ellipsis_active_dot, format_edge_node, glyph, logo_dots,
+    mask_iface, pulse_bars, render_sparkline, render_sparkline_live, render_thick_bar,
+    set_nerd_font, set_unicode, size_preset_for_mb, split_legacy_iface_vpn, spinner_frame,
+    to_ascii, use_unicode, MASK_VISUAL, MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP,
+    MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase, TestResult};
 use crate::export::{
@@ -36,8 +37,8 @@ use crate::theme::{next_theme, normalize_theme_name, TuiColors};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
     current_version_changelog, default_update_cache_path, detect_install_channel,
-    effective_release_notes_and_url, open_url, remember_update_prompt, should_auto_prompt_update,
-    update_badge_text, upgrade_command, UpdateInfo, RELEASES_URL,
+    effective_release_notes_and_url, open_path, open_url, remember_update_prompt,
+    should_auto_prompt_update, update_badge_text, upgrade_command, UpdateInfo, RELEASES_URL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,7 @@ enum ModalKind {
     Servers,
     Explain,
     Export,
+    ConfirmDelete,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +197,7 @@ pub struct BlipTuiApp {
     help_scroll: usize,
     text_weight: u8,
     live_row: Option<LiveRunRow>,
+    pending_delete_id: Option<i64>,
 }
 
 const SCOPED_FILTER_FIELDS: &[&str] = &[
@@ -679,6 +682,7 @@ impl BlipTuiApp {
             help_scroll: 0,
             text_weight,
             live_row: None,
+            pending_delete_id: None,
         })
     }
 
@@ -1223,6 +1227,33 @@ impl BlipTuiApp {
             return false;
         }
 
+        if self.modal == ModalKind::ConfirmDelete {
+            match code {
+                KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q' | 'Q') => {
+                    self.pending_delete_id = None;
+                    self.modal = ModalKind::None;
+                }
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                    if let Some(id) = self.pending_delete_id.take() {
+                        let _ = self.store.delete(id);
+                        self.rows = self.store.fetch_all().unwrap_or_default();
+                        let new_len = self.visible_row_indices().len();
+                        if self.selected_idx >= new_len && new_len > 0 {
+                            self.selected_idx = new_len - 1;
+                        }
+                        if !self.testing {
+                            if let Ok(mut st) = self.runner.state.lock() {
+                                st.status = format!("Deleted run #{id} from history.");
+                            }
+                        }
+                    }
+                    self.modal = ModalKind::None;
+                }
+                _ => {}
+            }
+            return false;
+        }
+
         if self.modal == ModalKind::Detail {
             match code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q' | 'c' | 'C') => {
@@ -1275,7 +1306,7 @@ impl BlipTuiApp {
                     }
                     (ExportFeedback::Saved { ref path, .. }, KeyCode::Char('o' | 'O')) => {
                         if let Some(parent) = path.parent() {
-                            let _ = open_url(&parent.display().to_string());
+                            let _ = open_path(parent);
                         }
                     }
                     (ExportFeedback::Error(_), KeyCode::Char('b' | 'B') | KeyCode::Backspace) => {
@@ -1752,18 +1783,8 @@ impl BlipTuiApp {
             KeyCode::Char('d' | 'D') => {
                 let vis = self.visible_row_indices();
                 if let Some(&real_idx) = vis.get(self.selected_idx) {
-                    let id = self.rows[real_idx].id;
-                    let _ = self.store.delete(id);
-                    self.rows = self.store.fetch_all().unwrap_or_default();
-                    let new_len = self.visible_row_indices().len();
-                    if self.selected_idx >= new_len && new_len > 0 {
-                        self.selected_idx = new_len - 1;
-                    }
-                    if !self.testing {
-                        if let Ok(mut st) = self.runner.state.lock() {
-                            st.status = format!("Deleted run #{id} from history.");
-                        }
-                    }
+                    self.pending_delete_id = Some(self.rows[real_idx].id);
+                    self.modal = ModalKind::ConfirmDelete;
                 }
             }
             KeyCode::Up => {
@@ -1939,6 +1960,9 @@ impl BlipTuiApp {
             ModalKind::Servers => self.render_servers_modal(f, area, &colors, border_type),
             ModalKind::Explain => self.render_explain_modal(f, area, &colors, border_type),
             ModalKind::Export => self.render_export_modal(f, area, &colors, border_type),
+            ModalKind::ConfirmDelete => {
+                self.render_delete_confirm_modal(f, area, &colors, border_type)
+            }
             ModalKind::None => {}
         }
 
@@ -2873,7 +2897,9 @@ impl BlipTuiApp {
             }
         }
 
-        let dot = if self.testing { "◉" } else { "●" };
+        let detecting_meta =
+            !self.testing && st.phase == TestPhase::Idle && st.isp == "Detecting ISP...";
+        let is_animating = self.testing || detecting_meta;
         let elapsed_str = if self.testing {
             self.test_started_at
                 .map(|t| format!("{:.1}s", t.elapsed().as_secs_f64()))
@@ -2882,13 +2908,47 @@ impl BlipTuiApp {
             String::new()
         };
         let status_y = area.y + thick_rows;
-        let status_line = Line::from(vec![
-            Span::styled(
+        let status_line = if is_animating {
+            let is_cancelling = st.status.starts_with("Cancelling");
+            let (status_col, raw_status) = if detecting_meta {
+                (colors.accent, "Detecting network profile...")
+            } else if is_cancelling {
+                (colors.warn, st.status.as_str())
+            } else {
+                (bar_col, st.status.as_str())
+            };
+            let dot = if self.testing { "◉" } else { "●" };
+            let mut spans = vec![Span::styled(
                 to_ascii(&format!("{dot} ")),
-                Style::default().fg(bar_col).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(&st.status, Style::default().fg(colors.white)),
-        ]);
+                Style::default()
+                    .fg(status_col)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if let Some(base) = raw_status.strip_suffix("...") {
+                spans.push(Span::styled(base, Style::default().fg(colors.white)));
+                let active_dot = ellipsis_active_dot(self.tick);
+                let bright = Style::default()
+                    .fg(status_col)
+                    .add_modifier(Modifier::BOLD);
+                let dim = Style::default()
+                    .fg(colors.muted)
+                    .add_modifier(Modifier::DIM);
+                for i in 0..3 {
+                    spans.push(Span::styled(".", if i == active_dot { bright } else { dim }));
+                }
+            } else {
+                spans.push(Span::styled(raw_status, Style::default().fg(colors.white)));
+            }
+            Line::from(spans)
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    to_ascii("● "),
+                    Style::default().fg(bar_col).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(&st.status, Style::default().fg(colors.white)),
+            ])
+        };
         f.render_widget(
             Paragraph::new(status_line),
             Rect::new(area.x, status_y, area.width, 1),
@@ -3376,12 +3436,6 @@ impl BlipTuiApp {
                 let (prefix, prefix_col) = if is_failed {
                     (if uni { "✖ " } else { "x " }.to_string(), rose)
                 } else {
-                    let frames: &[&str] = if uni {
-                        &["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ "]
-                    } else {
-                        &["| ", "/ ", "- ", "\\ "]
-                    };
-                    let idx = self.tick % frames.len();
                     let col = if lr.is_bloat {
                         colors.warn
                     } else {
@@ -3391,7 +3445,7 @@ impl BlipTuiApp {
                             _ => colors.accent,
                         }
                     };
-                    (frames[idx].to_string(), col)
+                    (format!("{} ", spinner_frame(self.tick)), col)
                 };
 
                 let base_fg = if is_failed { rose } else { colors.muted };
@@ -4033,6 +4087,114 @@ impl BlipTuiApp {
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
+    fn render_delete_confirm_modal(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        colors: &TuiColors,
+        border_type: BorderType,
+    ) {
+        let Some(target_id) = self.pending_delete_id else {
+            return;
+        };
+        let row = self.rows.iter().find(|r| r.id == target_id);
+        let w = 62u16.min(area.width.saturating_sub(4));
+        let h = 10u16.min(area.height.saturating_sub(2));
+        let rect = Rect::new(
+            area.width.saturating_sub(w) / 2,
+            area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .border_style(Style::default().fg(colors.warn))
+            .title(Span::styled(
+                format!(" DELETE RUN #{target_id} "),
+                Style::default()
+                    .fg(colors.warn)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .padding(Padding::horizontal(2));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+
+        let mut lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "Delete this run from history?",
+                Style::default()
+                    .fg(colors.white)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "This cannot be undone.",
+                Style::default().fg(colors.muted),
+            )),
+            Line::from(""),
+        ];
+
+        if let Some(r) = row {
+            let sep = to_ascii("  •  ");
+            lines.push(Line::from(vec![
+                Span::styled(&r.tested_at, Style::default().fg(colors.white)),
+                Span::styled(sep.clone(), Style::default().fg(colors.muted)),
+                Span::styled(
+                    format!("{:.1} ms", r.ping_ms),
+                    Style::default().fg(colors.warn),
+                ),
+                Span::styled(sep.clone(), Style::default().fg(colors.muted)),
+                Span::styled(
+                    to_ascii(&format!("↓ {:.1}", r.download_mbps)),
+                    Style::default().fg(colors.down),
+                ),
+                Span::styled(sep.clone(), Style::default().fg(colors.muted)),
+                Span::styled(
+                    to_ascii(&format!("↑ {:.1}", r.upload_mbps)),
+                    Style::default().fg(colors.up),
+                ),
+            ]));
+            let edge_disp = if self.privacy {
+                to_ascii(MASK_VISUAL_EDGE)
+            } else {
+                to_ascii(&format_edge_node(&r.edge, false))
+            };
+            let srv_label = if r.server.trim().is_empty() {
+                "cloudflare"
+            } else {
+                r.server.as_str()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(srv_label, Style::default().fg(colors.accent)),
+                Span::styled(sep, Style::default().fg(colors.muted)),
+                Span::styled(edge_disp, Style::default().fg(colors.muted)),
+            ]));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "[Y / Enter]",
+                Style::default()
+                    .fg(colors.warn)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Delete    ", Style::default().fg(colors.white)),
+            Span::styled(
+                "[N / Esc]",
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Cancel", Style::default().fg(colors.muted)),
+        ]));
+
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     fn render_detail_modal(
         &self,
         f: &mut Frame,
@@ -4576,7 +4738,7 @@ impl BlipTuiApp {
                     pair("S", "Cycle duration (4/8/12s)", "o / O", "Sort / reverse column"),
                     pair("G", "Choose test server", "f / / / ^F", "Filter history"),
                     pair("T", "Trends (Speed / Latency)", "E", "Export preview modal"),
-                    pair("C", "Cycle color theme", "D", "Delete selected run"),
+                    pair("C", "Cycle color theme", "D", "Delete run (confirm)"),
                     pair("N", "Glyphs (Uni/Nerd/ASCII)", "?", "Open / close this help"),
                     pair("W", "Weight (Crisp/Soft/Light)", "Q", "Quit blip"),
                     pair("P", "Toggle Privacy Mode", "", ""),

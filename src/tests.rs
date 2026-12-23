@@ -339,8 +339,12 @@ fn test_desktop_entry_install_and_uninstall() {
     let quoted = render_desktop_entry(Path::new("/tmp/my dir/blip"));
     assert!(quoted.contains("Exec=\"/tmp/my dir/blip\""));
 
+    let special = render_desktop_entry(Path::new("/tmp/a$b`c%f/blip"));
+    assert!(special.contains(r#"Exec="/tmp/a\$b\`c%%f/blip""#));
+
     let dir = TempDir::new().unwrap();
     let app_dir = dir.path().join("applications");
+    assert!(install_desktop_entry(Some(&app_dir), Some(Path::new("/tmp/bad\nExec=id/blip"))).is_err());
     let installed =
         install_desktop_entry(Some(&app_dir), Some(Path::new("/usr/local/bin/blip"))).unwrap();
     assert_eq!(installed, app_dir.join("blip.desktop"));
@@ -523,6 +527,11 @@ fn test_extract_ping_host_and_parse_icmp_loss() {
         Some("::1")
     );
     assert_eq!(extract_ping_host("   "), None);
+    assert_eq!(extract_ping_host("-f"), None);
+    assert_eq!(extract_ping_host("https://-i0/ping"), None);
+    assert_eq!(extract_ping_host("https://user@127.0.0.1/ping"), None);
+    assert_eq!(extract_ping_host(&"a".repeat(254)), None);
+    assert!(extract_ping_host(&"a".repeat(253)).is_some());
 
     // macOS / FreeBSD format
     let mac_out = "10 packets transmitted, 9 packets received, 10.0% packet loss\n";
@@ -2354,6 +2363,518 @@ fn test_static_http_six_stream_download_avoids_range_416() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
+}
+
+#[test]
+fn test_release_url_validation_and_safe_openers() {
+    use crate::update::{
+        effective_release_notes_and_url, is_safe_https_url, open_path, open_url,
+        sanitize_release_url, UpdateInfo, RELEASES_URL,
+    };
+    use std::path::Path;
+
+    // Valid stable and pre-release GitHub release URLs pass
+    let stable = format!("{RELEASES_URL}/tag/v0.10.0");
+    let rc = format!("{RELEASES_URL}/tag/v0.10.0-rc.1");
+    let alpha = format!("{RELEASES_URL}/tag/v0.10.0-alpha.2");
+    assert!(is_safe_https_url(&stable));
+    assert!(is_safe_https_url(&rc));
+    assert!(is_safe_https_url(&alpha));
+    assert_eq!(sanitize_release_url(Some(&rc), &stable), rc);
+    assert_eq!(sanitize_release_url(Some(&alpha), &stable), alpha);
+
+    // Unsafe schemes, foreign hosts, shell metacharacters, and control chars are rejected
+    for bad in [
+        "http://github.com/picogeeks/blip/releases/tag/v0.10.0",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "\\\\evil.example\\share\\payload.exe",
+        "https://evil.example/picogeeks/blip/releases/tag/v0.10.0",
+        "https://github.com/picogeeks/blip/releases/tag/v0.10.0&calc",
+        "https://github.com/picogeeks/blip/releases/tag/v0.10.0|id",
+        "https://github.com/picogeeks/blip/releases/tag/v0.10.0%COMSPEC%",
+        "https://github.com/picogeeks/blip/releases/tag/v0.10.0\n",
+        "https://user@github.com/picogeeks/blip/releases/tag/v0.10.0",
+    ] {
+        assert_eq!(
+            sanitize_release_url(Some(bad), &stable),
+            stable,
+            "expected fallback for unsafe URL: {bad}"
+        );
+    }
+
+    // open_url refuses non-HTTPS and metacharacter URLs before spawning any OS command
+    assert!(!open_url("file:///tmp"));
+    assert!(!open_url("http://example.com"));
+    assert!(!open_url("https://example.com/?a=1&b=2"));
+    assert!(!open_url("https://example.com/a|b"));
+    assert!(!open_url("https://example.com/a%20b"));
+
+    // open_path refuses empty, non-existent, and control-char paths
+    assert!(!open_path(Path::new("")));
+    assert!(!open_path(Path::new("/nonexistent-blip-path-xyz")));
+    assert!(!open_path(Path::new("/tmp/bad\npath")));
+
+    // Tampered cached URL in UpdateInfo falls back cleanly to GitHub Releases tag URL
+    let tampered = UpdateInfo {
+        installed: "0.9.0".to_string(),
+        latest: Some("v0.10.0".to_string()),
+        url: Some("https://evil.example/phish&cmd".to_string()),
+        notes: Some("Release notes".to_string()),
+        update_available: true,
+        checked_at: Some(1_700_000_000),
+        stale: false,
+        cached: true,
+        prompted: None,
+        remind: false,
+        error: None,
+    };
+    let (_, resolved_url) = effective_release_notes_and_url(&tampered);
+    assert_eq!(resolved_url, format!("{RELEASES_URL}/tag/v0.10.0"));
+}
+
+#[test]
+fn test_strip_terminal_escapes_and_remote_sanitization() {
+    use crate::constants::strip_terminal_escapes;
+    use crate::servers::parse_librespeed_json;
+    use crate::update::read_update_cache;
+
+    // CSI colors/clear screen, OSC 52 (BEL and ST), DCS, 2-byte ESC, C1 CSI, BiDi, and NUL/CR/BS
+    assert_eq!(
+        strip_terminal_escapes("\x1b[31mEvil\x1b[0m \x1b[2JISP", false),
+        "Evil ISP"
+    );
+    assert_eq!(
+        strip_terminal_escapes("Ok\x1b]52;c;cHduZWQ=\x07Node", false),
+        "OkNode"
+    );
+    assert_eq!(
+        strip_terminal_escapes("Ok\x1b]0;Fake Title\x1b\\Node", false),
+        "OkNode"
+    );
+    assert_eq!(
+        strip_terminal_escapes("A\x1bPdcs-payload\x1b\\B\x1bcC\u{009B}31mD", false),
+        "ABCD"
+    );
+    assert_eq!(
+        strip_terminal_escapes("Hello\u{202E}dlroW\x00\x08\r\nLine2", false),
+        "HellodlroW Line2"
+    );
+    assert_eq!(
+        strip_terminal_escapes("Line1\r\n\x1b[32mLine2\x1b[0m", true),
+        "Line1\nLine2"
+    );
+    // Normal international UTF-8 and typography preserved
+    assert_eq!(
+        strip_terminal_escapes("São Paulo — München • v0.9.0 → v0.10.0", false),
+        "São Paulo — München • v0.9.0 → v0.10.0"
+    );
+
+    // LibreSpeed catalog entry with embedded OSC 52 + CSI in server name
+    let raw_catalog = r#"[{
+        "id": 42,
+        "name": "\u001b]52;c;YmFk\u0007\u001b[31mBerlin\u001b[0m, DE",
+        "server": "https://speed.example.de/",
+        "dlURL": "garbage.php",
+        "ulURL": "empty.php",
+        "pingURL": "empty.php"
+    }]"#;
+    let parsed = parse_librespeed_json(raw_catalog);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "Berlin, DE");
+    assert!(!parsed[0].name.contains('\x1b'));
+
+    // Cached update.json with ANSI/OSC escapes in release notes is sanitized on read
+    let dir = TempDir::new().unwrap();
+    let cache_path = dir.path().join("update.json");
+    std::fs::write(
+        &cache_path,
+        r####"{"checked_at":1700000000,"latest":"v0.10.0","notes":"### Added\n- \u001b]52;c;YmFk\u0007Clean feature\u001b[31m!\u001b[0m"}"####,
+    )
+    .unwrap();
+    let cache = read_update_cache(&cache_path).unwrap();
+    assert_eq!(cache.notes.as_deref(), Some("### Added\n- Clean feature!"));
+}
+
+#[test]
+fn test_csv_formula_neutralization() {
+    use crate::cli::csv_escape;
+    use crate::export::{render_export, ExportFormat};
+    use crate::history::HistoryRow;
+
+    assert_eq!(csv_escape("=1+1"), "'=1+1");
+    assert_eq!(csv_escape(" =1+1"), "' =1+1");
+    assert_eq!(csv_escape("+SUM(A1:A2)"), "'+SUM(A1:A2)");
+    assert_eq!(csv_escape("-2+3"), "'-2+3");
+    assert_eq!(csv_escape("@SUM(1,2)"), "\"'@SUM(1,2)\"");
+    assert_eq!(csv_escape("\t=1+1"), "'\t=1+1");
+    assert_eq!(csv_escape("\r=1+1"), "\"'\r=1+1\"");
+
+    // Normal text, A+ grades, and '--' placeholders remain unchanged
+    assert_eq!(csv_escape("Comcast, Inc."), "\"Comcast, Inc.\"");
+    assert_eq!(csv_escape("São Paulo"), "São Paulo");
+    assert_eq!(csv_escape("A+"), "A+");
+    assert_eq!(csv_escape("--"), "--");
+
+    // End-to-end CSV export neutralizes untrusted ISP while keeping numeric columns numeric
+    let row = HistoryRow {
+        id: 7,
+        tested_at: "2026-12-23 12:00".to_string(),
+        ping_ms: 12.3,
+        download_mbps: 100.5,
+        upload_mbps: 50.25,
+        isp: "=HYPERLINK(\"https://evil.example\")".to_string(),
+        location: "Berlin, DE".to_string(),
+        ip: "198.51.100.1".to_string(),
+        iface: "Wi-Fi (en0)".to_string(),
+        vpn: String::new(),
+        down_mb: 50.0,
+        up_mb: 25.0,
+        edge: "FRA".to_string(),
+        server: "+evil".to_string(),
+        jitter_ms: Some(1.5),
+        packet_loss_pct: Some(0.0),
+        ping_min_ms: None,
+        ping_max_ms: None,
+        loss_source: Some("icmp".to_string()),
+        down_latency_ms: Some(15.0),
+        up_latency_ms: Some(16.0),
+        bufferbloat_grade: Some("A+".to_string()),
+        down_lat_mean_ms: None,
+        down_lat_p95_ms: None,
+        down_lat_max_ms: None,
+        down_lat_jitter_ms: None,
+        up_lat_mean_ms: None,
+        up_lat_p95_ms: None,
+        up_lat_max_ms: None,
+        up_lat_jitter_ms: None,
+        gw_idle_ms: None,
+        gw_down_ms: None,
+        gw_up_ms: None,
+        diagnosis: None,
+    };
+    let csv = render_export(&[&row], ExportFormat::Csv, false);
+    assert!(csv.contains("\"'=HYPERLINK(\"\"https://evil.example\"\")\""));
+    assert!(csv.contains(",'+evil\n"));
+    assert!(csv.contains(",A+,"));
+    assert!(csv.contains("\"FRA (Frankfurt, DE)\""));
+    assert!(csv.contains("7,2026-12-23 12:00,12.3,1.5,0.0,icmp,100.50,50.25,"));
+}
+
+#[test]
+fn test_bounded_http_response_reads() {
+    use crate::constants::read_bounded_string;
+    use crate::servers::fetch_librespeed_servers_from;
+    use crate::update::{fetch_latest_release_from, fetch_release_notes_from};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Direct helper checks: exact boundary, overflow by 1 byte, and invalid UTF-8
+    assert_eq!(
+        read_bounded_string("hello".as_bytes(), 5).as_deref(),
+        Some("hello")
+    );
+    assert_eq!(read_bounded_string("hello!".as_bytes(), 5), None);
+    assert_eq!(read_bounded_string([0xff, 0xfe].as_slice(), 8), None);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = [0u8; 2048];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (status, ctype, body): (&str, &str, Vec<u8>) = match path {
+                        "/releases/latest" => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                        "/api/releases/latest" => {
+                            let pad = "a".repeat(260 * 1024);
+                            let json = format!(r#"{{"tag_name":"v9.9.9","body":"{pad}"}}"#);
+                            ("200 OK", "application/json", json.into_bytes())
+                        }
+                        "/releases/download/v1.0.0/RELEASE_NOTES.md" => {
+                            ("200 OK", "text/plain", vec![b'x'; 260 * 1024])
+                        }
+                        "/raw/v1.0.0/CHANGELOG.md" => {
+                            let mut bytes = b"## [v1.0.0]\n- note\n".to_vec();
+                            bytes.resize(520 * 1024, b'y');
+                            ("200 OK", "text/plain", bytes)
+                        }
+                        "/api/releases/tags/v1.0.0" => {
+                            let pad = "z".repeat(260 * 1024);
+                            let json = format!(r#"{{"body":"{pad}"}}"#);
+                            ("200 OK", "application/json", json.into_bytes())
+                        }
+                        "/servers-small.json" => (
+                            "200 OK",
+                            "application/json",
+                            br#"[{"id":1,"name":"Paris, FR","server":"https://speed.example.fr/"}]"#
+                                .to_vec(),
+                        ),
+                        "/servers-huge.json" => (
+                            "200 OK",
+                            "application/json",
+                            vec![b' '; 2 * 1024 * 1024 + 64],
+                        ),
+                        _ => ("404 Not Found", "text/plain", Vec::new()),
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let base = format!("http://{addr}");
+    assert!(
+        fetch_latest_release_from(&format!("{base}/releases"), &format!("{base}/api"), 3).is_none()
+    );
+    assert!(fetch_release_notes_from(
+        &format!("{base}/releases"),
+        &format!("{base}/raw"),
+        &format!("{base}/api"),
+        "v1.0.0",
+        3,
+    )
+    .is_none());
+
+    let small = fetch_librespeed_servers_from(&format!("{base}/servers-small.json")).unwrap();
+    assert!(small.contains("speed.example.fr"));
+    assert!(fetch_librespeed_servers_from(&format!("{base}/servers-huge.json")).is_none());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}
+
+#[test]
+fn test_librespeed_catalog_url_validation_and_url_host() {
+    use crate::servers::{parse_librespeed_json, resolve_server, url_host};
+
+    let catalog_json = r#"[
+        {"id": 1, "name": "Valid Relative", "server": "//speed.example.be/backend/", "dlURL": "garbage.php", "ulURL": "empty.php", "pingURL": "empty.php"},
+        {"id": 2, "name": "Valid Port+Query", "server": "https://speed.example.org:8443/", "dlURL": "/backend/garbage.php?cors=true", "ulURL": "empty.php", "pingURL": "empty.php"},
+        {"id": 3, "name": "Valid Public IPv4", "server": "https://1.1.1.1/"},
+        {"id": 4, "name": "Valid Public IPv6", "server": "https://[2606:4700:4700::1111]/"},
+        {"id": 10, "name": "Plain HTTP", "server": "http://speed.example.com/"},
+        {"id": 11, "name": "FTP", "server": "ftp://speed.example.com/"},
+        {"id": 12, "name": "Loopback v4", "server": "https://127.0.0.1/"},
+        {"id": 13, "name": "Cloud Metadata", "server": "https://169.254.169.254/"},
+        {"id": 14, "name": "RFC1918 10", "server": "https://10.0.0.1/"},
+        {"id": 15, "name": "RFC1918 192", "server": "https://192.168.1.1/"},
+        {"id": 16, "name": "CGNAT", "server": "https://100.64.0.1/"},
+        {"id": 17, "name": "Unspecified", "server": "https://0.0.0.0/"},
+        {"id": 18, "name": "Loopback v6", "server": "https://[::1]/"},
+        {"id": 19, "name": "Link-local v6", "server": "https://[fe80::1]/"},
+        {"id": 20, "name": "ULA v6", "server": "https://[fc00::1]/"},
+        {"id": 21, "name": "v4-mapped loopback", "server": "https://[::ffff:127.0.0.1]/"},
+        {"id": 22, "name": "localhost", "server": "https://localhost/"},
+        {"id": 23, "name": "sub localhost", "server": "https://api.localhost/"},
+        {"id": 24, "name": "mDNS local", "server": "https://printer.local/"},
+        {"id": 25, "name": "GCP internal", "server": "https://metadata.google.internal/"},
+        {"id": 26, "name": "Single label", "server": "https://intranet/"},
+        {"id": 27, "name": "Octal loopback", "server": "https://0177.0.0.1/"},
+        {"id": 28, "name": "Hex loopback", "server": "https://0x7f.0.0.1/"},
+        {"id": 29, "name": "Userinfo @", "server": "https://user:pass@speed.example.com/"},
+        {"id": 30, "name": "Base traversal", "server": "https://speed.example.com/a/../b"},
+        {"id": 31, "name": "Base query", "server": "https://speed.example.com/?x=1"},
+        {"id": 32, "name": "Poisoned dlURL //", "server": "https://speed.example.com/", "dlURL": "//evil.example/g.php"},
+        {"id": 33, "name": "Poisoned dlURL scheme", "server": "https://speed.example.com/", "dlURL": "https://evil.example/g.php"},
+        {"id": 34, "name": "Poisoned dlURL traversal", "server": "https://speed.example.com/", "dlURL": "../../etc/passwd"},
+        {"id": 35, "name": "Poisoned ulURL @", "server": "https://speed.example.com/", "ulURL": "@evil.example/empty.php"},
+        {"id": 36, "name": "Poisoned pingURL CRLF", "server": "https://speed.example.com/", "pingURL": "empty.php\r\nX-Inject: 1"}
+    ]"#;
+
+    let parsed = parse_librespeed_json(catalog_json);
+    let ids: Vec<&str> = parsed.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["ls-1", "ls-2", "ls-3", "ls-4"]);
+    assert_eq!(
+        parsed[1].down_url,
+        "https://speed.example.org:8443/backend/garbage.php?cors=true"
+    );
+
+    // Explicit user-supplied local --server URL still works for self-hosted / mock testing
+    let local = resolve_server(Some("http://127.0.0.1:8080/"), None, &parsed).unwrap();
+    assert_eq!(local.host, "127.0.0.1:8080");
+    assert_eq!(local.down_url, "http://127.0.0.1:8080/garbage.php");
+
+    // url_host strips userinfo@ and query/fragment
+    assert_eq!(
+        url_host("https://user:pass@speed.example.com:8443/path?a=1#frag"),
+        "speed.example.com:8443"
+    );
+    assert_eq!(url_host("https://speed.example.com?a=1"), "speed.example.com");
+}
+
+#[test]
+fn test_local_permissions_atomic_temp_writes_and_concurrency() {
+    use crate::export::atomic_write_file;
+    use crate::history::HistoryStore;
+    use crate::update::{read_update_cache, write_update_cache, UpdateCache};
+
+    let dir = TempDir::new().unwrap();
+    let blip_home = dir.path().join(".blip");
+    std::fs::create_dir_all(&blip_home).unwrap();
+    let db_path = blip_home.join("history.db");
+
+    // Simulate an existing 0.9.x installation with default 0755/0644 permissions and saved data
+    {
+        let store = HistoryStore::open(&db_path).unwrap();
+        store
+            .save(
+                10.0,
+                100.0,
+                50.0,
+                "ISP",
+                "City",
+                "198.51.100.1",
+                "Wi-Fi",
+                "",
+                50.0,
+                25.0,
+                "FRA",
+                "cloudflare",
+            )
+            .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&blip_home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // Opening with v0.10.0 preserves rows and tightens .blip -> 0700 and history.db -> 0600
+    let reopened = HistoryStore::open(&db_path).unwrap();
+    assert_eq!(reopened.fetch_all().unwrap().len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&blip_home).unwrap().permissions().mode() & 0o777;
+        let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(db_mode, 0o600);
+    }
+
+    // Custom non-.blip parent directory permissions are NOT altered, while the DB file itself is 0600
+    let shared_dir = dir.path().join("shared_dir");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let custom_db = shared_dir.join("custom.db");
+    let _custom_store = HistoryStore::open(&custom_db).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent_mode = std::fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&custom_db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    // Pre-planted symlink at <dest>.tmp is never followed or clobbered
+    let report = dir.path().join("report.csv");
+    #[cfg(unix)]
+    let victim = {
+        use std::os::unix::fs::symlink;
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "do-not-touch").unwrap();
+        let planted_tmp = dir.path().join("report.csv.tmp");
+        symlink(&victim, &planted_tmp).unwrap();
+        victim
+    };
+    atomic_write_file(&report, "id,ping\n1,12.3\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "id,ping\n1,12.3\n");
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do-not-touch");
+
+    // Concurrent atomic writes to update.json produce valid JSON, 0600 perms, and zero stray .tmp files
+    let cache_path = blip_home.join("update.json");
+    let mut handles = Vec::new();
+    for worker in 0..8u64 {
+        let p = cache_path.clone();
+        handles.push(std::thread::spawn(move || {
+            for iter in 0..5u64 {
+                let cache = UpdateCache {
+                    checked_at: 1_700_000_000 + worker * 10 + iter,
+                    latest: format!("v0.10.{worker}"),
+                    url: Some(format!(
+                        "https://github.com/picogeeks/blip/releases/tag/v0.10.{worker}"
+                    )),
+                    notes: Some(format!("Notes from worker {worker} iter {iter}")),
+                    prompted: None,
+                    dismissed: None,
+                    remind: None,
+                };
+                write_update_cache(&cache, &p);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let parsed = read_update_cache(&cache_path).expect("concurrent update.json must stay valid");
+    assert!(parsed.latest.starts_with("v0.10."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let stray_tmps: Vec<_> = std::fs::read_dir(&blip_home)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(stray_tmps.is_empty(), "stray temp files left behind: {stray_tmps:?}");
+}
+
+#[test]
+fn test_status_line_animation_and_ellipsis() {
+    use crate::constants::{ellipsis_active_dot, spinner_frame_for};
+
+    assert_eq!(spinner_frame_for(0, true), "⠋");
+    assert_eq!(spinner_frame_for(1, true), "⠙");
+    assert_eq!(spinner_frame_for(7, true), "⠧");
+    assert_eq!(spinner_frame_for(8, true), "⠋");
+
+    assert_eq!(spinner_frame_for(0, false), "|");
+    assert_eq!(spinner_frame_for(1, false), "/");
+    assert_eq!(spinner_frame_for(2, false), "-");
+    assert_eq!(spinner_frame_for(3, false), "\\");
+    assert_eq!(spinner_frame_for(4, false), "|");
+
+    assert_eq!(ellipsis_active_dot(0), 0);
+    assert_eq!(ellipsis_active_dot(5), 0);
+    assert_eq!(ellipsis_active_dot(6), 1);
+    assert_eq!(ellipsis_active_dot(12), 2);
+    assert_eq!(ellipsis_active_dot(18), 0);
 }
 
 

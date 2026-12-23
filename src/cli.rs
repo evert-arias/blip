@@ -412,10 +412,19 @@ pub fn format_simple_result(ping_ms: f64, down_mbps: f64, up_mbps: f64) -> Strin
 }
 
 pub(crate) fn csv_escape(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    let trimmed = field.trim_start_matches(' ');
+    let needs_formula_guard = field.starts_with(['\t', '\r'])
+        || trimmed.starts_with(['=', '+', '@'])
+        || (trimmed.starts_with('-') && !trimmed.chars().all(|c| c == '-'));
+    let safe = if needs_formula_guard {
+        format!("'{field}")
     } else {
         field.to_string()
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
@@ -896,13 +905,22 @@ pub fn run_cli_test(
             } else {
                 serde_json::to_value(&final_meta).unwrap()
             };
+            let json_gateway = res.gateway.as_ref().map(|g| {
+                serde_json::json!({
+                    "ip": if privacy { serde_json::Value::Null } else { serde_json::json!(g.ip) },
+                    "idle_ms": g.idle_ms,
+                    "down_ms": g.down_ms,
+                    "up_ms": g.up_ms,
+                    "diagnosis": g.diagnosis,
+                })
+            });
             let mut payload = serde_json::json!({
                 "ok": true,
                 "version": VERSION,
                 "tested_at": tested_at,
                 "privacy_mode": privacy,
                 "saved": save_history,
-                "db_path": if save_history { Some(db_path.to_string_lossy().to_string()) } else { None },
+                "db_path": if save_history && !privacy { Some(db_path.to_string_lossy().to_string()) } else { None },
                 "ping_ms": (res.ping_ms * 10.0).round() / 10.0,
                 "ping_min_ms": round1(res.ping_min_ms),
                 "ping_max_ms": round1(res.ping_max_ms),
@@ -918,7 +936,7 @@ pub fn run_cli_test(
                 "tail_spike": blip_score.as_ref().map(|b| b.tail_spike),
                 "down_latency_stats": res.down_latency_stats,
                 "up_latency_stats": res.up_latency_stats,
-                "gateway": res.gateway,
+                "gateway": json_gateway,
                 "suitability": suitability,
                 "download_mbps": (res.down_mbps * 100.0).round() / 100.0,
                 "upload_mbps": (res.up_mbps * 100.0).round() / 100.0,
@@ -1708,7 +1726,7 @@ pub fn run_cli_history(
         let payload = serde_json::json!({
             "ok": true,
             "version": VERSION,
-            "db_path": db_path.to_string_lossy(),
+            "db_path": if privacy { serde_json::Value::Null } else { serde_json::json!(db_path.to_string_lossy()) },
             "privacy_mode": privacy,
             "server_filter": server_filter,
             "total_runs": all_rows.len(),
@@ -1847,11 +1865,49 @@ pub fn desktop_icon_path(dir_override: Option<&Path>) -> PathBuf {
 }
 
 pub fn render_desktop_entry(exec_path: &Path) -> String {
-    let raw = exec_path.to_string_lossy();
-    let exec_line = if raw.contains(' ') {
-        format!("\"{}\"", raw.replace('"', "\\\""))
+    let clean: String = exec_path
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    // FreeDesktop Desktop Entry Specification: escape '%' as '%%', and quote/escape
+    // reserved characters when any special token is present in the Exec path.
+    let pct_escaped = clean.replace('%', "%%");
+    let needs_quoting = pct_escaped.chars().any(|c| {
+        matches!(
+            c,
+            ' ' | '\t'
+                | '"'
+                | '\''
+                | '\\'
+                | '>'
+                | '<'
+                | '~'
+                | '|'
+                | '&'
+                | ';'
+                | '$'
+                | '*'
+                | '?'
+                | '#'
+                | '('
+                | ')'
+                | '`'
+        )
+    });
+    let exec_line = if needs_quoting {
+        let mut out = String::with_capacity(pct_escaped.len() + 2);
+        out.push('"');
+        for ch in pct_escaped.chars() {
+            if matches!(ch, '"' | '`' | '$' | '\\') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
     } else {
-        raw.into_owned()
+        pct_escaped
     };
     format!(
         "[Desktop Entry]\n\
@@ -1877,6 +1933,13 @@ pub fn install_desktop_entry(
         None => std::env::current_exe()
             .map_err(|e| format!("could not resolve blip executable path: {e}"))?,
     };
+    if exec_path
+        .to_string_lossy()
+        .chars()
+        .any(|c| c.is_control())
+    {
+        return Err("blip executable path contains unsupported control characters".to_string());
+    }
     let dest = desktop_entry_path(dir_override);
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)

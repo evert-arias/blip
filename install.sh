@@ -959,7 +959,10 @@ ok_row 'Binary' "$RUN_OUTPUT"
 if ! mkdir -p "$INSTALL_DIR" 2>/dev/null; then
     die "could not create $INSTALL_DIR (set BLIP_INSTALL_DIR to a writable directory)"
 fi
-STAGE_BIN="$INSTALL_DIR/.${PROG}.tmp.$$"
+if ! STAGE_BIN="$(mktemp "$INSTALL_DIR/.${PROG}.tmp.XXXXXX" 2>/dev/null)"; then
+    STAGE_BIN=""
+    die "could not stage binary in $INSTALL_DIR (set BLIP_INSTALL_DIR to a writable directory)"
+fi
 if ! cp "$TMPDIR/$ASSET" "$STAGE_BIN" 2>/dev/null \
     || ! chmod 0755 "$STAGE_BIN" 2>/dev/null \
     || ! mv -f "$STAGE_BIN" "$INSTALL_DIR/$PROG" 2>/dev/null; then
