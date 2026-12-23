@@ -20,7 +20,7 @@ use crate::config::CustomServerEntry;
 use crate::constants::{
     animate_ellipsis, build_logo_lines, cycle_glyph_mode, format_edge_node, glyph, logo_dots,
     mask_iface, pulse_bars, render_sparkline, render_sparkline_live, render_thick_bar,
-    set_nerd_font, set_unicode, size_preset_for_mb, split_legacy_iface_vpn, status_spinner_frame,
+    set_nerd_font, set_unicode, size_preset_for_mb, split_legacy_iface_vpn, status_pulse_wave,
     to_ascii, use_unicode, MASK_VISUAL, MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP,
     MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
 };
@@ -2886,8 +2886,11 @@ impl BlipTuiApp {
         };
         let status_y = area.y + thick_rows;
         let status_line = if is_animating {
+            let is_cancelling = st.status.starts_with("Cancelling");
             let (status_col, phase_key, raw_status) = if detecting_meta {
                 (colors.accent, "detecting", "Detecting network profile...")
+            } else if is_cancelling {
+                (colors.warn, "cancelling", st.status.as_str())
             } else {
                 let key = match st.phase {
                     TestPhase::Download => "download",
@@ -2896,17 +2899,27 @@ impl BlipTuiApp {
                 };
                 (bar_col, key, st.status.as_str())
             };
-            let indicator = status_spinner_frame(phase_key, self.tick);
+            let (glyphs, active_idx) = status_pulse_wave(phase_key, self.tick);
             let (base, dots) = animate_ellipsis(raw_status, self.tick);
-            let mut spans = vec![
-                Span::styled(
-                    format!("{indicator} "),
-                    Style::default()
-                        .fg(status_col)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(base, Style::default().fg(colors.white)),
-            ];
+            let active_style = Style::default()
+                .fg(status_col)
+                .add_modifier(Modifier::BOLD);
+            let dim_style = Style::default()
+                .fg(colors.muted)
+                .add_modifier(Modifier::DIM);
+            let mut spans = Vec::with_capacity(6);
+            for (i, g) in glyphs.iter().enumerate() {
+                spans.push(Span::styled(
+                    *g,
+                    if i == active_idx {
+                        active_style
+                    } else {
+                        dim_style
+                    },
+                ));
+            }
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(base, Style::default().fg(colors.white)));
             if !dots.is_empty() {
                 spans.push(Span::styled(dots, Style::default().fg(colors.muted)));
             }

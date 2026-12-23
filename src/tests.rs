@@ -2857,38 +2857,38 @@ fn test_local_permissions_atomic_temp_writes_and_concurrency() {
 
 #[test]
 fn test_status_line_animation_and_ellipsis() {
-    use crate::constants::{animate_ellipsis, status_spinner_frame_for};
+    use crate::constants::{animate_ellipsis, status_pulse_wave_for};
 
-    for phase in ["ping", "detecting", "download", "upload"] {
+    for phase in ["ping", "detecting", "cancelling", "download", "upload"] {
         for uni in [true, false] {
-            for tick in 0..16 {
-                let frame = status_spinner_frame_for(phase, tick, uni);
-                assert_eq!(
-                    frame.chars().count(),
-                    3,
-                    "phase={phase} uni={uni} tick={tick} frame={frame:?}"
-                );
+            for tick in 0..24 {
+                let (glyphs, active) = status_pulse_wave_for(phase, tick, uni);
+                assert_eq!(glyphs.len(), 3);
+                assert!(active < 3, "phase={phase} uni={uni} tick={tick} active={active}");
+                assert!(glyphs.iter().all(|g| g.chars().count() == 1));
             }
         }
     }
 
-    assert_eq!(status_spinner_frame_for("download", 0, true), "↓ ▇");
-    assert_eq!(status_spinner_frame_for("download", 2, true), "↓ ▅");
-    assert_eq!(status_spinner_frame_for("download", 4, true), "↓ ▃");
-    assert_eq!(status_spinner_frame_for("download", 6, true), "↓ ▁");
-    assert_eq!(status_spinner_frame_for("upload", 0, true), "↑ ▁");
-    assert_eq!(status_spinner_frame_for("upload", 6, true), "↑ ▇");
-    assert_eq!(status_spinner_frame_for("ping", 0, true), "●··");
-    assert_eq!(status_spinner_frame_for("ping", 2, true), "·●·");
-    assert_eq!(status_spinner_frame_for("ping", 4, true), "··●");
-    assert_eq!(status_spinner_frame_for("download", 0, false), "v #");
-    assert_eq!(status_spinner_frame_for("upload", 6, false), "^ #");
+    assert_eq!(status_pulse_wave_for("download", 0, true), (["↓", "↓", "↓"], 0));
+    assert_eq!(status_pulse_wave_for("download", 4, true), (["↓", "↓", "↓"], 1));
+    assert_eq!(status_pulse_wave_for("download", 8, true), (["↓", "↓", "↓"], 2));
+    assert_eq!(status_pulse_wave_for("upload", 0, true), (["↑", "↑", "↑"], 2));
+    assert_eq!(status_pulse_wave_for("upload", 4, true), (["↑", "↑", "↑"], 1));
+    assert_eq!(status_pulse_wave_for("upload", 8, true), (["↑", "↑", "↑"], 0));
+    assert_eq!(status_pulse_wave_for("ping", 0, true), (["●", "●", "●"], 0));
+    assert_eq!(status_pulse_wave_for("ping", 4, true), (["●", "●", "●"], 1));
+    assert_eq!(status_pulse_wave_for("ping", 8, true), (["●", "●", "●"], 2));
+    assert_eq!(status_pulse_wave_for("ping", 12, true), (["●", "●", "●"], 1));
+    assert_eq!(status_pulse_wave_for("download", 0, false), (["v", "v", "v"], 0));
+    assert_eq!(status_pulse_wave_for("upload", 0, false), (["^", "^", "^"], 2));
+    assert_eq!(status_pulse_wave_for("cancelling", 4, false), (["*", "*", "*"], 1));
 
     assert_eq!(animate_ellipsis("Testing download...", 0), ("Testing download", "."));
-    assert_eq!(animate_ellipsis("Testing download...", 4), ("Testing download", ".."));
-    assert_eq!(animate_ellipsis("Testing download...", 8), ("Testing download", "..."));
-    assert_eq!(animate_ellipsis("Testing download...", 12), ("Testing download", "."));
-    assert_eq!(animate_ellipsis("Ready", 4), ("Ready", ""));
+    assert_eq!(animate_ellipsis("Testing download...", 6), ("Testing download", ".."));
+    assert_eq!(animate_ellipsis("Testing download...", 12), ("Testing download", "..."));
+    assert_eq!(animate_ellipsis("Testing download...", 18), ("Testing download", "."));
+    assert_eq!(animate_ellipsis("Ready", 6), ("Ready", ""));
 }
 
 

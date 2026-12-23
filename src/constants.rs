@@ -106,34 +106,39 @@ pub fn pulse_bars() -> &'static [[&'static str; 3]; 4] {
     }
 }
 
-/// Fixed 3-cell phase-aware loading animation for the TUI status line.
-/// `phase_key` is one of `"ping"`, `"download"`, `"upload"`, or `"detecting"`.
-pub fn status_spinner_frame_for(phase_key: &str, tick: usize, unicode: bool) -> &'static str {
-    let idx = (tick / 2) % 4;
+/// Returns the 3-cell glyphs and the index (`0..3`) of the highlighted cell for a
+/// calm status-line pulse wave paced at ~320 ms per frame (`80 ms` tick × 4).
+/// `phase_key` is one of `"ping"`, `"download"`, `"upload"`, `"detecting"`, or `"cancelling"`.
+pub fn status_pulse_wave_for(
+    phase_key: &str,
+    tick: usize,
+    unicode: bool,
+) -> ([&'static str; 3], usize) {
+    let step = tick / 4;
     if unicode {
         match phase_key {
-            "download" => ["↓ ▇", "↓ ▅", "↓ ▃", "↓ ▁"][idx],
-            "upload" => ["↑ ▁", "↑ ▃", "↑ ▅", "↑ ▇"][idx],
-            _ => ["●··", "·●·", "··●", "·●·"][idx],
+            "download" => (["↓", "↓", "↓"], step % 3),
+            "upload" => (["↑", "↑", "↑"], 2 - (step % 3)),
+            _ => (["●", "●", "●"], [0, 1, 2, 1][step % 4]),
         }
     } else {
         match phase_key {
-            "download" => ["v #", "v =", "v -", "v ."][idx],
-            "upload" => ["^ .", "^ -", "^ =", "^ #"][idx],
-            _ => ["*..", ".*.", "..*", ".*."][idx],
+            "download" => (["v", "v", "v"], step % 3),
+            "upload" => (["^", "^", "^"], 2 - (step % 3)),
+            _ => (["*", "*", "*"], [0, 1, 2, 1][step % 4]),
         }
     }
 }
 
-pub fn status_spinner_frame(phase_key: &str, tick: usize) -> &'static str {
-    status_spinner_frame_for(phase_key, tick, use_unicode())
+pub fn status_pulse_wave(phase_key: &str, tick: usize) -> ([&'static str; 3], usize) {
+    status_pulse_wave_for(phase_key, tick, use_unicode())
 }
 
 /// Split a trailing `"..."` from a loading status message and return an animated
-/// `.` / `..` / `...` suffix paced at ~320 ms per step (`80 ms` tick × 4).
+/// `.` / `..` / `...` suffix paced at ~480 ms per step (`80 ms` tick × 6).
 pub fn animate_ellipsis(text: &str, tick: usize) -> (&str, &'static str) {
     if let Some(base) = text.strip_suffix("...") {
-        let dots = [".", "..", "..."][(tick / 4) % 3];
+        let dots = [".", "..", "..."][(tick / 6) % 3];
         (base, dots)
     } else {
         (text, "")
