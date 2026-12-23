@@ -122,17 +122,6 @@ pub fn spinner_frame(tick: usize) -> &'static str {
     spinner_frame_for(tick, use_unicode())
 }
 
-/// Split a trailing `"..."` from a loading status message and return an animated
-/// `.` / `..` / `...` suffix paced at ~480 ms per step (`80 ms` tick × 6).
-pub fn animate_ellipsis(text: &str, tick: usize) -> (&str, &'static str) {
-    if let Some(base) = text.strip_suffix("...") {
-        let dots = [".", "..", "..."][(tick / 6) % 3];
-        (base, dots)
-    } else {
-        (text, "")
-    }
-}
-
 pub const MASK_VISUAL: &str = "░░░░░░░░░░░░";
 pub const MASK_VISUAL_ASN: &str = "░░░░░░░░░░░░ (AS░░░░░)";
 pub const MASK_VISUAL_IP: &str = "░░░.░░░.░░░.░░░";

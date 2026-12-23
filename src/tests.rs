@@ -2857,7 +2857,7 @@ fn test_local_permissions_atomic_temp_writes_and_concurrency() {
 
 #[test]
 fn test_status_line_animation_and_ellipsis() {
-    use crate::constants::{animate_ellipsis, spinner_frame_for};
+    use crate::constants::spinner_frame_for;
 
     assert_eq!(spinner_frame_for(0, true), "⠋");
     assert_eq!(spinner_frame_for(1, true), "⠙");
@@ -2869,12 +2869,6 @@ fn test_status_line_animation_and_ellipsis() {
     assert_eq!(spinner_frame_for(2, false), "-");
     assert_eq!(spinner_frame_for(3, false), "\\");
     assert_eq!(spinner_frame_for(4, false), "|");
-
-    assert_eq!(animate_ellipsis("Testing download...", 0), ("Testing download", "."));
-    assert_eq!(animate_ellipsis("Testing download...", 6), ("Testing download", ".."));
-    assert_eq!(animate_ellipsis("Testing download...", 12), ("Testing download", "..."));
-    assert_eq!(animate_ellipsis("Testing download...", 18), ("Testing download", "."));
-    assert_eq!(animate_ellipsis("Ready", 6), ("Ready", ""));
 }
 
 
