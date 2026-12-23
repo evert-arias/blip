@@ -243,19 +243,8 @@ pub fn read_update_cache(path: &Path) -> Option<UpdateCache> {
 }
 
 pub fn write_update_cache(cache: &UpdateCache, path: &Path) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_file_name(format!(
-        "{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("update.json")
-    ));
     if let Ok(json) = serde_json::to_string_pretty(cache) {
-        if std::fs::write(&tmp, format!("{json}\n")).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+        let _ = crate::export::atomic_write_private_file(path, &format!("{json}\n"));
     }
 }
 

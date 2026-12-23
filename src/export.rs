@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Local;
 use serde::Serialize;
@@ -353,21 +354,110 @@ pub fn default_export_path(
     default_export_dir().join(default_export_filename(scope, selected_id, format))
 }
 
-pub fn atomic_write_file(path: &Path, content: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+pub(crate) fn set_private_dir_permissions(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_dir() {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
     }
-    let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
-        Some(name) => format!("{name}.tmp"),
-        None => "blip-export.tmp".to_string(),
-    };
-    let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.flush()?;
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_private_dir_permissions(_dir: &Path) {}
+
+#[cfg(unix)]
+pub(crate) fn set_private_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_file() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
     }
-    fs::rename(&tmp_path, path)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_private_file_permissions(_path: &Path) {}
+
+pub(crate) fn ensure_private_blip_dir(dir: &Path) -> io::Result<()> {
+    if !dir.as_os_str().is_empty() {
+        fs::create_dir_all(dir)?;
+        if dir == crate::config::blip_dir()
+            || dir.file_name().and_then(|n| n.to_str()) == Some(".blip")
+        {
+            set_private_dir_permissions(dir);
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write_file_inner(path: &Path, content: &str, private: bool) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if private {
+                ensure_private_blip_dir(parent)?;
+            } else {
+                fs::create_dir_all(parent)?;
+            }
+        }
+    }
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("blip-file");
+    let pid = std::process::id();
+
+    let (mut file, tmp_path) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = path.with_file_name(format!(".{base_name}.tmp.{pid}.{seq}"));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    created = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        created.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "failed to create unique temporary file",
+            )
+        })?
+    };
+
+    if let Err(e) = file.write_all(content.as_bytes()).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn atomic_write_file(path: &Path, content: &str) -> io::Result<()> {
+    atomic_write_file_inner(path, content, false)
+}
+
+pub(crate) fn atomic_write_private_file(path: &Path, content: &str) -> io::Result<()> {
+    atomic_write_file_inner(path, content, true)
 }

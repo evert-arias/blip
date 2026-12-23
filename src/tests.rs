@@ -2729,5 +2729,131 @@ fn test_librespeed_catalog_url_validation_and_url_host() {
     assert_eq!(url_host("https://speed.example.com?a=1"), "speed.example.com");
 }
 
+#[test]
+fn test_local_permissions_atomic_temp_writes_and_concurrency() {
+    use crate::export::atomic_write_file;
+    use crate::history::HistoryStore;
+    use crate::update::{read_update_cache, write_update_cache, UpdateCache};
+
+    let dir = TempDir::new().unwrap();
+    let blip_home = dir.path().join(".blip");
+    std::fs::create_dir_all(&blip_home).unwrap();
+    let db_path = blip_home.join("history.db");
+
+    // Simulate an existing 0.9.x installation with default 0755/0644 permissions and saved data
+    {
+        let store = HistoryStore::open(&db_path).unwrap();
+        store
+            .save(
+                10.0,
+                100.0,
+                50.0,
+                "ISP",
+                "City",
+                "198.51.100.1",
+                "Wi-Fi",
+                "",
+                50.0,
+                25.0,
+                "FRA",
+                "cloudflare",
+            )
+            .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&blip_home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // Opening with v0.10.0 preserves rows and tightens .blip -> 0700 and history.db -> 0600
+    let reopened = HistoryStore::open(&db_path).unwrap();
+    assert_eq!(reopened.fetch_all().unwrap().len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&blip_home).unwrap().permissions().mode() & 0o777;
+        let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(db_mode, 0o600);
+    }
+
+    // Custom non-.blip parent directory permissions are NOT altered, while the DB file itself is 0600
+    let shared_dir = dir.path().join("shared_dir");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let custom_db = shared_dir.join("custom.db");
+    let _custom_store = HistoryStore::open(&custom_db).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent_mode = std::fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&custom_db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    // Pre-planted symlink at <dest>.tmp is never followed or clobbered
+    let report = dir.path().join("report.csv");
+    #[cfg(unix)]
+    let victim = {
+        use std::os::unix::fs::symlink;
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "do-not-touch").unwrap();
+        let planted_tmp = dir.path().join("report.csv.tmp");
+        symlink(&victim, &planted_tmp).unwrap();
+        victim
+    };
+    atomic_write_file(&report, "id,ping\n1,12.3\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "id,ping\n1,12.3\n");
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do-not-touch");
+
+    // Concurrent atomic writes to update.json produce valid JSON, 0600 perms, and zero stray .tmp files
+    let cache_path = blip_home.join("update.json");
+    let mut handles = Vec::new();
+    for worker in 0..8u64 {
+        let p = cache_path.clone();
+        handles.push(std::thread::spawn(move || {
+            for iter in 0..5u64 {
+                let cache = UpdateCache {
+                    checked_at: 1_700_000_000 + worker * 10 + iter,
+                    latest: format!("v0.10.{worker}"),
+                    url: Some(format!(
+                        "https://github.com/picogeeks/blip/releases/tag/v0.10.{worker}"
+                    )),
+                    notes: Some(format!("Notes from worker {worker} iter {iter}")),
+                    prompted: None,
+                    dismissed: None,
+                    remind: None,
+                };
+                write_update_cache(&cache, &p);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let parsed = read_update_cache(&cache_path).expect("concurrent update.json must stay valid");
+    assert!(parsed.latest.starts_with("v0.10."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let stray_tmps: Vec<_> = std::fs::read_dir(&blip_home)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(stray_tmps.is_empty(), "stray temp files left behind: {stray_tmps:?}");
+}
+
 
 

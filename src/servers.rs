@@ -774,13 +774,7 @@ fn load_server_catalog_inner(
         fs::read_to_string(cache_path).ok()
     } else if allow_network {
         if let Some(fetched) = fetch_librespeed_servers() {
-            if let Some(parent) = cache_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp = cache_path.with_extension("tmp");
-            if fs::write(&tmp, &fetched).is_ok() {
-                let _ = fs::rename(&tmp, cache_path);
-            }
+            let _ = crate::export::atomic_write_private_file(cache_path, &fetched);
             Some(fetched)
         } else {
             fs::read_to_string(cache_path).ok()
