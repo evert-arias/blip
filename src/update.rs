@@ -404,11 +404,19 @@ pub fn fetch_latest_release_from(
             if let Ok(data) = resp.into_json::<Value>() {
                 if let Some(tag) = data.get("tag_name").and_then(|v| v.as_str()) {
                     if parse_version(tag).is_some() {
+                        let fallback_url = format!("{releases_base}/tag/{tag}");
+                        let expected_prefix = format!("{releases_base}/");
+                        let official_prefix = format!("{RELEASES_URL}/");
                         let url = data
                             .get("html_url")
                             .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("{releases_base}/tag/{tag}"));
+                            .map(str::trim)
+                            .filter(|u| {
+                                (u.starts_with(&official_prefix) && is_safe_https_url(u))
+                                    || (u.starts_with(&expected_prefix) && is_safe_url_chars(u))
+                            })
+                            .map(str::to_string)
+                            .unwrap_or(fallback_url);
                         let notes = data
                             .get("body")
                             .and_then(|v| v.as_str())
@@ -542,12 +550,13 @@ pub fn check_for_update(
     };
 
     if let Some(ref c) = cached {
+        let fallback_url = if parse_version(&c.latest).is_some() {
+            format!("{RELEASES_URL}/tag/{}", c.latest.trim())
+        } else {
+            format!("{RELEASES_URL}/latest")
+        };
         info.latest = Some(c.latest.clone());
-        info.url = Some(
-            c.url
-                .clone()
-                .unwrap_or_else(|| format!("{RELEASES_URL}/tag/{}", c.latest)),
-        );
+        info.url = Some(sanitize_release_url(c.url.as_deref(), &fallback_url));
         info.notes = c.notes.clone();
         info.checked_at = Some(c.checked_at);
         info.update_available = is_newer(&c.latest, VERSION);
@@ -567,11 +576,13 @@ pub fn check_for_update(
 /// ensuring we never display an older release's notes under the installed version heading.
 pub fn effective_release_notes_and_url(info: &UpdateInfo) -> (Option<String>, String) {
     if info.update_available {
-        let tag = info.latest.as_deref().unwrap_or("latest");
-        let url = info
-            .url
-            .clone()
-            .unwrap_or_else(|| format!("{RELEASES_URL}/tag/{tag}"));
+        let fallback = info
+            .latest
+            .as_deref()
+            .filter(|t| parse_version(t).is_some())
+            .map(|t| format!("{RELEASES_URL}/tag/{}", t.trim()))
+            .unwrap_or_else(|| format!("{RELEASES_URL}/latest"));
+        let url = sanitize_release_url(info.url.as_deref(), &fallback);
         return (info.notes.clone(), url);
     }
     let same_as_installed = info
@@ -579,18 +590,15 @@ pub fn effective_release_notes_and_url(info: &UpdateInfo) -> (Option<String>, St
         .as_deref()
         .is_some_and(|l| is_same_version(l, &info.installed));
     if same_as_installed {
-        let url = info
-            .url
-            .clone()
-            .unwrap_or_else(|| format!("{RELEASES_URL}/tag/v{}", info.installed));
+        let fallback = format!("{RELEASES_URL}/tag/v{}", info.installed);
+        let url = sanitize_release_url(info.url.as_deref(), &fallback);
         return (info.notes.clone().or_else(current_version_changelog), url);
     }
+    let fallback = format!("{RELEASES_URL}/latest");
     let url = if info.latest.is_some() {
-        info.url
-            .clone()
-            .unwrap_or_else(|| format!("{RELEASES_URL}/latest"))
+        sanitize_release_url(info.url.as_deref(), &fallback)
     } else {
-        format!("{RELEASES_URL}/latest")
+        fallback
     };
     (current_version_changelog(), url)
 }
@@ -841,10 +849,53 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     false
 }
 
+fn is_safe_url_chars(url: &str) -> bool {
+    !url.is_empty()
+        && !url.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '&' | '|' | '^' | '%' | '<' | '>' | '"' | '\'' | '\\' | '`' | ';'
+                )
+        })
+}
+
+/// Strictly validate that a URL is a well-formed `https://` URL free of control chars,
+/// whitespace, or shell metacharacters before passing it to an OS browser launcher.
+pub fn is_safe_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('.') {
+        return false;
+    }
+    is_safe_url_chars(url)
+}
+
+/// Constrain release page URLs to `https://github.com/picogeeks/blip/releases/...`,
+/// falling back to a known-good GitHub Releases URL if tampered or malformed.
+pub fn sanitize_release_url(candidate: Option<&str>, fallback: &str) -> String {
+    let prefix = format!("{RELEASES_URL}/");
+    if let Some(raw) = candidate {
+        let trimmed = raw.trim();
+        if trimmed.starts_with(&prefix) && is_safe_https_url(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
 pub fn open_url(url: &str) -> bool {
+    if !is_safe_https_url(url) {
+        return false;
+    }
     if cfg!(target_os = "windows") {
-        return Command::new("cmd")
-            .args(["/C", "start", "", url])
+        // Invoke ShellExecute via rundll32 directly rather than `cmd /C start` so no
+        // shell metacharacter parsing can ever occur.
+        return Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -869,8 +920,8 @@ pub fn open_url(url: &str) -> bool {
         {
             return true;
         }
-        return Command::new("cmd.exe")
-            .args(["/C", "start", "", url])
+        return Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -883,6 +934,69 @@ pub fn open_url(url: &str) -> bool {
     }
     Command::new("xdg-open")
         .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// Open an existing local file or directory in the OS file manager without invoking a shell.
+pub fn open_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty()
+        || !path.exists()
+        || path.to_string_lossy().chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if cfg!(target_os = "windows") {
+        return Command::new("explorer.exe")
+            .arg(&resolved)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+    }
+    if cfg!(target_os = "macos") {
+        return Command::new("open")
+            .arg(&resolved)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+    }
+    if std::env::var_os("WSL_DISTRO_NAME").is_some() {
+        if Command::new("wslview")
+            .arg(&resolved)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+        if let Ok(out) = Command::new("wslpath").arg("-w").arg(&resolved).output() {
+            if out.status.success() {
+                let win_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !win_path.is_empty() && !win_path.chars().any(|c| c.is_control()) {
+                    return Command::new("explorer.exe")
+                        .arg(&win_path)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .is_ok();
+                }
+            }
+        }
+        return false;
+    }
+    let has_gui = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if !has_gui {
+        return false;
+    }
+    Command::new("xdg-open")
+        .arg(&resolved)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

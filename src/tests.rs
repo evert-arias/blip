@@ -2365,5 +2365,73 @@ fn test_static_http_six_stream_download_avoids_range_416() {
     let _ = srv_handle.join();
 }
 
+#[test]
+fn test_release_url_validation_and_safe_openers() {
+    use crate::update::{
+        effective_release_notes_and_url, is_safe_https_url, open_path, open_url,
+        sanitize_release_url, UpdateInfo, RELEASES_URL,
+    };
+    use std::path::Path;
+
+    // Valid stable and pre-release GitHub release URLs pass
+    let stable = format!("{RELEASES_URL}/tag/v0.10.0");
+    let rc = format!("{RELEASES_URL}/tag/v0.10.0-rc.1");
+    let alpha = format!("{RELEASES_URL}/tag/v0.10.0-alpha.2");
+    assert!(is_safe_https_url(&stable));
+    assert!(is_safe_https_url(&rc));
+    assert!(is_safe_https_url(&alpha));
+    assert_eq!(sanitize_release_url(Some(&rc), &stable), rc);
+    assert_eq!(sanitize_release_url(Some(&alpha), &stable), alpha);
+
+    // Unsafe schemes, foreign hosts, shell metacharacters, and control chars are rejected
+    for bad in [
+        "http://github.com/picogeeks/blip/releases/tag/v0.10.0",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "\\\\evil.example\\share\\payload.exe",
+        "https://evil.example/picogeeks/blip/releases/tag/v0.10.0",
+        "https://github.com/picogeeks/blip/releases/tag/v0.10.0&calc",
+        "https://github.com/picogeeks/blip/releases/tag/v0.10.0|id",
+        "https://github.com/picogeeks/blip/releases/tag/v0.10.0%COMSPEC%",
+        "https://github.com/picogeeks/blip/releases/tag/v0.10.0\n",
+        "https://user@github.com/picogeeks/blip/releases/tag/v0.10.0",
+    ] {
+        assert_eq!(
+            sanitize_release_url(Some(bad), &stable),
+            stable,
+            "expected fallback for unsafe URL: {bad}"
+        );
+    }
+
+    // open_url refuses non-HTTPS and metacharacter URLs before spawning any OS command
+    assert!(!open_url("file:///tmp"));
+    assert!(!open_url("http://example.com"));
+    assert!(!open_url("https://example.com/?a=1&b=2"));
+    assert!(!open_url("https://example.com/a|b"));
+    assert!(!open_url("https://example.com/a%20b"));
+
+    // open_path refuses empty, non-existent, and control-char paths
+    assert!(!open_path(Path::new("")));
+    assert!(!open_path(Path::new("/nonexistent-blip-path-xyz")));
+    assert!(!open_path(Path::new("/tmp/bad\npath")));
+
+    // Tampered cached URL in UpdateInfo falls back cleanly to GitHub Releases tag URL
+    let tampered = UpdateInfo {
+        installed: "0.9.0".to_string(),
+        latest: Some("v0.10.0".to_string()),
+        url: Some("https://evil.example/phish&cmd".to_string()),
+        notes: Some("Release notes".to_string()),
+        update_available: true,
+        checked_at: Some(1_700_000_000),
+        stale: false,
+        cached: true,
+        prompted: None,
+        remind: false,
+        error: None,
+    };
+    let (_, resolved_url) = effective_release_notes_and_url(&tampered);
+    assert_eq!(resolved_url, format!("{RELEASES_URL}/tag/v0.10.0"));
+}
+
 
 

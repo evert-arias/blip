@@ -36,8 +36,8 @@ use crate::theme::{next_theme, normalize_theme_name, TuiColors};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
     current_version_changelog, default_update_cache_path, detect_install_channel,
-    effective_release_notes_and_url, open_url, remember_update_prompt, should_auto_prompt_update,
-    update_badge_text, upgrade_command, UpdateInfo, RELEASES_URL,
+    effective_release_notes_and_url, open_path, open_url, remember_update_prompt,
+    should_auto_prompt_update, update_badge_text, upgrade_command, UpdateInfo, RELEASES_URL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1275,7 +1275,7 @@ impl BlipTuiApp {
                     }
                     (ExportFeedback::Saved { ref path, .. }, KeyCode::Char('o' | 'O')) => {
                         if let Some(parent) = path.parent() {
-                            let _ = open_url(&parent.display().to_string());
+                            let _ = open_path(parent);
                         }
                     }
                     (ExportFeedback::Error(_), KeyCode::Char('b' | 'B') | KeyCode::Backspace) => {
