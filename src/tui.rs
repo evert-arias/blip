@@ -892,6 +892,16 @@ impl BlipTuiApp {
         }
         let preset = SIZE_PRESETS[self.size_idx];
         let base_dur = self.duration_override.unwrap_or(preset.duration_secs);
+        let default_down_bytes = if bufferbloat_mode {
+            preset.down_bytes.max(SIZE_PRESETS[2].down_bytes)
+        } else {
+            preset.down_bytes
+        };
+        let default_up_bytes = if bufferbloat_mode {
+            preset.up_bytes.max(SIZE_PRESETS[2].up_bytes)
+        } else {
+            preset.up_bytes
+        };
         let opts = TestOptions {
             duration_secs: if bufferbloat_mode {
                 base_dur.max(12)
@@ -902,11 +912,11 @@ impl BlipTuiApp {
             max_down_bytes: self
                 .max_bytes_override
                 .map(|mb| mb * 1_000_000)
-                .unwrap_or(preset.down_bytes),
+                .unwrap_or(default_down_bytes),
             max_up_bytes: self
                 .max_bytes_override
                 .map(|mb| mb * 1_000_000)
-                .unwrap_or(preset.up_bytes),
+                .unwrap_or(default_up_bytes),
             bufferbloat_mode,
         };
         let worker_runner = self.runner.clone();
@@ -947,9 +957,11 @@ impl BlipTuiApp {
                             down_lat_mean_ms: r.down_latency_stats.as_ref().map(|s| s.mean_ms),
                             down_lat_p95_ms: r.down_latency_stats.as_ref().map(|s| s.p95_ms),
                             down_lat_max_ms: r.down_latency_stats.as_ref().map(|s| s.max_ms),
+                            down_lat_jitter_ms: r.down_latency_stats.as_ref().map(|s| s.jitter_ms),
                             up_lat_mean_ms: r.up_latency_stats.as_ref().map(|s| s.mean_ms),
                             up_lat_p95_ms: r.up_latency_stats.as_ref().map(|s| s.p95_ms),
                             up_lat_max_ms: r.up_latency_stats.as_ref().map(|s| s.max_ms),
+                            up_lat_jitter_ms: r.up_latency_stats.as_ref().map(|s| s.jitter_ms),
                             gw_idle_ms: r.gateway.as_ref().and_then(|g| g.idle_ms),
                             gw_down_ms: r.gateway.as_ref().and_then(|g| g.down_ms),
                             gw_up_ms: r.gateway.as_ref().and_then(|g| g.up_ms),
@@ -3974,6 +3986,16 @@ impl BlipTuiApp {
             row.packet_loss_pct,
         );
         let score_title = match &blip_score {
+            Some(bs) if bs.tail_spike => {
+                if two_col || !is_bloat_run(row) {
+                    to_ascii(&format!(
+                        " blip Score: {} (+{:.1} ms · ▲p95) ",
+                        bs.grade, bs.basis_ms
+                    ))
+                } else {
+                    to_ascii(&format!(" {} (+{:.0}ms · ▲p95) ", bs.grade, bs.basis_ms))
+                }
+            }
             Some(bs) => format!(" blip Score: {} (+{:.1} ms) ", bs.grade, bs.basis_ms),
             None => String::new(),
         };
@@ -4165,15 +4187,32 @@ impl BlipTuiApp {
                 };
                 Some((format!("{icon}{diag}"), col))
             } else {
-                blip_score.as_ref().map(|bs| match bs.grade {
-                    "A+" | "A" | "B" => (
-                        "Smooth under load — no action needed".to_string(),
-                        colors.down,
-                    ),
-                    _ => (
-                        "Added lag under load — run [B] to check router/Wi-Fi vs. ISP".to_string(),
-                        colors.muted,
-                    ),
+                blip_score.as_ref().map(|bs| {
+                    if bs.tail_spike {
+                        let p95_txt = bs
+                            .p95_basis_ms
+                            .map(|v| format!(" (+{v:.0} ms)"))
+                            .unwrap_or_default();
+                        let icon = if uni { "▲ " } else { "! " };
+                        (
+                            format!(
+                                "{icon}p95 spikes{p95_txt} under load — run [B] to check router vs. ISP"
+                            ),
+                            colors.warn,
+                        )
+                    } else {
+                        match bs.grade {
+                            "A+" | "A" | "B" => (
+                                "Smooth under load — no action needed".to_string(),
+                                colors.down,
+                            ),
+                            _ => (
+                                "Added lag under load — run [B] to check router/Wi-Fi vs. ISP"
+                                    .to_string(),
+                                colors.muted,
+                            ),
+                        }
+                    }
                 })
             };
         let has_hint = hint_text.is_some() && inner.height >= 6;
@@ -4501,14 +4540,14 @@ impl BlipTuiApp {
                     term("Bufferbloat +Δ", "Loaded Latency minus Idle Ping; lag added when link is busy."),
                     term("Jitter", "Bounce between consecutive pings. High = choppy voice/video."),
                     term("Packet Loss", "% of probes lost (ICMP, HTTP fallback). Causes freezes."),
-                    term("p95 (95th %ile)", "Near-top loaded ping; catches spikes missed by the median."),
+                    term("p95 (95th %ile)", "Linear-interpolated loaded ping; catches tail spikes."),
                     term("Hint (Local?)", "LAN gateway probe separates router/Wi-Fi lag vs ISP queue."),
                     Line::from(""),
                     Line::from(Span::styled("  SUITABILITY THRESHOLDS", head_st)),
                     term("Web / 4K", ">=25 Mbps down, <=1% loss."),
-                    term("Calls", ">=5/3 Mbps, bloat <60 ms, jitter <25 ms, loss <1%."),
-                    term("Gaming", "Idle <50 ms, bloat <30 ms, jitter <15 ms, 0% loss."),
-                    term("SSH / RDP", "Bloat <30 ms, p95 <60 ms, jitter <20 ms, loss <0.5%."),
+                    term("Calls", ">=5/3 Mbps, idle <150, bloat <60, jit <25, loss <1%."),
+                    term("Gaming", ">=5/1 Mbps, idle <50, bloat <30, p95 <60, jit <15, 0%."),
+                    term("SSH / RDP", "Idle <100, bloat <30, p95 <60, jit <20, loss <0.5%."),
                 ]
             }
             _ => {

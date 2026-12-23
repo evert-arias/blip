@@ -495,9 +495,10 @@ fn test_compute_latency_stats() {
     assert!((loss - 0.0).abs() < 1e-6);
 
     // Consecutive diffs: |20-10|=10, |15-20|=5, |25-15|=10 -> avg = 25/3
+    // Sorted: [10, 15, 20, 25] -> even-length median = (15 + 20) / 2 = 17.5
     let (med, min, max, jit, loss) =
         compute_latency_stats(&[10.0, 20.0, 15.0, 25.0], 1).unwrap();
-    assert!((med - 20.0).abs() < 1e-6);
+    assert!((med - 17.5).abs() < 1e-6);
     assert!((min - 10.0).abs() < 1e-6);
     assert!((max - 25.0).abs() < 1e-6);
     assert!((jit - (25.0 / 3.0)).abs() < 1e-6);
@@ -545,7 +546,7 @@ fn test_history_store_migrates_legacy_db_without_delay_columns() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("legacy.db");
 
-    // Simulate pre-0.8.0 results table without the 7 new delay/loss columns.
+    // Simulate pre-0.8.0 results table without the new delay/loss/loaded-jitter columns.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -582,6 +583,8 @@ fn test_history_store_migrates_legacy_db_without_delay_columns() {
     assert_eq!(legacy_rows[0].loss_source, None);
     assert_eq!(legacy_rows[0].down_latency_ms, None);
     assert_eq!(legacy_rows[0].up_latency_ms, None);
+    assert_eq!(legacy_rows[0].down_lat_jitter_ms, None);
+    assert_eq!(legacy_rows[0].up_lat_jitter_ms, None);
 
     // Save a new row with full delay/loss/loaded metrics.
     let metrics = DelayMetrics {
@@ -592,6 +595,8 @@ fn test_history_store_migrates_legacy_db_without_delay_columns() {
         loss_source: Some("icmp".to_string()),
         down_latency_ms: Some(34.26),
         up_latency_ms: Some(49.71),
+        down_lat_jitter_ms: Some(4.26),
+        up_lat_jitter_ms: Some(6.81),
         ..Default::default()
     };
     store
@@ -621,6 +626,8 @@ fn test_history_store_migrates_legacy_db_without_delay_columns() {
     assert_eq!(all_rows[0].loss_source.as_deref(), Some("icmp"));
     assert_eq!(all_rows[0].down_latency_ms, Some(34.3));
     assert_eq!(all_rows[0].up_latency_ms, Some(49.7));
+    assert_eq!(all_rows[0].down_lat_jitter_ms, Some(4.3));
+    assert_eq!(all_rows[0].up_lat_jitter_ms, Some(6.8));
 }
 
 #[test]
@@ -669,9 +676,11 @@ fn test_check_expected_edge_and_history_server_filter() {
         down_lat_mean_ms: None,
         down_lat_p95_ms: None,
         down_lat_max_ms: None,
+        down_lat_jitter_ms: None,
         up_lat_mean_ms: None,
         up_lat_p95_ms: None,
         up_lat_max_ms: None,
+        up_lat_jitter_ms: None,
         gw_idle_ms: None,
         gw_down_ms: None,
         gw_up_ms: None,
@@ -1042,13 +1051,31 @@ fn test_compute_loaded_stats_warmup_and_p95() {
 
     let st = compute_loaded_stats(&samples, 1.2).unwrap();
     assert_eq!(st.sample_count, 20);
+    assert_eq!(st.timeout_count, 0);
     assert_eq!(st.min_ms, 20.0);
     assert_eq!(st.median_ms, 20.0);
     assert_eq!(st.max_ms, 200.0);
     assert_eq!(st.mean_ms, 29.0);
-    assert_eq!(st.p95_ms, 20.0); // ceil(0.95*20)-1 = 18
+    // Hyndman & Fan Type 7 linear interpolation: pos = 0.95 * 19 = 18.05
+    // -> 20.0 + 0.05 * (200.0 - 20.0) = 29.0
+    assert_eq!(st.p95_ms, 29.0);
 
-    // Fallback when < 10 steady-state samples exist
+    // Bloated link with only 6 steady samples (>= 4) must NOT fall back to warmup!
+    let bloated = vec![
+        (0.2, 12.0),
+        (0.6, 14.0),
+        (1.5, 400.0),
+        (2.0, 420.0),
+        (2.5, 450.0),
+        (3.0, 410.0),
+        (3.5, 430.0),
+        (4.0, 460.0),
+    ];
+    let st_bloated = compute_loaded_stats(&bloated, 1.2).unwrap();
+    assert_eq!(st_bloated.sample_count, 6);
+    assert!(st_bloated.median_ms >= 400.0);
+
+    // Fallback when < 4 steady-state samples exist
     let small = vec![(0.2, 10.0), (0.5, 30.0), (0.8, 50.0)];
     let st_small = compute_loaded_stats(&small, 1.2).unwrap();
     assert_eq!(st_small.sample_count, 3);
@@ -1116,19 +1143,24 @@ fn test_export_formats_privacy_and_atomic_write() {
         down_lat_mean_ms: Some(34.0),
         down_lat_p95_ms: Some(50.0),
         down_lat_max_ms: Some(65.0),
+        down_lat_jitter_ms: Some(4.5),
         up_lat_mean_ms: Some(70.0),
         up_lat_p95_ms: Some(95.0),
         up_lat_max_ms: Some(110.0),
+        up_lat_jitter_ms: Some(9.2),
         gw_idle_ms: Some(2.1),
         gw_down_ms: Some(3.0),
         gw_up_ms: Some(4.5),
         diagnosis: Some("Likely upstream (modem/ISP; LAN +2 ms flat)".to_string()),
     };
 
-    // CSV (unmasked) checks escaping of comma in ISP name
+    // CSV (unmasked) checks escaping of comma in ISP name & loaded jitter columns
     let csv = render_export(&[&row], ExportFormat::Csv, false);
     let mut lines = csv.lines();
-    assert!(lines.next().unwrap().starts_with("id,tested_at,ping_ms,"));
+    let hdr = lines.next().unwrap();
+    assert!(hdr.starts_with("id,tested_at,ping_ms,"));
+    assert!(hdr.contains(",down_lat_jitter_ms,"));
+    assert!(hdr.contains(",up_lat_jitter_ms,"));
     let data_line = lines.next().unwrap();
     assert!(data_line.contains("\"Acme Fiber, Inc.\""));
     assert!(data_line.contains("203.0.113.42"));
@@ -1149,6 +1181,8 @@ fn test_export_formats_privacy_and_atomic_write() {
     assert!(json.contains("\"iface\": \"Wi-Fi\""));
     assert!(json.contains("\"privacy_mode\": true"));
     assert!(json.contains("\"blip_score\": \"B\""));
+    assert!(json.contains("\"down_lat_jitter_ms\": 4.5"));
+    assert!(json.contains("\"up_lat_jitter_ms\": 9.2"));
 
     // CSV (privacy ON) leaves redacted PII fields blank
     let csv_priv = render_export(&[&row], ExportFormat::Csv, true);
@@ -1185,3 +1219,367 @@ fn test_export_formats_privacy_and_atomic_write() {
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), csv);
     assert!(!dest.with_file_name("export.csv.tmp").exists());
 }
+
+#[test]
+fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
+    use crate::engine::{parse_server_timing_ms, SpeedTestRunner, TestOptions, TestPhase};
+    use crate::servers::{ProviderKind, ServerSpec};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Unit checks on Server-Timing parser
+    assert_eq!(parse_server_timing_ms("cfRequestDuration;dur=4.75"), Some(4.75));
+    assert_eq!(
+        parse_server_timing_ms("cfL4;desc=proto, cfRequestDuration;dur=12.5, edge;dur=1"),
+        Some(12.5)
+    );
+    assert_eq!(parse_server_timing_ms("CFREQUESTDURATION;DUR=0.8"), Some(0.8));
+    assert_eq!(parse_server_timing_ms("other;dur=9.9"), None);
+    assert_eq!(parse_server_timing_ms("cfRequestDuration;dur=-3.0"), None);
+    assert_eq!(parse_server_timing_ms("cfRequestDuration;dur=bad"), None);
+
+    // Local keep-alive HTTP/1.1 mock server verifying idle warmup + 10 probes share 1 TCP socket
+    // and subtract cfRequestDuration from measured RTT.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let runner = SpeedTestRunner::new();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let idle_ping_tcp_conns = Arc::new(AtomicUsize::new(0));
+    let idle_ping_reqs = Arc::new(AtomicUsize::new(0));
+
+    let stop_bg = stop_srv.clone();
+    let state_bg = runner.state.clone();
+    let conns_bg = idle_ping_tcp_conns.clone();
+    let reqs_bg = idle_ping_reqs.clone();
+
+    let srv_handle = std::thread::spawn(move || {
+        let payload = Arc::new(vec![b'a'; 131_072]);
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = payload.clone();
+                    let state_bg = state_bg.clone();
+                    let conns_bg = conns_bg.clone();
+                    let reqs_bg = reqs_bg.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut first_on_conn = true;
+                        let mut hdr_buf = [0u8; 4096];
+                        loop {
+                            let n = match stream.read(&mut hdr_buf) {
+                                Ok(n) if n > 0 => n,
+                                _ => break,
+                            };
+                            let req_str = String::from_utf8_lossy(&hdr_buf[..n]);
+                            let first_line = req_str.lines().next().unwrap_or("");
+                            if first_line.starts_with("GET /empty") {
+                                let in_idle_ping =
+                                    state_bg.lock().unwrap().phase == TestPhase::Ping;
+                                if in_idle_ping {
+                                    if first_on_conn {
+                                        conns_bg.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    reqs_bg.fetch_add(1, Ordering::Relaxed);
+                                    // Simulate 14ms server processing reported via Server-Timing
+                                    std::thread::sleep(Duration::from_millis(14));
+                                }
+                                first_on_conn = false;
+                                if stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nServer-Timing: cfRequestDuration;dur=12.0\r\nConnection: keep-alive\r\n\r\n",
+                                    )
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            } else if first_line.starts_with("GET /down") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    payload.len()
+                                );
+                                if stream.write_all(hdr.as_bytes()).is_ok() {
+                                    let _ = stream.write_all(&payload);
+                                }
+                                break;
+                            } else if first_line.starts_with("POST /up") {
+                                let cl = req_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                let body_start =
+                                    req_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
+                                let mut rem = cl.saturating_sub(n.saturating_sub(body_start));
+                                let mut sink = [0u8; 16384];
+                                while rem > 0 {
+                                    let to_read = rem.min(sink.len());
+                                    match stream.read(&mut sink[..to_read]) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(k) => rem -= k,
+                                    }
+                                }
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = ServerSpec {
+        id: "mock-keepalive".to_string(),
+        name: "Mock KeepAlive".to_string(),
+        country: "US".to_string(),
+        location: "Localhost".to_string(),
+        provider: ProviderKind::LibreSpeed,
+        host: format!("127.0.0.1:{}", addr.port()),
+        ping_url: format!("http://127.0.0.1:{}/empty", addr.port()),
+        down_url: format!("http://127.0.0.1:{}/down", addr.port()),
+        up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+    };
+
+    let opts = TestOptions {
+        duration_secs: 2,
+        streams: Some(2),
+        max_down_bytes: 2_000_000,
+        max_up_bytes: 2_000_000,
+        bufferbloat_mode: false,
+    };
+    let res = runner.run_test_with_options(&server, opts).unwrap();
+
+    // Warmup + 10 timed probes = 11 requests all reusing a single warm keep-alive socket!
+    assert_eq!(idle_ping_reqs.load(Ordering::Relaxed), 11);
+    assert_eq!(idle_ping_tcp_conns.load(Ordering::Relaxed), 1);
+    // 14ms simulated server sleep minus 12ms Server-Timing -> ~2ms network RTT (< 10ms)
+    assert!(
+        res.ping_ms < 10.0,
+        "expected Server-Timing subtraction to keep ping_ms < 10ms, got {}",
+        res.ping_ms
+    );
+    // Honest TLS reporting for plain http://
+    assert_eq!(runner.snapshot().tls_version, "Plaintext");
+    assert!(res.upload_server.is_none());
+
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+}
+
+#[test]
+fn test_resolve_packet_loss_blocked_icmp_fallback() {
+    use crate::engine::resolve_packet_loss;
+
+    // 100% ICMP loss while HTTP probes succeeded -> firewall blocked ICMP, fall back to HTTP
+    assert_eq!(resolve_packet_loss(Some(100.0), 0.0), (0.0, "http".to_string()));
+    assert_eq!(resolve_packet_loss(Some(100.0), 10.0), (10.0, "http".to_string()));
+    // Real total outage (both ICMP and HTTP 100% loss) -> keep ICMP
+    assert_eq!(resolve_packet_loss(Some(100.0), 100.0), (100.0, "icmp".to_string()));
+    // Reachable ICMP with partial loss -> trust wire-level ICMP
+    assert_eq!(resolve_packet_loss(Some(5.0), 0.0), (5.0, "icmp".to_string()));
+    assert_eq!(resolve_packet_loss(Some(0.0), 0.0), (0.0, "icmp".to_string()));
+    // No ICMP available -> fall back to HTTP
+    assert_eq!(resolve_packet_loss(None, 20.0), (20.0, "http".to_string()));
+}
+
+#[test]
+fn test_early_cap_steady_state_excludes_warmup() {
+    use crate::engine::compute_steady_state_mbps_with_warmup;
+
+    // Simulate a multi-gigabit link hitting safety cap at t = 1.9s:
+    // 10 slow-start slices (t < 1.2s at 200 Mbps) + 7 steady slices (t >= 1.2s at 2000 Mbps).
+    let mut slices = Vec::new();
+    for i in 1..=10 {
+        slices.push((i as f64 * 0.1, 200.0));
+    }
+    for i in 0..7 {
+        slices.push((1.2 + i as f64 * 0.1, 2000.0));
+    }
+    let mbps = compute_steady_state_mbps_with_warmup(&slices, 200_000_000, 1.9, 1.2);
+    assert!(
+        (mbps - 2000.0).abs() < 1e-6,
+        "expected steady-state 2000 Mbps without slow-start dilution, got {mbps}"
+    );
+
+    // Very short capped run (< 1.2s total): skip initial 30% slow-start ramp-up
+    let short_slices = vec![
+        (0.1, 100.0),
+        (0.2, 200.0),
+        (0.3, 1000.0),
+        (0.4, 1000.0),
+        (0.5, 1000.0),
+        (0.6, 1000.0),
+        (0.7, 1000.0),
+        (0.8, 1000.0),
+    ];
+    let short_mbps = compute_steady_state_mbps_with_warmup(&short_slices, 80_000_000, 0.8, 1.2);
+    assert!(
+        (short_mbps - 1000.0).abs() < 1e-6,
+        "expected 30% ramp-up skip to yield 1000 Mbps, got {short_mbps}"
+    );
+}
+
+#[test]
+fn test_upload_helpers_incompressible_and_chunk_sizing() {
+    use crate::engine::{adaptive_upload_chunk_bytes, generate_incompressible_buf};
+    use std::collections::HashSet;
+
+    let buf = generate_incompressible_buf(65_536);
+    assert_eq!(buf.len(), 65_536);
+    let distinct: HashSet<u8> = buf.iter().copied().collect();
+    assert!(
+        distinct.len() > 240,
+        "expected near-uniform byte distribution, got {} distinct bytes",
+        distinct.len()
+    );
+    // Ensure not trivially repeating every 256 bytes
+    assert_ne!(&buf[0..32], &buf[256..288]);
+
+    // Throughput-scaled upload chunk sizes (decimal SI bytes)
+    assert_eq!(adaptive_upload_chunk_bytes(2.0, false), 512_000);
+    assert_eq!(adaptive_upload_chunk_bytes(20.0, false), 1_000_000);
+    assert_eq!(adaptive_upload_chunk_bytes(80.0, false), 4_000_000);
+    assert_eq!(adaptive_upload_chunk_bytes(300.0, false), 8_000_000);
+    assert_eq!(adaptive_upload_chunk_bytes(1000.0, false), 16_000_000);
+    // Postman Echo caps at 1 MB
+    assert_eq!(adaptive_upload_chunk_bytes(1000.0, true), 1_000_000);
+}
+
+#[test]
+fn test_percentile_interpolation_and_timeout_accounting() {
+    use crate::bufferbloat::{
+        compute_loaded_stats_with_timeouts, median_sorted, percentile_sorted,
+    };
+
+    assert!((median_sorted(&[10.0, 20.0, 30.0]) - 20.0).abs() < 1e-6);
+    assert!((median_sorted(&[10.0, 20.0, 30.0, 40.0]) - 25.0).abs() < 1e-6);
+
+    // For n = 10, Type 7 linear interpolation p95 is strictly below max (never collapses to max)
+    let ten = [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 110.0];
+    let p95_ten = percentile_sorted(&ten, 0.95);
+    // pos = 0.95 * 9 = 8.55 -> 10 + 0.55 * 100 = 65.0
+    assert!((p95_ten - 65.0).abs() < 1e-6);
+
+    let samples = vec![
+        (1.5, 40.0),
+        (2.0, 50.0),
+        (2.5, 60.0),
+        (3.0, 5000.0), // recorded timeout spike
+    ];
+    let st = compute_loaded_stats_with_timeouts(&samples, 1.2, 1).unwrap();
+    assert_eq!(st.timeout_count, 1);
+    assert_eq!(st.sample_count, 4);
+    assert_eq!(st.max_ms, 5000.0);
+}
+
+#[test]
+fn test_diagnose_bufferbloat_mixed_and_directional() {
+    use crate::bufferbloat::{diagnose_bufferbloat, diagnose_bufferbloat_directional};
+
+    // Mixed: router added +35 ms, ISP added +265 ms (total +300 ms) -> MUST say Mixed, NOT "ISP looks fine"
+    let mixed = diagnose_bufferbloat(Some(2.0), Some(37.0), Some(3.0), Some(300.0), true);
+    assert!(
+        mixed.contains("Mixed"),
+        "expected Mixed diagnosis when both router and ISP lag, got: {mixed}"
+    );
+    assert!(!mixed.contains("ISP looks fine"));
+
+    // Local dominant: router added +80 ms out of +90 ms total -> Likely local (ISP looks fine)
+    let local = diagnose_bufferbloat(Some(2.0), Some(82.0), Some(3.0), Some(90.0), false);
+    assert!(local.contains("Likely local"));
+    assert!(local.contains("ISP looks fine"));
+
+    // Directional accuracy: download had +10ms internet bloat & +43ms Wi-Fi gw hiccup,
+    // while upload had +150ms internet bloat & +1ms gw -> worst direction is upload -> Likely upstream!
+    let dir_up = diagnose_bufferbloat_directional(
+        Some(2.0),
+        Some(45.0),
+        Some(3.0),
+        Some(10.0),
+        Some(150.0),
+        true,
+    );
+    assert!(
+        dir_up.contains("Likely upstream"),
+        "expected directional diagnosis to inspect gw_up for upload bloat, got: {dir_up}"
+    );
+}
+
+#[test]
+fn test_suitability_idle_gaming_p95_and_missing_bloat() {
+    use crate::bufferbloat::{compute_blip_score, compute_suitability, Rating};
+
+    // GEO satellite: fast bandwidth, 0% loss, 0 bloat, but 650 ms idle ping -> Calls & SSH/RDP Poor
+    let sat = compute_suitability(150.0, 25.0, 650.0, Some(5.0), Some(5.0), Some(10.0), Some(3.0), Some(0.0));
+    assert_eq!(sat.web_streaming.rating, Rating::Good);
+    assert_eq!(sat.calls.rating, Rating::Poor);
+    assert!(sat.calls.reason.as_deref().unwrap_or("").contains("idle"));
+    assert_eq!(sat.gaming.rating, Rating::Poor);
+    assert_eq!(sat.remote_shell.rating, Rating::Poor);
+    assert!(sat.remote_shell.reason.as_deref().unwrap_or("").contains("idle"));
+
+    // Gaming requires minimum bandwidth (>= 5/1 Mbps) and low p95 bloat (< 60 ms)
+    let slow_game = compute_suitability(1.0, 0.3, 15.0, Some(5.0), Some(5.0), Some(10.0), Some(1.0), Some(0.0));
+    assert_eq!(slow_game.gaming.rating, Rating::Poor);
+    let spiky_game = compute_suitability(200.0, 50.0, 15.0, Some(10.0), Some(12.0), Some(85.0), Some(2.0), Some(0.0));
+    assert_eq!(spiky_game.gaming.rating, Rating::Fair);
+    assert!(spiky_game.gaming.reason.as_deref().unwrap_or("").contains("p95"));
+
+    // Missing loaded latency discloses "bloat n/a" on latency-sensitive apps instead of silent Good
+    let no_bloat = compute_suitability(300.0, 100.0, 15.0, None, None, None, Some(2.0), Some(0.0));
+    assert_eq!(no_bloat.calls.rating, Rating::Good);
+    assert_eq!(no_bloat.calls.reason.as_deref(), Some("bloat n/a"));
+    assert_eq!(no_bloat.gaming.reason.as_deref(), Some("bloat n/a"));
+    assert_eq!(no_bloat.remote_shell.reason.as_deref(), Some("bloat n/a"));
+
+    // Rounding consistency between live unrounded floats and DB-reloaded 1-decimal floats at cutoff
+    let live = compute_blip_score(10.04, Some(15.01), None, None, None).unwrap();
+    let db = compute_blip_score(10.0, Some(15.0), None, None, None).unwrap();
+    assert_eq!(live.grade, db.grade);
+    assert_eq!(live.basis_ms, db.basis_ms);
+}
+
+#[test]
+fn test_linux_proc_route_lowest_metric_and_parse_all_ping_rtts() {
+    use crate::engine::{parse_all_ping_rtts, parse_linux_proc_route_gateway};
+
+    // Wi-Fi (metric 600, 192.168.2.1 = 0102A8C0) listed BEFORE Ethernet (metric 100, 192.168.1.1 = 0101A8C0)
+    let proc_route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask
+wlan0\t00000000\t0102A8C0\t0003\t0\t0\t600\t00000000
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000
+";
+    assert_eq!(
+        parse_linux_proc_route_gateway(proc_route),
+        Some("192.168.1.1".to_string())
+    );
+
+    let multi_ping = "\
+64 bytes from 192.168.1.1: icmp_seq=1 ttl=64 time=1.82 ms
+64 bytes from 192.168.1.1: icmp_seq=2 ttl=64 time=2.15 ms
+64 bytes from 192.168.1.1: icmp_seq=3 ttl=64 time=1.95 ms
+--- 192.168.1.1 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss
+";
+    assert_eq!(parse_all_ping_rtts(multi_ping), vec![1.82, 2.15, 1.95]);
+}
+

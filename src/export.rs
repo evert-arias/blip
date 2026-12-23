@@ -83,10 +83,12 @@ pub struct ExportRow {
     pub down_lat_mean_ms: Option<f64>,
     pub down_lat_p95_ms: Option<f64>,
     pub down_lat_max_ms: Option<f64>,
+    pub down_lat_jitter_ms: Option<f64>,
     pub up_lat_ms: Option<f64>,
     pub up_lat_mean_ms: Option<f64>,
     pub up_lat_p95_ms: Option<f64>,
     pub up_lat_max_ms: Option<f64>,
+    pub up_lat_jitter_ms: Option<f64>,
     pub gw_idle_ms: Option<f64>,
     pub gw_down_ms: Option<f64>,
     pub gw_up_ms: Option<f64>,
@@ -109,7 +111,7 @@ struct ExportPayload {
     results: Vec<ExportRow>,
 }
 
-const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,iface,vpn,edge,server";
+const CSV_HEADER: &str = "id,tested_at,ping_ms,jitter_ms,packet_loss_pct,loss_source,download_mbps,upload_mbps,down_mb,up_mb,blip_score,down_bloat_ms,up_bloat_ms,down_lat_ms,down_lat_mean_ms,down_lat_p95_ms,down_lat_max_ms,down_lat_jitter_ms,up_lat_ms,up_lat_mean_ms,up_lat_p95_ms,up_lat_max_ms,up_lat_jitter_ms,gw_idle_ms,gw_down_ms,gw_up_ms,diagnosis,isp,location,ip,iface,vpn,edge,server";
 
 pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
     let score_obj = compute_blip_score(
@@ -168,10 +170,12 @@ pub fn normalize_export_row(row: &HistoryRow, privacy: bool) -> ExportRow {
         down_lat_mean_ms: row.down_lat_mean_ms,
         down_lat_p95_ms: row.down_lat_p95_ms,
         down_lat_max_ms: row.down_lat_max_ms,
+        down_lat_jitter_ms: row.down_lat_jitter_ms,
         up_lat_ms: row.up_latency_ms,
         up_lat_mean_ms: row.up_lat_mean_ms,
         up_lat_p95_ms: row.up_lat_p95_ms,
         up_lat_max_ms: row.up_lat_max_ms,
+        up_lat_jitter_ms: row.up_lat_jitter_ms,
         gw_idle_ms: row.gw_idle_ms,
         gw_down_ms: row.gw_down_ms,
         gw_up_ms: row.gw_up_ms,
@@ -196,7 +200,7 @@ fn render_csv(rows: &[ExportRow]) -> String {
     out.push('\n');
     for r in rows {
         let line = format!(
-            "{},{},{:.1},{},{},{},{:.2},{:.2},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.1},{},{},{},{:.2},{:.2},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.id,
             csv_escape(&r.tested_at),
             r.ping_ms,
@@ -214,10 +218,12 @@ fn render_csv(rows: &[ExportRow]) -> String {
             fmt_opt_f64(r.down_lat_mean_ms, 1),
             fmt_opt_f64(r.down_lat_p95_ms, 1),
             fmt_opt_f64(r.down_lat_max_ms, 1),
+            fmt_opt_f64(r.down_lat_jitter_ms, 1),
             fmt_opt_f64(r.up_lat_ms, 1),
             fmt_opt_f64(r.up_lat_mean_ms, 1),
             fmt_opt_f64(r.up_lat_p95_ms, 1),
             fmt_opt_f64(r.up_lat_max_ms, 1),
+            fmt_opt_f64(r.up_lat_jitter_ms, 1),
             fmt_opt_f64(r.gw_idle_ms, 1),
             fmt_opt_f64(r.gw_down_ms, 1),
             fmt_opt_f64(r.gw_up_ms, 1),

@@ -501,15 +501,25 @@ pub fn run_cli_test(
     } else {
         base_dur
     };
+    let default_down_bytes = if bufferbloat_mode {
+        preset.down_bytes.max(SIZE_PRESETS[2].down_bytes)
+    } else {
+        preset.down_bytes
+    };
+    let default_up_bytes = if bufferbloat_mode {
+        preset.up_bytes.max(SIZE_PRESETS[2].up_bytes)
+    } else {
+        preset.up_bytes
+    };
     let opts = TestOptions {
         duration_secs: dur,
         streams: streams_override,
         max_down_bytes: max_bytes_override
             .map(|mb| mb * 1_000_000)
-            .unwrap_or(preset.down_bytes),
+            .unwrap_or(default_down_bytes),
         max_up_bytes: max_bytes_override
             .map(|mb| mb * 1_000_000)
-            .unwrap_or(preset.up_bytes),
+            .unwrap_or(default_up_bytes),
         bufferbloat_mode,
     };
     let runner = SpeedTestRunner::new();
@@ -768,9 +778,11 @@ pub fn run_cli_test(
                 down_lat_mean_ms: res.down_latency_stats.as_ref().map(|s| s.mean_ms),
                 down_lat_p95_ms: res.down_latency_stats.as_ref().map(|s| s.p95_ms),
                 down_lat_max_ms: res.down_latency_stats.as_ref().map(|s| s.max_ms),
+                down_lat_jitter_ms: res.down_latency_stats.as_ref().map(|s| s.jitter_ms),
                 up_lat_mean_ms: res.up_latency_stats.as_ref().map(|s| s.mean_ms),
                 up_lat_p95_ms: res.up_latency_stats.as_ref().map(|s| s.p95_ms),
                 up_lat_max_ms: res.up_latency_stats.as_ref().map(|s| s.max_ms),
+                up_lat_jitter_ms: res.up_latency_stats.as_ref().map(|s| s.jitter_ms),
                 gw_idle_ms: res.gateway.as_ref().and_then(|g| g.idle_ms),
                 gw_down_ms: res.gateway.as_ref().and_then(|g| g.down_ms),
                 gw_up_ms: res.gateway.as_ref().and_then(|g| g.up_ms),
@@ -828,7 +840,7 @@ pub fn run_cli_test(
             } else {
                 serde_json::to_value(&final_meta).unwrap()
             };
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "ok": true,
                 "version": VERSION,
                 "tested_at": tested_at,
@@ -846,6 +858,8 @@ pub fn run_cli_test(
                 "blip_score": blip_score.as_ref().map(|b| b.grade),
                 "down_bloat_ms": blip_score.as_ref().and_then(|b| b.down_bloat_ms),
                 "up_bloat_ms": blip_score.as_ref().and_then(|b| b.up_bloat_ms),
+                "p95_bloat_ms": blip_score.as_ref().and_then(|b| b.p95_basis_ms),
+                "tail_spike": blip_score.as_ref().map(|b| b.tail_spike),
                 "down_latency_stats": res.down_latency_stats,
                 "up_latency_stats": res.up_latency_stats,
                 "gateway": res.gateway,
@@ -866,6 +880,16 @@ pub fn run_cli_test(
                 "edge_matched": edge_matched,
                 "profile": json_profile,
             });
+            if let Some(ref up_srv) = res.upload_server {
+                if let Some(obj) = payload.as_object_mut() {
+                    let val = if privacy {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(up_srv)
+                    };
+                    obj.insert("upload_server".to_string(), val);
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             return 0;
         }
@@ -927,10 +951,19 @@ pub fn run_cli_test(
             _ => "warn",
         };
         let score_txt = format!("blip Score: {} (+{:.1} ms)", bs.grade, bs.basis_ms);
+        let spike_suffix = if bs.tail_spike {
+            match bs.p95_basis_ms {
+                Some(p95) => format!(" · p95 spikes (+{p95:.0} ms)"),
+                None => " · p95 tail spikes".to_string(),
+            }
+        } else {
+            String::new()
+        };
         println!(
-            "  {}  {}",
+            "  {}  {}{}",
             out.style(&score_txt, &[score_col, "bold"]),
-            out.style(bs.summary, &["muted"])
+            out.style(bs.summary, &["muted"]),
+            out.style(&to_ascii(&spike_suffix), &["warn", "bold"])
         );
     }
     let uni = crate::constants::use_unicode();
@@ -950,6 +983,18 @@ pub fn run_cli_test(
             "  {}  {}",
             out.style("Diagnosis:", &["muted"]),
             out.style(&gw.diagnosis, &["accent"])
+        );
+    }
+    if let Some(ref up_srv) = res.upload_server {
+        let note = if privacy {
+            "Upload used a cross-host fallback endpoint".to_string()
+        } else {
+            format!("Upload used cross-host fallback ({up_srv})")
+        };
+        println!(
+            "  {}  {}",
+            out.style("Note:", &["muted"]),
+            out.style(&note, &["muted"])
         );
     }
     let _ = Rating::Good;
@@ -1279,8 +1324,25 @@ pub fn run_cli_history(
         jitter_ms: Option<f64>,
         packet_loss_pct: Option<f64>,
         loss_source: Option<String>,
+        blip_score: Option<String>,
+        down_bloat_ms: Option<f64>,
+        up_bloat_ms: Option<f64>,
+        p95_bloat_ms: Option<f64>,
+        tail_spike: Option<bool>,
         down_latency_ms: Option<f64>,
+        down_lat_mean_ms: Option<f64>,
+        down_lat_p95_ms: Option<f64>,
+        down_lat_max_ms: Option<f64>,
+        down_lat_jitter_ms: Option<f64>,
         up_latency_ms: Option<f64>,
+        up_lat_mean_ms: Option<f64>,
+        up_lat_p95_ms: Option<f64>,
+        up_lat_max_ms: Option<f64>,
+        up_lat_jitter_ms: Option<f64>,
+        gw_idle_ms: Option<f64>,
+        gw_down_ms: Option<f64>,
+        gw_up_ms: Option<f64>,
+        diagnosis: Option<String>,
         download_mbps: f64,
         upload_mbps: f64,
         down_mb: f64,
@@ -1294,63 +1356,87 @@ pub fn run_cli_history(
         ip: Option<String>,
     }
 
+    let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
     let formatted: Vec<FormattedRow> = shown_rows
         .iter()
         .map(|r| {
             let (clean_iface, clean_vpn) = split_legacy_iface_vpn(&r.iface, &r.vpn);
-            if privacy {
+            let score_obj = compute_blip_score(
+                r.ping_ms,
+                r.down_latency_ms,
+                r.up_latency_ms,
+                r.down_lat_p95_ms,
+                r.up_lat_p95_ms,
+            );
+            let blip_score = r
+                .bufferbloat_grade
+                .clone()
+                .or_else(|| score_obj.as_ref().map(|b| b.grade.to_string()));
+            let (iface, vpn, edge, server, isp, location, ip) = if privacy {
                 let media = iface_media_type(&clean_iface);
-                FormattedRow {
-                    id: r.id,
-                    tested_at: r.tested_at.clone(),
-                    ping_ms: (r.ping_ms * 10.0).round() / 10.0,
-                    ping_min_ms: r.ping_min_ms.map(|v| (v * 10.0).round() / 10.0),
-                    ping_max_ms: r.ping_max_ms.map(|v| (v * 10.0).round() / 10.0),
-                    jitter_ms: r.jitter_ms.map(|v| (v * 10.0).round() / 10.0),
-                    packet_loss_pct: r.packet_loss_pct.map(|v| (v * 10.0).round() / 10.0),
-                    loss_source: r.loss_source.clone(),
-                    down_latency_ms: r.down_latency_ms.map(|v| (v * 10.0).round() / 10.0),
-                    up_latency_ms: r.up_latency_ms.map(|v| (v * 10.0).round() / 10.0),
-                    download_mbps: (r.download_mbps * 100.0).round() / 100.0,
-                    upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
-                    down_mb: (r.down_mb * 10.0).round() / 10.0,
-                    up_mb: (r.up_mb * 10.0).round() / 10.0,
-                    iface: if media.is_empty() { None } else { Some(media) },
-                    vpn: None,
-                    edge: None,
-                    server: None,
-                    isp: None,
-                    location: None,
-                    ip: None,
-                }
+                (
+                    if media.is_empty() { None } else { Some(media) },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             } else {
-                FormattedRow {
-                    id: r.id,
-                    tested_at: r.tested_at.clone(),
-                    ping_ms: (r.ping_ms * 10.0).round() / 10.0,
-                    ping_min_ms: r.ping_min_ms.map(|v| (v * 10.0).round() / 10.0),
-                    ping_max_ms: r.ping_max_ms.map(|v| (v * 10.0).round() / 10.0),
-                    jitter_ms: r.jitter_ms.map(|v| (v * 10.0).round() / 10.0),
-                    packet_loss_pct: r.packet_loss_pct.map(|v| (v * 10.0).round() / 10.0),
-                    loss_source: r.loss_source.clone(),
-                    down_latency_ms: r.down_latency_ms.map(|v| (v * 10.0).round() / 10.0),
-                    up_latency_ms: r.up_latency_ms.map(|v| (v * 10.0).round() / 10.0),
-                    download_mbps: (r.download_mbps * 100.0).round() / 100.0,
-                    upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
-                    down_mb: (r.down_mb * 10.0).round() / 10.0,
-                    up_mb: (r.up_mb * 10.0).round() / 10.0,
-                    iface: Some(clean_iface),
-                    vpn: if clean_vpn.is_empty() {
+                (
+                    Some(clean_iface),
+                    if clean_vpn.is_empty() {
                         None
                     } else {
                         Some(clean_vpn)
                     },
-                    edge: Some(format_edge_node(&r.edge, false)),
-                    server: Some(r.server.clone()),
-                    isp: Some(r.isp.clone()),
-                    location: Some(r.location.clone()),
-                    ip: Some(r.ip.clone()),
-                }
+                    Some(format_edge_node(&r.edge, false)),
+                    Some(r.server.clone()),
+                    Some(r.isp.clone()),
+                    Some(r.location.clone()),
+                    Some(r.ip.clone()),
+                )
+            };
+            FormattedRow {
+                id: r.id,
+                tested_at: r.tested_at.clone(),
+                ping_ms: (r.ping_ms * 10.0).round() / 10.0,
+                ping_min_ms: round1(r.ping_min_ms),
+                ping_max_ms: round1(r.ping_max_ms),
+                jitter_ms: round1(r.jitter_ms),
+                packet_loss_pct: round1(r.packet_loss_pct),
+                loss_source: r.loss_source.clone(),
+                blip_score,
+                down_bloat_ms: score_obj.as_ref().and_then(|b| b.down_bloat_ms),
+                up_bloat_ms: score_obj.as_ref().and_then(|b| b.up_bloat_ms),
+                p95_bloat_ms: score_obj.as_ref().and_then(|b| b.p95_basis_ms),
+                tail_spike: score_obj.as_ref().map(|b| b.tail_spike),
+                down_latency_ms: round1(r.down_latency_ms),
+                down_lat_mean_ms: round1(r.down_lat_mean_ms),
+                down_lat_p95_ms: round1(r.down_lat_p95_ms),
+                down_lat_max_ms: round1(r.down_lat_max_ms),
+                down_lat_jitter_ms: round1(r.down_lat_jitter_ms),
+                up_latency_ms: round1(r.up_latency_ms),
+                up_lat_mean_ms: round1(r.up_lat_mean_ms),
+                up_lat_p95_ms: round1(r.up_lat_p95_ms),
+                up_lat_max_ms: round1(r.up_lat_max_ms),
+                up_lat_jitter_ms: round1(r.up_lat_jitter_ms),
+                gw_idle_ms: round1(r.gw_idle_ms),
+                gw_down_ms: round1(r.gw_down_ms),
+                gw_up_ms: round1(r.gw_up_ms),
+                diagnosis: r.diagnosis.clone(),
+                download_mbps: (r.download_mbps * 100.0).round() / 100.0,
+                upload_mbps: (r.upload_mbps * 100.0).round() / 100.0,
+                down_mb: (r.down_mb * 10.0).round() / 10.0,
+                up_mb: (r.up_mb * 10.0).round() / 10.0,
+                iface,
+                vpn,
+                edge,
+                server,
+                isp,
+                location,
+                ip,
             }
         })
         .collect();
