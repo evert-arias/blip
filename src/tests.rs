@@ -929,6 +929,7 @@ fn test_multistream_mock_server_and_cancel() {
                 Ok((mut stream, _)) => {
                     let payload = payload.clone();
                     std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                         let mut hdr_buf = [0u8; 4096];
                         let n = match stream.read(&mut hdr_buf) {
@@ -1310,6 +1311,7 @@ fn test_idle_ping_reuses_warm_keepalive_and_server_timing() {
                     let conns_bg = conns_bg.clone();
                     let reqs_bg = reqs_bg.clone();
                     std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut first_on_conn = true;
                         let mut hdr_buf = [0u8; 4096];
@@ -1831,6 +1833,7 @@ fn test_static_http_ping_handles_servers_that_drop_head() {
                     let head_bg = head_bg.clone();
                     let range_bg = range_bg.clone();
                     std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut hdr_buf = [0u8; 4096];
                         loop {
@@ -1980,6 +1983,7 @@ fn test_update_http_redirect_and_notes_fallback_mock_server() {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 4096];
                         let n = match stream.read(&mut buf) {
@@ -2225,6 +2229,7 @@ fn test_static_http_six_stream_download_avoids_range_416() {
                     let payload = payload.clone();
                     let range_bg = range_bg.clone();
                     std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut hdr_buf = [0u8; 4096];
                         loop {
