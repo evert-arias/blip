@@ -122,6 +122,12 @@ pub fn spinner_frame(tick: usize) -> &'static str {
     spinner_frame_for(tick, use_unicode())
 }
 
+/// Active dot index (`0..3`) for the subtle fixed-width `...` sweep on the
+/// TUI status line, paced at ~480 ms per step (`80 ms` tick × 6).
+pub fn ellipsis_active_dot(tick: usize) -> usize {
+    (tick / 6) % 3
+}
+
 pub const MASK_VISUAL: &str = "░░░░░░░░░░░░";
 pub const MASK_VISUAL_ASN: &str = "░░░░░░░░░░░░ (AS░░░░░)";
 pub const MASK_VISUAL_IP: &str = "░░░.░░░.░░░.░░░";

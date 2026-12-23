@@ -18,10 +18,11 @@ use ratatui::{Frame, Terminal};
 use crate::bufferbloat::{compute_blip_score, compute_suitability, Rating};
 use crate::config::CustomServerEntry;
 use crate::constants::{
-    build_logo_lines, cycle_glyph_mode, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars,
-    render_sparkline, render_sparkline_live, render_thick_bar, set_nerd_font, set_unicode,
-    size_preset_for_mb, split_legacy_iface_vpn, spinner_frame, to_ascii, use_unicode, MASK_VISUAL,
-    MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP, MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
+    build_logo_lines, cycle_glyph_mode, ellipsis_active_dot, format_edge_node, glyph, logo_dots,
+    mask_iface, pulse_bars, render_sparkline, render_sparkline_live, render_thick_bar,
+    set_nerd_font, set_unicode, size_preset_for_mb, split_legacy_iface_vpn, spinner_frame,
+    to_ascii, use_unicode, MASK_VISUAL, MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP,
+    MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase, TestResult};
 use crate::export::{
@@ -2893,23 +2894,29 @@ impl BlipTuiApp {
             } else {
                 (bar_col, st.status.as_str())
             };
-            let base = raw_status.strip_suffix("...").unwrap_or(raw_status);
-            let spinner = spinner_frame(self.tick);
-            Line::from(vec![
-                Span::styled(
-                    to_ascii("● "),
-                    Style::default()
-                        .fg(status_col)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(base, Style::default().fg(colors.white)),
-                Span::styled(
-                    format!(" {spinner}"),
-                    Style::default()
-                        .fg(status_col)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ])
+            let dot = if self.testing { "◉" } else { "●" };
+            let mut spans = vec![Span::styled(
+                to_ascii(&format!("{dot} ")),
+                Style::default()
+                    .fg(status_col)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if let Some(base) = raw_status.strip_suffix("...") {
+                spans.push(Span::styled(base, Style::default().fg(colors.white)));
+                let active_dot = ellipsis_active_dot(self.tick);
+                let bright = Style::default()
+                    .fg(status_col)
+                    .add_modifier(Modifier::BOLD);
+                let dim = Style::default()
+                    .fg(colors.muted)
+                    .add_modifier(Modifier::DIM);
+                for i in 0..3 {
+                    spans.push(Span::styled(".", if i == active_dot { bright } else { dim }));
+                }
+            } else {
+                spans.push(Span::styled(raw_status, Style::default().fg(colors.white)));
+            }
+            Line::from(spans)
         } else {
             Line::from(vec![
                 Span::styled(
