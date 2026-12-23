@@ -133,6 +133,8 @@ def run_blip(
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
 
@@ -859,7 +861,10 @@ class Verifier:
                 target_inuse = home_inuse / ".local" / "bin" / "blip"
                 shutil.copy2(sleep_bin, target_inuse)
                 target_inuse.chmod(0o755)
-                running_proc = subprocess.Popen([str(target_inuse), "30"])
+                # Pass argv[0]="sleep" while executing target_inuse so multicall binaries
+                # (like Ubuntu's Rust uutils-coreutils or BusyBox) recognize the applet
+                # while the kernel still holds an execution lock on target_inuse's inode.
+                running_proc = subprocess.Popen(["sleep", "30"], executable=str(target_inuse))
                 try:
                     env_inuse = dict(env4)
                     env_inuse["HOME"] = str(home_inuse)
@@ -895,9 +900,9 @@ class Verifier:
                 # Populate essential POSIX utilities WITHOUT curl so install.sh exercises fetch() via wget.
                 for tool in (
                     "awk", "bash", "basename", "cat", "chmod", "cmp", "codesign", "cp", "dirname",
-                    "env", "grep", "head", "install", "mkdir", "mktemp", "mv", "openssl", "ps",
-                    "rm", "sha256sum", "shasum", "sysctl", "tail", "tr", "uname", "wc", "xattr",
-                    "yes",
+                    "env", "grep", "head", "install", "mkdir", "mktemp", "mv", "openssl", "perl",
+                    "ps", "rm", "sha256sum", "shasum", "sysctl", "tail", "tr", "uname", "wc",
+                    "xattr", "yes",
                 ):
                     real_tool = shutil.which(tool)
                     if real_tool:
