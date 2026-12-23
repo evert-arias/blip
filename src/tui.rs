@@ -5424,7 +5424,7 @@ impl BlipTuiApp {
 
         f.render_widget(
             Paragraph::new(Span::styled(
-                to_ascii("Type filter  •  ↑/↓/PgUp/Dn  •  Enter Apply  •  Ctrl+R Refresh  •  Esc"),
+                to_ascii("Type filter • ↑/↓/PgUp/Dn • Enter Apply • Ctrl+R Refresh • Esc"),
                 Style::default().fg(colors.muted),
             )),
             Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),

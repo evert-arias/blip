@@ -91,7 +91,7 @@ blip --cli
 
 ![blip output formats demo](assets/demo-formats.gif)
 
-> Recordings run in **Privacy Mode** (`--privacy`) with the **Catppuccin** theme, so ISP, location, IPs, interface, VPN, and edge node are redacted. Regenerate them locally with [`./assets/record.sh`](assets/record.sh) (requires [VHS](https://github.com/charmbracelet/vhs)).
+> Recordings run in **Privacy Mode** (`--privacy`) with the default **`blip-dark`** theme, so ISP, location, IPs, interface, VPN, and edge node are redacted. Regenerate them locally with [`./assets/record.sh`](assets/record.sh) (requires [VHS](https://github.com/charmbracelet/vhs)).
 
 ---
 

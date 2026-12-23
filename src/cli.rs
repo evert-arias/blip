@@ -990,71 +990,7 @@ pub fn run_cli_test(
         OutputFormat::Pretty => {}
     }
 
-    let box_w = 58usize;
-    let title_txt = " BLIP SUMMARY ";
-    let top_border = format!(
-        "╭─{}{}╮",
-        title_txt,
-        "─".repeat(box_w.saturating_sub(3 + title_txt.len()))
-    );
-    let bot_border = format!("╰{}╯", "─".repeat(box_w - 2));
-    println!("{}", out.style(&top_border, &["accent"]));
-    if let Some(ref bs) = blip_score {
-        let score_col = match bs.grade {
-            "A+" | "A" => "down",
-            "B" => "accent",
-            "C" => "warn",
-            _ => "warn",
-        };
-        let score_txt = format!("blip Score: {} (+{:.1} ms)", bs.grade, bs.basis_ms);
-        let spike_suffix = if bs.tail_spike {
-            match bs.p95_basis_ms {
-                Some(p95) => format!(" · p95 spikes (+{p95:.0} ms)"),
-                None => " · p95 tail spikes".to_string(),
-            }
-        } else {
-            String::new()
-        };
-        println!(
-            "  {}  {}{}",
-            out.style(&score_txt, &[score_col, "bold"]),
-            out.style(bs.summary, &["muted"]),
-            out.style(&to_ascii(&spike_suffix), &["warn", "bold"])
-        );
-    }
     let uni = crate::constants::use_unicode();
-    let app_line = [
-        &suitability.web_streaming,
-        &suitability.calls,
-        &suitability.gaming,
-        &suitability.remote_shell,
-    ]
-    .iter()
-    .map(|a| format!("{} {}", a.rating.dot(uni), a.label))
-    .collect::<Vec<_>>()
-    .join("   ");
-    println!("  {}", out.style(&app_line, &["white"]));
-    if let Some(ref gw) = res.gateway {
-        println!(
-            "  {}  {}",
-            out.style("Diagnosis:", &["muted"]),
-            out.style(&gw.diagnosis, &["accent"])
-        );
-    }
-    if let Some(ref up_srv) = res.upload_server {
-        let note = if privacy {
-            "Upload used a cross-host fallback endpoint".to_string()
-        } else {
-            format!("Upload used cross-host fallback ({up_srv})")
-        };
-        println!(
-            "  {}  {}",
-            out.style("Note:", &["muted"]),
-            out.style(&note, &["muted"])
-        );
-    }
-    let _ = Rating::Good;
-
     let latency_summary = match (res.ping_min_ms, res.ping_max_ms, res.jitter_ms) {
         (Some(min), Some(max), Some(jit)) => {
             format!("{:.1} ms (min {min:.1} / max {max:.1} / jit {jit:.1})", res.ping_ms)
@@ -1072,7 +1008,6 @@ pub fn run_cli_test(
         res.up_latency_ms,
         res.up_latency_stats.as_ref().map(|s| s.jitter_ms),
     );
-
     let summary_lines = [
         ("Latency", latency_summary, "warn"),
         ("Loss", loss_summary, "warn"),
@@ -1093,16 +1028,181 @@ pub fn run_cli_test(
             "accent",
         ),
     ];
+
+    let score_parts = blip_score.as_ref().map(|bs| {
+        let score_col = match bs.grade {
+            "A+" | "A" => "down",
+            "B" => "accent",
+            _ => "warn",
+        };
+        let score_txt = format!("blip Score: {} (+{:.1} ms)", bs.grade, bs.basis_ms);
+        let spike_suffix = if bs.tail_spike {
+            match bs.p95_basis_ms {
+                Some(p95) => format!(" · p95 spikes (+{p95:.0} ms)"),
+                None => " · p95 tail spikes".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        (score_col, score_txt, bs.summary.to_string(), to_ascii(&spike_suffix))
+    });
+
+    let app_items = [
+        &suitability.web_streaming,
+        &suitability.calls,
+        &suitability.gaming,
+        &suitability.remote_shell,
+    ];
+    let app_plain = app_items
+        .iter()
+        .map(|a| format!("{} {}", a.rating.dot(uni), a.label))
+        .collect::<Vec<_>>()
+        .join("   ");
+    let diag_plain = res
+        .gateway
+        .as_ref()
+        .map(|gw| to_ascii(&gw.diagnosis));
+    let note_plain = res.upload_server.as_ref().map(|up_srv| {
+        if privacy {
+            "Upload used a cross-host fallback endpoint".to_string()
+        } else {
+            format!("Upload used cross-host fallback ({up_srv})")
+        }
+    });
+
+    // Dynamically size box_w (66..=78) so score, diagnosis, and loaded jitter fit cleanly.
+    let mut content_max = 62usize;
+    if let Some((_, ref s_txt, ref s_sum, ref s_spk)) = score_parts {
+        content_max = content_max.max(
+            1 + s_txt.chars().count() + 2 + s_sum.chars().count() + s_spk.chars().count() + 1,
+        );
+    }
+    content_max = content_max.max(1 + app_plain.chars().count() + 1);
+    if let Some(ref d) = diag_plain {
+        content_max = content_max.max(1 + "Diagnosis: ".len() + d.chars().count() + 1);
+    }
+    if let Some(ref n) = note_plain {
+        content_max = content_max.max(1 + "Note: ".len() + n.chars().count() + 1);
+    }
+    for (_, val, _) in &summary_lines {
+        content_max = content_max.max(12 + to_ascii(val).chars().count() + 1);
+    }
+    let box_w = (content_max + 2).clamp(66, 78);
+    let inner_w = box_w - 2;
+    let title_txt = " BLIP SUMMARY ";
+    let top_border = format!(
+        "╭─{}{}╮",
+        title_txt,
+        "─".repeat(box_w.saturating_sub(3 + title_txt.len()))
+    );
+    let mid_border = format!("├{}┤", "─".repeat(inner_w));
+    let bot_border = format!("╰{}╯", "─".repeat(inner_w));
+
+    let trunc = |s: &str, max_w: usize| -> String {
+        let s = to_ascii(s);
+        if s.chars().count() <= max_w {
+            s
+        } else if max_w > 3 {
+            let cut: String = s.chars().take(max_w - 3).collect();
+            format!("{cut}...")
+        } else {
+            s.chars().take(max_w).collect()
+        }
+    };
+
+    println!("{}", out.style(&top_border, &["accent"]));
+    if let Some((score_col, score_txt, summary, spike_suffix)) = score_parts {
+        let mut used = 1 + score_txt.chars().count();
+        let mut body = format!(" {}", out.style(&score_txt, &[score_col, "bold"]));
+        let rem_for_rest = inner_w.saturating_sub(used + 1);
+        if !spike_suffix.is_empty() && spike_suffix.chars().count() <= rem_for_rest {
+            let sum_budget = rem_for_rest.saturating_sub(spike_suffix.chars().count() + 2);
+            if sum_budget >= 8 {
+                let disp_sum = trunc(&summary, sum_budget);
+                used += 2 + disp_sum.chars().count();
+                body.push_str("  ");
+                body.push_str(&out.style(&disp_sum, &["muted"]));
+            }
+            used += spike_suffix.chars().count();
+            body.push_str(&out.style(&spike_suffix, &["warn", "bold"]));
+        } else if rem_for_rest >= 6 {
+            let disp_sum = trunc(&summary, rem_for_rest.saturating_sub(2));
+            used += 2 + disp_sum.chars().count();
+            body.push_str("  ");
+            body.push_str(&out.style(&disp_sum, &["muted"]));
+        }
+        let pad = " ".repeat(inner_w.saturating_sub(used));
+        println!(
+            "{}{}{}{}",
+            out.style("│", &["accent"]),
+            body,
+            pad,
+            out.style("│", &["accent"])
+        );
+    }
+    {
+        let mut app_styled = String::from(" ");
+        let mut app_used = 1usize;
+        for (i, a) in app_items.iter().enumerate() {
+            if i > 0 {
+                app_styled.push_str("   ");
+                app_used += 3;
+            }
+            let dot_col = match a.rating {
+                Rating::Good => "down",
+                Rating::Fair => "warn",
+                Rating::Poor => "warn",
+            };
+            let dot = to_ascii(a.rating.dot(uni));
+            app_styled.push_str(&out.style(&dot, &[dot_col, "bold"]));
+            app_styled.push(' ');
+            app_styled.push_str(&out.style(a.label, &["white"]));
+            app_used += dot.chars().count() + 1 + a.label.chars().count();
+        }
+        let pad = " ".repeat(inner_w.saturating_sub(app_used));
+        println!(
+            "{}{}{}{}",
+            out.style("│", &["accent"]),
+            app_styled,
+            pad,
+            out.style("│", &["accent"])
+        );
+    }
+    if let Some(ref diag) = diag_plain {
+        let prefix = " Diagnosis: ";
+        let disp = trunc(diag, inner_w.saturating_sub(prefix.len() + 1));
+        let used = prefix.len() + disp.chars().count();
+        let pad = " ".repeat(inner_w.saturating_sub(used));
+        println!(
+            "{}{}{}{}{}",
+            out.style("│", &["accent"]),
+            out.style(prefix, &["muted"]),
+            out.style(&disp, &["accent"]),
+            pad,
+            out.style("│", &["accent"])
+        );
+    }
+    if let Some(ref note) = note_plain {
+        let prefix = " Note     : ";
+        let disp = trunc(note, inner_w.saturating_sub(prefix.len() + 1));
+        let used = prefix.len() + disp.chars().count();
+        let pad = " ".repeat(inner_w.saturating_sub(used));
+        println!(
+            "{}{}{}{}{}",
+            out.style("│", &["accent"]),
+            out.style(prefix, &["muted"]),
+            out.style(&disp, &["muted"]),
+            pad,
+            out.style("│", &["accent"])
+        );
+    }
+    println!("{}", out.style(&mid_border, &["muted"]));
+
     for (lbl, val, col) in summary_lines {
         let prefix = format!(" {lbl:<9}: ");
-        let max_val_w = (box_w - 2).saturating_sub(prefix.len());
-        let disp_val = if val.chars().count() <= max_val_w {
-            val
-        } else {
-            let cut: String = val.chars().take(max_val_w.saturating_sub(3)).collect();
-            format!("{cut}...")
-        };
-        let pad = " ".repeat(max_val_w.saturating_sub(disp_val.chars().count()));
+        let max_val_w = inner_w.saturating_sub(prefix.len() + 1);
+        let disp_val = trunc(&val, max_val_w);
+        let pad = " ".repeat(inner_w.saturating_sub(prefix.len() + disp_val.chars().count()));
         println!(
             "{}{}{}{}{}",
             out.style("│", &["accent"]),
