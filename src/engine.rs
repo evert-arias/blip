@@ -1823,11 +1823,12 @@ pub fn extract_ping_host(host_or_url: &str) -> Option<String> {
     Some(host.to_string())
 }
 
-/// Parse packet loss percentage from standard macOS, Linux, FreeBSD, or Windows `ping` output.
+/// Parse packet loss percentage from standard macOS, Linux, FreeBSD, or Windows `ping` output
+/// (including non-English Windows locales such as German, French, Spanish, Japanese, Chinese).
 pub fn parse_icmp_packet_loss(output: &str) -> Option<f64> {
     for line in output.lines() {
         let low = line.to_lowercase();
-        // Unix (macOS / Linux / FreeBSD): "... 10.0% packet loss" or "... 0% packet loss"
+        // Unix (macOS / Linux / FreeBSD, run under LC_ALL=C): "... 10.0% packet loss"
         if let Some(idx) = low.find("% packet loss") {
             let prefix = &low[..idx];
             let token = prefix
@@ -1840,7 +1841,34 @@ pub fn parse_icmp_packet_loss(output: &str) -> Option<f64> {
                 }
             }
         }
-        // Windows: "Packets: Sent = 10, Received = 9, Lost = 1 (10% loss),"
+        // Windows (all locales):
+        //   EN: "Packets: Sent = 10, Received = 9, Lost = 1 (10% loss),"
+        //   DE: "Pakete: Gesendet = 10, Empfangen = 9, Verloren = 1 (10% Verlust),"
+        //   FR: "Paquets : envoyés = 10, reçus = 9, perdus = 1 (perte 10%),"
+        //   JA: "パケット数: 送信 = 10、受信 = 9、損失 = 1 (10% の損失)、"
+        //   ZH: "数据包: 已发送 = 10，已接收 = 9，丢失 = 1 (10% 丢失)，"
+        if line.matches('=').count() >= 3 {
+            if let Some(open) = line.rfind('(') {
+                if let Some(close_rel) = line[open + 1..].find(')') {
+                    let inside = &line[open + 1..open + 1 + close_rel];
+                    if let Some(pct_idx) = inside.find('%') {
+                        let before = inside[..pct_idx].trim_end();
+                        let num_start = before
+                            .char_indices()
+                            .rev()
+                            .find(|&(_, c)| !(c.is_ascii_digit() || c == '.'))
+                            .map(|(i, c)| i + c.len_utf8())
+                            .unwrap_or(0);
+                        if let Ok(val) = before[num_start..].parse::<f64>() {
+                            if val.is_finite() && (0.0..=100.0).contains(&val) {
+                                return Some(val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // English Windows fallback if only a partial snippet is passed without `Sent = ...`
         if let Some(idx) = low.find("% loss)") {
             let prefix = &low[..idx];
             let token = prefix

@@ -4087,10 +4087,22 @@ impl BlipTuiApp {
             (Some(min), Some(max)) => format!("{:.1} ms ({min:.1}–{max:.1})", row.ping_ms),
             _ => format!("{:.1} ms", row.ping_ms),
         };
-        let jit_detail = row
-            .jitter_ms
-            .map(|j| format!("{j:.1} ms"))
-            .unwrap_or_else(|| "—".to_string());
+        let jit_detail = {
+            let idle_str = row
+                .jitter_ms
+                .map(|j| format!("{j:.1} ms"))
+                .unwrap_or_else(|| "—".to_string());
+            let loaded_jit = match (row.down_lat_jitter_ms, row.up_lat_jitter_ms) {
+                (Some(dj), Some(uj)) => Some(format!("(↓{dj:.1} ↑{uj:.1})")),
+                (Some(dj), None) => Some(format!("(↓{dj:.1})")),
+                (None, Some(uj)) => Some(format!("(↑{uj:.1})")),
+                (None, None) => None,
+            };
+            match loaded_jit {
+                Some(lj) => to_ascii(&format!("{idle_str} {lj}")),
+                None => idle_str,
+            }
+        };
         let loss_detail = match (row.packet_loss_pct, row.loss_source.as_deref()) {
             (Some(l), Some(s)) => format!("{l:.1}% ({})", s.to_uppercase()),
             (Some(l), None) => format!("{l:.1}%"),

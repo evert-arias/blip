@@ -435,6 +435,44 @@ pub fn format_csv_result(
     format!("{header}\n{row}")
 }
 
+pub fn format_loaded_summary(
+    down_ms: Option<f64>,
+    down_jit: Option<f64>,
+    up_ms: Option<f64>,
+    up_jit: Option<f64>,
+) -> String {
+    let fmt_dir = |arrow: &str, lat: Option<f64>, jit: Option<f64>, unit: bool| match (lat, jit) {
+        (Some(v), Some(j)) => {
+            if unit {
+                format!("{arrow} {v:.1} ms (jit {j:.1})")
+            } else {
+                format!("{arrow} {v:.1} (jit {j:.1})")
+            }
+        }
+        (Some(v), None) => {
+            if unit {
+                format!("{arrow} {v:.1} ms")
+            } else {
+                format!("{arrow} {v:.1}")
+            }
+        }
+        (None, _) => format!("{arrow} —"),
+    };
+    match (down_ms, up_ms) {
+        (None, None) => to_ascii("—"),
+        (Some(_), Some(_)) if down_jit.is_some() || up_jit.is_some() => to_ascii(&format!(
+            "{}  {} ms",
+            fmt_dir("↓", down_ms, down_jit, false),
+            fmt_dir("↑", up_ms, up_jit, false)
+        )),
+        _ => to_ascii(&format!(
+            "{}  {}",
+            fmt_dir("↓", down_ms, down_jit, true),
+            fmt_dir("↑", up_ms, up_jit, true)
+        )),
+    }
+}
+
 pub fn check_expected_edge(
     expected: Option<&str>,
     actual_colo: &str,
@@ -1010,12 +1048,12 @@ pub fn run_cli_test(
         (Some(loss), None) => format!("{loss:.1}%"),
         _ => "—".to_string(),
     };
-    let loaded_summary = match (res.down_latency_ms, res.up_latency_ms) {
-        (Some(d), Some(u)) => to_ascii(&format!("↓ {d:.1} ms  ↑ {u:.1} ms")),
-        (Some(d), None) => to_ascii(&format!("↓ {d:.1} ms  ↑ —")),
-        (None, Some(u)) => to_ascii(&format!("↓ —  ↑ {u:.1} ms")),
-        (None, None) => "—".to_string(),
-    };
+    let loaded_summary = format_loaded_summary(
+        res.down_latency_ms,
+        res.down_latency_stats.as_ref().map(|s| s.jitter_ms),
+        res.up_latency_ms,
+        res.up_latency_stats.as_ref().map(|s| s.jitter_ms),
+    );
 
     let summary_lines = [
         ("Latency", latency_summary, "warn"),

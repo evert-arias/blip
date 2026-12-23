@@ -723,6 +723,48 @@ fn test_windows_ping_loss_and_netsh_interfaces() {
     let win_all = "    Packets: Sent = 10, Received = 0, Lost = 10 (100% loss),\n";
     assert_eq!(parse_icmp_packet_loss(win_all), Some(100.0));
 
+    // Non-English Windows locales (German, French, Spanish, Portuguese, Japanese, Chinese, Russian)
+    let win_de = "    Pakete: Gesendet = 10, Empfangen = 9, Verloren = 1 (10% Verlust),\n";
+    assert_eq!(parse_icmp_packet_loss(win_de), Some(10.0));
+
+    let win_fr = "    Paquets : envoyés = 10, reçus = 8, perdus = 2 (perte 20%),\n";
+    assert_eq!(parse_icmp_packet_loss(win_fr), Some(20.0));
+
+    let win_es = "    Paquetes: enviados = 10, recibidos = 10, perdidos = 0 (0% perdidos),\n";
+    assert_eq!(parse_icmp_packet_loss(win_es), Some(0.0));
+
+    let win_pt = "    Pacotes: Enviados = 10, Recebidos = 7, Perdidos = 3 (30% de perda),\n";
+    assert_eq!(parse_icmp_packet_loss(win_pt), Some(30.0));
+
+    let win_ja = "    パケット数: 送信 = 10、受信 = 9、損失 = 1 (10% の損失)、\n";
+    assert_eq!(parse_icmp_packet_loss(win_ja), Some(10.0));
+
+    let win_zh = "    数据包: 已发送 = 10，已接收 = 10，丢失 = 0 (0% 丢失)，\n";
+    assert_eq!(parse_icmp_packet_loss(win_zh), Some(0.0));
+
+    // UTF-8 multi-byte prefix immediately before digits (no space) must not panic
+    let win_zh_tight = "    数据包: 已发送 = 10，已接收 = 9，丢失 = 1 (丢失10%)，\n";
+    assert_eq!(parse_icmp_packet_loss(win_zh_tight), Some(10.0));
+
+    let win_ru = "    Пакетов: отправлено = 10, получено = 5, потеряно = 5 (50% потерь)\n";
+    assert_eq!(parse_icmp_packet_loss(win_ru), Some(50.0));
+
+    // CLI loaded latency + jitter formatting (resilient to parallel set_unicode toggles)
+    let both_jit = crate::cli::format_loaded_summary(Some(34.2), Some(4.3), Some(49.7), Some(6.8));
+    assert!(
+        both_jit == "↓ 34.2 (jit 4.3)  ↑ 49.7 (jit 6.8) ms"
+            || both_jit == "v 34.2 (jit 4.3)  ^ 49.7 (jit 6.8) ms",
+        "unexpected loaded summary: {both_jit}"
+    );
+    let both_plain = crate::cli::format_loaded_summary(Some(34.2), None, Some(49.7), None);
+    assert!(both_plain == "↓ 34.2 ms  ↑ 49.7 ms" || both_plain == "v 34.2 ms  ^ 49.7 ms");
+    let down_only = crate::cli::format_loaded_summary(Some(34.2), Some(4.3), None, None);
+    assert!(
+        down_only == "↓ 34.2 ms (jit 4.3)  ↑ —" || down_only == "v 34.2 ms (jit 4.3)  ^ --"
+    );
+    let empty = crate::cli::format_loaded_summary(None, None, None, None);
+    assert!(empty == "—" || empty == "--");
+
     let netsh = "\
 Admin State    State          Type             Interface Name
 -------------------------------------------------------------------------
