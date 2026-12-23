@@ -2496,5 +2496,70 @@ fn test_strip_terminal_escapes_and_remote_sanitization() {
     assert_eq!(cache.notes.as_deref(), Some("### Added\n- Clean feature!"));
 }
 
+#[test]
+fn test_csv_formula_neutralization() {
+    use crate::cli::csv_escape;
+    use crate::export::{render_export, ExportFormat};
+    use crate::history::HistoryRow;
+
+    assert_eq!(csv_escape("=1+1"), "'=1+1");
+    assert_eq!(csv_escape(" =1+1"), "' =1+1");
+    assert_eq!(csv_escape("+SUM(A1:A2)"), "'+SUM(A1:A2)");
+    assert_eq!(csv_escape("-2+3"), "'-2+3");
+    assert_eq!(csv_escape("@SUM(1,2)"), "\"'@SUM(1,2)\"");
+    assert_eq!(csv_escape("\t=1+1"), "'\t=1+1");
+    assert_eq!(csv_escape("\r=1+1"), "\"'\r=1+1\"");
+
+    // Normal text, A+ grades, and '--' placeholders remain unchanged
+    assert_eq!(csv_escape("Comcast, Inc."), "\"Comcast, Inc.\"");
+    assert_eq!(csv_escape("São Paulo"), "São Paulo");
+    assert_eq!(csv_escape("A+"), "A+");
+    assert_eq!(csv_escape("--"), "--");
+
+    // End-to-end CSV export neutralizes untrusted ISP while keeping numeric columns numeric
+    let row = HistoryRow {
+        id: 7,
+        tested_at: "2026-12-23 12:00".to_string(),
+        ping_ms: 12.3,
+        download_mbps: 100.5,
+        upload_mbps: 50.25,
+        isp: "=HYPERLINK(\"https://evil.example\")".to_string(),
+        location: "Berlin, DE".to_string(),
+        ip: "198.51.100.1".to_string(),
+        iface: "Wi-Fi (en0)".to_string(),
+        vpn: String::new(),
+        down_mb: 50.0,
+        up_mb: 25.0,
+        edge: "FRA".to_string(),
+        server: "+evil".to_string(),
+        jitter_ms: Some(1.5),
+        packet_loss_pct: Some(0.0),
+        ping_min_ms: None,
+        ping_max_ms: None,
+        loss_source: Some("icmp".to_string()),
+        down_latency_ms: Some(15.0),
+        up_latency_ms: Some(16.0),
+        bufferbloat_grade: Some("A+".to_string()),
+        down_lat_mean_ms: None,
+        down_lat_p95_ms: None,
+        down_lat_max_ms: None,
+        down_lat_jitter_ms: None,
+        up_lat_mean_ms: None,
+        up_lat_p95_ms: None,
+        up_lat_max_ms: None,
+        up_lat_jitter_ms: None,
+        gw_idle_ms: None,
+        gw_down_ms: None,
+        gw_up_ms: None,
+        diagnosis: None,
+    };
+    let csv = render_export(&[&row], ExportFormat::Csv, false);
+    assert!(csv.contains("\"'=HYPERLINK(\"\"https://evil.example\"\")\""));
+    assert!(csv.contains(",'+evil\n"));
+    assert!(csv.contains(",A+,"));
+    assert!(csv.contains("\"FRA (Frankfurt, DE)\""));
+    assert!(csv.contains("7,2026-12-23 12:00,12.3,1.5,0.0,icmp,100.50,50.25,"));
+}
+
 
 

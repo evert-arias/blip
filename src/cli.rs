@@ -412,10 +412,19 @@ pub fn format_simple_result(ping_ms: f64, down_mbps: f64, up_mbps: f64) -> Strin
 }
 
 pub(crate) fn csv_escape(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    let trimmed = field.trim_start_matches(' ');
+    let needs_formula_guard = field.starts_with(['\t', '\r'])
+        || trimmed.starts_with(['=', '+', '@'])
+        || (trimmed.starts_with('-') && !trimmed.chars().all(|c| c == '-'));
+    let safe = if needs_formula_guard {
+        format!("'{field}")
     } else {
         field.to_string()
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
