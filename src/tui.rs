@@ -18,10 +18,11 @@ use ratatui::{Frame, Terminal};
 use crate::bufferbloat::{compute_blip_score, compute_suitability, Rating};
 use crate::config::CustomServerEntry;
 use crate::constants::{
-    build_logo_lines, cycle_glyph_mode, format_edge_node, glyph, logo_dots, mask_iface, pulse_bars,
-    render_sparkline, render_sparkline_live, render_thick_bar, set_nerd_font, set_unicode,
-    size_preset_for_mb, split_legacy_iface_vpn, to_ascii, use_unicode, MASK_VISUAL,
-    MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP, MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
+    animate_ellipsis, build_logo_lines, cycle_glyph_mode, format_edge_node, glyph, logo_dots,
+    mask_iface, pulse_bars, render_sparkline, render_sparkline_live, render_thick_bar,
+    set_nerd_font, set_unicode, size_preset_for_mb, split_legacy_iface_vpn, status_spinner_frame,
+    to_ascii, use_unicode, MASK_VISUAL, MASK_VISUAL_ASN, MASK_VISUAL_EDGE, MASK_VISUAL_IP,
+    MASK_VISUAL_SHORT, SIZE_PRESETS, VERSION,
 };
 use crate::engine::{SpeedTestRunner, TestError, TestOptions, TestPhase, TestResult};
 use crate::export::{
@@ -2873,7 +2874,9 @@ impl BlipTuiApp {
             }
         }
 
-        let dot = if self.testing { "◉" } else { "●" };
+        let detecting_meta =
+            !self.testing && st.phase == TestPhase::Idle && st.isp == "Detecting ISP...";
+        let is_animating = self.testing || detecting_meta;
         let elapsed_str = if self.testing {
             self.test_started_at
                 .map(|t| format!("{:.1}s", t.elapsed().as_secs_f64()))
@@ -2882,13 +2885,41 @@ impl BlipTuiApp {
             String::new()
         };
         let status_y = area.y + thick_rows;
-        let status_line = Line::from(vec![
-            Span::styled(
-                to_ascii(&format!("{dot} ")),
-                Style::default().fg(bar_col).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(&st.status, Style::default().fg(colors.white)),
-        ]);
+        let status_line = if is_animating {
+            let (status_col, phase_key, raw_status) = if detecting_meta {
+                (colors.accent, "detecting", "Detecting network profile...")
+            } else {
+                let key = match st.phase {
+                    TestPhase::Download => "download",
+                    TestPhase::Upload => "upload",
+                    _ => "ping",
+                };
+                (bar_col, key, st.status.as_str())
+            };
+            let indicator = status_spinner_frame(phase_key, self.tick);
+            let (base, dots) = animate_ellipsis(raw_status, self.tick);
+            let mut spans = vec![
+                Span::styled(
+                    format!("{indicator} "),
+                    Style::default()
+                        .fg(status_col)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(base, Style::default().fg(colors.white)),
+            ];
+            if !dots.is_empty() {
+                spans.push(Span::styled(dots, Style::default().fg(colors.muted)));
+            }
+            Line::from(spans)
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    to_ascii("● "),
+                    Style::default().fg(bar_col).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(&st.status, Style::default().fg(colors.white)),
+            ])
+        };
         f.render_widget(
             Paragraph::new(status_line),
             Rect::new(area.x, status_y, area.width, 1),

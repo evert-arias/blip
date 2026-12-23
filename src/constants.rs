@@ -106,6 +106,40 @@ pub fn pulse_bars() -> &'static [[&'static str; 3]; 4] {
     }
 }
 
+/// Fixed 3-cell phase-aware loading animation for the TUI status line.
+/// `phase_key` is one of `"ping"`, `"download"`, `"upload"`, or `"detecting"`.
+pub fn status_spinner_frame_for(phase_key: &str, tick: usize, unicode: bool) -> &'static str {
+    let idx = (tick / 2) % 4;
+    if unicode {
+        match phase_key {
+            "download" => ["↓ ▇", "↓ ▅", "↓ ▃", "↓ ▁"][idx],
+            "upload" => ["↑ ▁", "↑ ▃", "↑ ▅", "↑ ▇"][idx],
+            _ => ["●··", "·●·", "··●", "·●·"][idx],
+        }
+    } else {
+        match phase_key {
+            "download" => ["v #", "v =", "v -", "v ."][idx],
+            "upload" => ["^ .", "^ -", "^ =", "^ #"][idx],
+            _ => ["*..", ".*.", "..*", ".*."][idx],
+        }
+    }
+}
+
+pub fn status_spinner_frame(phase_key: &str, tick: usize) -> &'static str {
+    status_spinner_frame_for(phase_key, tick, use_unicode())
+}
+
+/// Split a trailing `"..."` from a loading status message and return an animated
+/// `.` / `..` / `...` suffix paced at ~320 ms per step (`80 ms` tick × 4).
+pub fn animate_ellipsis(text: &str, tick: usize) -> (&str, &'static str) {
+    if let Some(base) = text.strip_suffix("...") {
+        let dots = [".", "..", "..."][(tick / 4) % 3];
+        (base, dots)
+    } else {
+        (text, "")
+    }
+}
+
 pub const MASK_VISUAL: &str = "░░░░░░░░░░░░";
 pub const MASK_VISUAL_ASN: &str = "░░░░░░░░░░░░ (AS░░░░░)";
 pub const MASK_VISUAL_IP: &str = "░░░.░░░.░░░.░░░";

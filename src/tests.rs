@@ -2855,5 +2855,41 @@ fn test_local_permissions_atomic_temp_writes_and_concurrency() {
     assert!(stray_tmps.is_empty(), "stray temp files left behind: {stray_tmps:?}");
 }
 
+#[test]
+fn test_status_line_animation_and_ellipsis() {
+    use crate::constants::{animate_ellipsis, status_spinner_frame_for};
+
+    for phase in ["ping", "detecting", "download", "upload"] {
+        for uni in [true, false] {
+            for tick in 0..16 {
+                let frame = status_spinner_frame_for(phase, tick, uni);
+                assert_eq!(
+                    frame.chars().count(),
+                    3,
+                    "phase={phase} uni={uni} tick={tick} frame={frame:?}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(status_spinner_frame_for("download", 0, true), "↓ ▇");
+    assert_eq!(status_spinner_frame_for("download", 2, true), "↓ ▅");
+    assert_eq!(status_spinner_frame_for("download", 4, true), "↓ ▃");
+    assert_eq!(status_spinner_frame_for("download", 6, true), "↓ ▁");
+    assert_eq!(status_spinner_frame_for("upload", 0, true), "↑ ▁");
+    assert_eq!(status_spinner_frame_for("upload", 6, true), "↑ ▇");
+    assert_eq!(status_spinner_frame_for("ping", 0, true), "●··");
+    assert_eq!(status_spinner_frame_for("ping", 2, true), "·●·");
+    assert_eq!(status_spinner_frame_for("ping", 4, true), "··●");
+    assert_eq!(status_spinner_frame_for("download", 0, false), "v #");
+    assert_eq!(status_spinner_frame_for("upload", 6, false), "^ #");
+
+    assert_eq!(animate_ellipsis("Testing download...", 0), ("Testing download", "."));
+    assert_eq!(animate_ellipsis("Testing download...", 4), ("Testing download", ".."));
+    assert_eq!(animate_ellipsis("Testing download...", 8), ("Testing download", "..."));
+    assert_eq!(animate_ellipsis("Testing download...", 12), ("Testing download", "."));
+    assert_eq!(animate_ellipsis("Ready", 4), ("Ready", ""));
+}
+
 
 
