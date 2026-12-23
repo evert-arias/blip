@@ -16,11 +16,76 @@ pub const UPDATE_DISABLE_ENV: &str = "BLIP_NO_UPDATE_CHECK";
 pub const UPDATE_INTERVAL_ENV: &str = "BLIP_UPDATE_INTERVAL";
 pub const UPDATE_FAKE_LATEST_ENV: &str = "BLIP_UPDATE_FAKE_LATEST";
 pub const UPDATE_FAKE_CHANNEL_ENV: &str = "BLIP_UPDATE_FAKE_CHANNEL";
+pub const UPDATE_FAKE_NOTES_ENV: &str = "BLIP_UPDATE_FAKE_NOTES";
+#[allow(dead_code)]
 pub const RELEASE_NOTES_ENV: &str = "BLIP_RELEASE_NOTES";
-pub const SHOW_RELEASE_NOTES: bool = false;
+#[allow(dead_code)]
+pub const SHOW_RELEASE_NOTES: bool = true;
+pub const EMBEDDED_CHANGELOG: &str = include_str!("../CHANGELOG.md");
+
+const MAX_RELEASE_NOTES_BYTES: usize = 16 * 1024;
 
 pub fn default_update_cache_path() -> PathBuf {
     blip_dir().join("update.json")
+}
+
+/// Extract a single version section (without its `## [vX.Y.Z]` heading) from a
+/// Keep-a-Changelog formatted document. Accepts `"0.10.0"`, `"v0.10.0"`, or `"v0.10.0-rc.1"`.
+pub fn extract_changelog_section(changelog: &str, version_or_tag: &str) -> Option<String> {
+    let raw = version_or_tag.trim().trim_start_matches('v');
+    let base = raw.split('-').next().unwrap_or(raw).trim();
+    if base.is_empty() {
+        return None;
+    }
+    let mut capturing = false;
+    let mut lines: Vec<&str> = Vec::new();
+    for line in changelog.lines() {
+        if let Some(rest) = line.strip_prefix("## [") {
+            if capturing {
+                break;
+            }
+            let heading_ver = rest
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('v');
+            if heading_ver == raw || heading_ver == base {
+                capturing = true;
+            }
+            continue;
+        }
+        if capturing {
+            lines.push(line);
+        }
+    }
+    let body = lines.join("\n").trim().to_string();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body)
+    }
+}
+
+/// Return the embedded changelog section for the currently installed `VERSION`, if present.
+pub fn current_version_changelog() -> Option<String> {
+    extract_changelog_section(EMBEDDED_CHANGELOG, VERSION)
+}
+
+fn sanitize_notes(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_RELEASE_NOTES_BYTES {
+        return Some(trimmed.to_string());
+    }
+    let mut end = MAX_RELEASE_NOTES_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}\n…", trimmed[..end].trim_end()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +205,8 @@ pub struct UpdateCache {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
     pub prompted: Option<String>,
     #[serde(default)]
     pub dismissed: Option<String>,
@@ -173,11 +240,80 @@ pub fn write_update_cache(cache: &UpdateCache, path: &Path) {
     }
 }
 
-pub fn fetch_latest_release(timeout_secs: u64) -> Option<(String, String)> {
+/// Fetch release notes for `tag` without burning GitHub REST API quota first:
+/// 1) Attached `RELEASE_NOTES.md` asset on the GitHub Release (no API rate limit),
+/// 2) `CHANGELOG.md` at that git tag on `raw.githubusercontent.com` (no API rate limit),
+/// 3) GitHub Releases REST API `body` fallback (for older releases without `CHANGELOG.md`).
+pub fn fetch_release_notes(tag: &str, timeout_secs: u64) -> Option<String> {
+    if let Ok(fake) = std::env::var(UPDATE_FAKE_NOTES_ENV) {
+        return sanitize_notes(&fake);
+    }
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return None;
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirects(5)
+        .user_agent(&format!("blip/{VERSION}"))
+        .build();
+
+    let asset_url = format!("{RELEASES_URL}/download/{tag}/RELEASE_NOTES.md");
+    if let Ok(resp) = agent.get(&asset_url).call() {
+        if resp.status() == 200 {
+            if let Ok(body) = resp.into_string() {
+                if let Some(clean) = sanitize_notes(&body) {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+
+    let raw_cl_url = format!("https://raw.githubusercontent.com/{REPO}/{tag}/CHANGELOG.md");
+    if let Ok(resp) = agent.get(&raw_cl_url).call() {
+        if resp.status() == 200 {
+            if let Ok(body) = resp.into_string() {
+                if let Some(sec) = extract_changelog_section(&body, tag) {
+                    if let Some(clean) = sanitize_notes(&sec) {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+
+    let api_url = format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}");
+    if let Ok(resp) = agent
+        .get(&api_url)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+    {
+        if resp.status() == 200 {
+            if let Ok(data) = resp.into_json::<Value>() {
+                if let Some(body) = data.get("body").and_then(|v| v.as_str()) {
+                    if let Some(clean) = sanitize_notes(body) {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub fn fetch_latest_release(timeout_secs: u64) -> Option<(String, String, Option<String>)> {
     if let Ok(fake) = std::env::var(UPDATE_FAKE_LATEST_ENV) {
         let fake = fake.trim();
         if !fake.is_empty() {
-            return Some((fake.to_string(), format!("{RELEASES_URL}/tag/{fake}")));
+            let fake_notes = std::env::var(UPDATE_FAKE_NOTES_ENV)
+                .ok()
+                .and_then(|s| sanitize_notes(&s));
+            return Some((
+                fake.to_string(),
+                format!("{RELEASES_URL}/tag/{fake}"),
+                fake_notes,
+            ));
         }
     }
 
@@ -198,7 +334,11 @@ pub fn fetch_latest_release(timeout_secs: u64) -> Option<(String, String)> {
                 if location.contains("/releases/tag/") {
                     if let Some(tag) = location.trim_end_matches('/').rsplit('/').next() {
                         if parse_version(tag).is_some() {
-                            return Some((tag.to_string(), format!("{RELEASES_URL}/tag/{tag}")));
+                            return Some((
+                                tag.to_string(),
+                                format!("{RELEASES_URL}/tag/{tag}"),
+                                None,
+                            ));
                         }
                     }
                 }
@@ -222,7 +362,11 @@ pub fn fetch_latest_release(timeout_secs: u64) -> Option<(String, String)> {
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string())
                             .unwrap_or_else(|| format!("{RELEASES_URL}/tag/{tag}"));
-                        return Some((tag.to_string(), url));
+                        let notes = data
+                            .get("body")
+                            .and_then(|v| v.as_str())
+                            .and_then(sanitize_notes);
+                        return Some((tag.to_string(), url, notes));
                     }
                 }
             }
@@ -237,6 +381,7 @@ pub struct UpdateInfo {
     pub installed: String,
     pub latest: Option<String>,
     pub url: Option<String>,
+    pub notes: Option<String>,
     pub update_available: bool,
     pub checked_at: Option<u64>,
     pub stale: bool,
@@ -263,10 +408,14 @@ pub fn check_for_update(
     if let Ok(fake) = std::env::var(UPDATE_FAKE_LATEST_ENV) {
         let fake = fake.trim();
         if !fake.is_empty() {
+            let fake_notes = std::env::var(UPDATE_FAKE_NOTES_ENV)
+                .ok()
+                .and_then(|s| sanitize_notes(&s));
             return UpdateInfo {
                 installed: VERSION.to_string(),
                 latest: Some(fake.to_string()),
                 url: Some(format!("{RELEASES_URL}/tag/{fake}")),
+                notes: fake_notes,
                 update_available: is_newer(fake, VERSION),
                 checked_at: Some(now),
                 stale: false,
@@ -291,16 +440,31 @@ pub fn check_for_update(
     let mut fetched = false;
 
     if network && (force || !fresh) {
-        if let Some((tag, url)) = fetch_latest_release(5) {
+        if let Some((tag, url, api_notes)) = fetch_latest_release(5) {
             let prev_prompted = cached
                 .as_ref()
                 .and_then(|c| c.prompted.clone().or_else(|| c.dismissed.clone()));
             let prev_remind = cached.as_ref().and_then(|c| c.remind).unwrap_or(false);
             let same_tag = prev_prompted.as_deref() == Some(tag.as_str());
+            let prev_notes = cached
+                .as_ref()
+                .filter(|c| c.latest == tag)
+                .and_then(|c| c.notes.clone());
+            // Fetch release notes when an update is available or forced, reusing cached notes if same tag.
+            let notes = if api_notes.is_some() {
+                api_notes
+            } else if prev_notes.is_some() && !force {
+                prev_notes
+            } else if is_newer(&tag, VERSION) || force {
+                fetch_release_notes(&tag, 4).or(prev_notes)
+            } else {
+                prev_notes
+            };
             let new_cache = UpdateCache {
                 checked_at: now,
                 latest: tag.clone(),
                 url: Some(url),
+                notes,
                 prompted: if same_tag { prev_prompted } else { None },
                 dismissed: None,
                 remind: if same_tag && prev_remind {
@@ -319,6 +483,7 @@ pub fn check_for_update(
         installed: VERSION.to_string(),
         latest: None,
         url: None,
+        notes: None,
         update_available: false,
         checked_at: None,
         stale: false,
@@ -335,6 +500,7 @@ pub fn check_for_update(
                 .clone()
                 .unwrap_or_else(|| format!("{RELEASES_URL}/tag/{}", c.latest)),
         );
+        info.notes = c.notes.clone();
         info.checked_at = Some(c.checked_at);
         info.update_available = is_newer(&c.latest, VERSION);
         info.cached = !fetched;
@@ -354,13 +520,105 @@ pub fn channel_label(channel: &str) -> &'static str {
         "standalone" => "standalone binary",
         "homebrew" => "Homebrew",
         "pipx" => "pipx",
+        "uv" => "uv tool",
         "aur" => "Arch (AUR)",
         "pip" => "pip / PyPI",
         "npm" => "npm",
+        "scoop" => "Scoop",
         "cargo" => "Cargo",
         "source" => "source checkout",
         _ => "standalone binary",
     }
+}
+
+fn has_pip_dist_info(exe: &Path) -> bool {
+    let Some(bin_dir) = exe.parent() else {
+        return false;
+    };
+    let Some(prefix) = bin_dir.parent() else {
+        return false;
+    };
+    // Python virtual environments always place pyvenv.cfg at the env root
+    if prefix.join("pyvenv.cfg").is_file() {
+        return true;
+    }
+    // Windows pip user/global install: <prefix>/Scripts/blip.exe + <prefix>/Lib/site-packages/blip_speedtest-*.dist-info
+    let win_site = prefix.join("Lib").join("site-packages");
+    if dir_has_blip_dist_info(&win_site) {
+        return true;
+    }
+    // Unix pip user/global install: <prefix>/bin/blip + <prefix>/lib/python3.*/site-packages/blip_speedtest-*.dist-info
+    let unix_lib = prefix.join("lib");
+    if let Ok(entries) = std::fs::read_dir(&unix_lib) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("python")
+                && (dir_has_blip_dist_info(&entry.path().join("site-packages"))
+                    || dir_has_blip_dist_info(&entry.path().join("dist-packages")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn dir_has_blip_dist_info(site_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(site_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with("blip_speedtest-") && name.ends_with(".dist-info") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure, cross-platform install channel classifier from a resolved executable path.
+pub fn detect_install_channel_from_path(
+    exe: &Path,
+    is_windows: bool,
+    has_pacman: bool,
+) -> String {
+    let raw = exe.to_string_lossy().replace('\\', "/");
+    let low = raw.to_ascii_lowercase();
+
+    if low.contains("/cellar/") || low.contains("/homebrew/") || low.contains("/linuxbrew/") {
+        return "homebrew".to_string();
+    }
+    if low.contains("/pipx/venvs/") {
+        return "pipx".to_string();
+    }
+    if low.contains("/uv/tools/") {
+        return "uv".to_string();
+    }
+    if low.contains("/node_modules/@picogeeks/blip-speedtest-")
+        || low.contains("/.pnpm/@picogeeks+blip-speedtest")
+    {
+        return "npm".to_string();
+    }
+    if low.contains("/scoop/apps/blip") || low.contains("/scoop/shims/") {
+        return "scoop".to_string();
+    }
+    if !is_windows && raw == "/usr/bin/blip" && has_pacman {
+        return "aur".to_string();
+    }
+    if low.contains("/.cargo/bin/") {
+        return "cargo".to_string();
+    }
+    if low.contains("/target/debug/") || low.contains("/target/release/") {
+        return "source".to_string();
+    }
+    if low.contains("/library/python/")
+        || low.contains("/appdata/roaming/python/")
+        || low.contains("/site-packages/")
+        || has_pip_dist_info(exe)
+    {
+        return "pip".to_string();
+    }
+    "standalone".to_string()
 }
 
 pub fn detect_install_channel() -> String {
@@ -368,48 +626,61 @@ pub fn detect_install_channel() -> String {
         let norm = fake.trim().to_lowercase();
         if matches!(
             norm.as_str(),
-            "standalone" | "homebrew" | "pipx" | "aur" | "pip" | "npm" | "cargo" | "source"
+            "standalone"
+                | "homebrew"
+                | "pipx"
+                | "uv"
+                | "aur"
+                | "pip"
+                | "npm"
+                | "scoop"
+                | "cargo"
+                | "source"
         ) {
             return norm;
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        let text = exe.to_string_lossy();
-        if text.contains("/Cellar/") || text.contains("/homebrew/") || text.contains("/linuxbrew/")
-        {
-            return "homebrew".to_string();
-        }
-        if text.contains("/pipx/venvs/") {
-            return "pipx".to_string();
-        }
-        if text.contains("/node_modules/@picogeeks/blip-speedtest-") {
-            return "npm".to_string();
-        }
-        if text == "/usr/bin/blip" && Path::new("/var/lib/pacman").is_dir() {
-            return "aur".to_string();
-        }
-        if text.contains("/.cargo/bin/") {
-            return "cargo".to_string();
-        }
-        if text.contains("/target/debug/") || text.contains("/target/release/") {
-            return "source".to_string();
-        }
+        let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+        return detect_install_channel_from_path(
+            &resolved,
+            cfg!(target_os = "windows"),
+            Path::new("/var/lib/pacman").is_dir(),
+        );
     }
     "standalone".to_string()
 }
 
-pub fn upgrade_command(channel: &str) -> String {
+pub fn upgrade_command_for_os(channel: &str, is_windows: bool) -> String {
     match channel {
-        "standalone" => format!("curl -fsSL {RELEASES_URL}/latest/download/install.sh | bash"),
+        "standalone" => {
+            if is_windows {
+                format!("irm {RELEASES_URL}/latest/download/install.ps1 | iex")
+            } else {
+                format!("curl -fsSL {RELEASES_URL}/latest/download/install.sh | bash")
+            }
+        }
         "homebrew" => "brew upgrade blip-speedtest".to_string(),
         "pipx" => "pipx upgrade blip-speedtest".to_string(),
+        "uv" => "uv tool upgrade blip-speedtest".to_string(),
         "aur" => "yay -Syu blip-speedtest-bin".to_string(),
-        "pip" => "python3 -m pip install --user --upgrade blip-speedtest".to_string(),
+        "pip" => {
+            if is_windows {
+                "py -m pip install --user --upgrade blip-speedtest".to_string()
+            } else {
+                "python3 -m pip install --user --upgrade blip-speedtest".to_string()
+            }
+        }
         "npm" => "npm install -g @picogeeks/blip-speedtest@latest".to_string(),
+        "scoop" => "scoop update blip".to_string(),
         "cargo" => "cargo install blip-speedtest --force".to_string(),
         "source" => "git pull && cargo build --release".to_string(),
         _ => format!("See {RELEASES_URL}/latest"),
     }
+}
+
+pub fn upgrade_command(channel: &str) -> String {
+    upgrade_command_for_os(channel, cfg!(target_os = "windows"))
 }
 
 pub fn update_badge_text(info: Option<&UpdateInfo>) -> String {
@@ -452,6 +723,7 @@ pub fn should_auto_prompt_update(
     true
 }
 
+#[allow(dead_code)]
 pub fn release_notes_enabled() -> bool {
     SHOW_RELEASE_NOTES || env_truthy(RELEASE_NOTES_ENV)
 }
@@ -518,6 +790,7 @@ pub fn remember_update_prompt(version: &str, remind: bool, cache_path: &Path) {
         checked_at: now_epoch(),
         latest: version.to_string(),
         url: None,
+        notes: None,
         prompted: None,
         dismissed: None,
         remind: None,

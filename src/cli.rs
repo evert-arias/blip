@@ -19,7 +19,8 @@ use crate::servers::{filter_servers, normalize_country_input, ServerSpec};
 use crate::theme::{get_theme, THEME_ORDER};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
-    default_update_cache_path, detect_install_channel, upgrade_command, RELEASES_URL,
+    current_version_changelog, default_update_cache_path, detect_install_channel, open_url,
+    upgrade_command, EMBEDDED_CHANGELOG, RELEASES_URL,
 };
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +46,12 @@ pub struct CliArgs {
     pub man: bool,
 
     #[arg(
+        long = "changelog",
+        help = "Print the release changelog and exit"
+    )]
+    pub changelog: bool,
+
+    #[arg(
         long = "check-update",
         help = "Check GitHub Releases for a newer version and exit"
     )]
@@ -56,6 +63,12 @@ pub struct CliArgs {
         help = "Copy the upgrade command to the clipboard (implies --check-update)"
     )]
     pub copy: bool,
+
+    #[arg(
+        long = "open",
+        help = "Open the release page in your default browser (implies --check-update)"
+    )]
+    pub open: bool,
 
     #[arg(
         long = "doctor",
@@ -1133,15 +1146,63 @@ fn print_update_hint() {
     }
 }
 
-pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bool) -> i32 {
+pub fn run_cli_changelog(as_json: bool, no_color: bool, theme: &str) -> i32 {
+    if as_json {
+        let payload = serde_json::json!({
+            "version": VERSION,
+            "url": format!("{RELEASES_URL}/tag/v{VERSION}"),
+            "current_notes": current_version_changelog(),
+            "changelog": EMBEDDED_CHANGELOG,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        return 0;
+    }
+
+    let is_tty = std::io::stdout().is_terminal();
+    let use_color = is_tty && !no_color && std::env::var("NO_COLOR").is_err();
+    let out = CliPrinter::new(use_color, is_tty, theme);
+
+    for line in EMBEDDED_CHANGELOG.lines() {
+        let styled = if line.starts_with("# ") {
+            out.style(line, &["white", "bold"])
+        } else if line.starts_with("## ") {
+            out.style(line, &["accent", "bold"])
+        } else if line.starts_with("### ") {
+            out.style(line, &["down", "bold"])
+        } else {
+            out.style(&to_ascii(line), &["white"])
+        };
+        println!("{styled}");
+    }
+    0
+}
+
+pub fn run_cli_check_update(
+    as_json: bool,
+    no_color: bool,
+    theme: &str,
+    copy: bool,
+    open: bool,
+) -> i32 {
     let info = check_for_update(true, true, &default_update_cache_path(), None);
     let channel = detect_install_channel();
     let command = upgrade_command(&channel);
     let latest = info.latest.clone();
+    let release_url = info
+        .url
+        .clone()
+        .unwrap_or_else(|| format!("{RELEASES_URL}/latest"));
     let copied = if copy && latest.is_some() {
         copy_to_clipboard(&command)
     } else {
         false
+    };
+    let opened = if open { open_url(&release_url) } else { false };
+
+    let effective_notes = if info.update_available {
+        info.notes.clone()
+    } else {
+        info.notes.clone().or_else(current_version_changelog)
     };
 
     if as_json {
@@ -1150,6 +1211,7 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
             "latest": latest,
             "update_available": info.update_available,
             "url": info.url,
+            "release_notes": effective_notes,
             "channel": channel,
             "upgrade_command": command,
             "stale": info.stale,
@@ -1157,6 +1219,9 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
         });
         if copy {
             payload["copied"] = serde_json::json!(copied);
+        }
+        if open {
+            payload["opened"] = serde_json::json!(opened);
         }
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
         return if latest.is_some() { 0 } else { 1 };
@@ -1175,6 +1240,19 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
             "{}",
             out.style(&format!("  See {RELEASES_URL}/latest"), &["muted"])
         );
+        if open {
+            if opened {
+                println!(
+                    "{}",
+                    out.style("  Opened releases page in your browser.", &["down"])
+                );
+            } else {
+                println!(
+                    "{}",
+                    out.style("  Could not launch browser; open the URL above manually.", &["warn"])
+                );
+            }
+        }
         return 1;
     };
 
@@ -1182,13 +1260,14 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
         println!(
             "{}",
             out.style(
-                &format!("Update available: v{VERSION} → {latest_ver}"),
+                &to_ascii(&format!("Update available: v{VERSION} → {latest_ver}")),
                 &["warn", "bold"]
             )
         );
-        if let Some(url) = info.url {
-            println!("{}", out.style(&format!("  Release : {url}"), &["accent"]));
-        }
+        println!(
+            "{}",
+            out.style(&format!("  Release : {release_url}"), &["accent"])
+        );
         println!(
             "{}",
             out.style(
@@ -1208,6 +1287,40 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
                 &["down", "bold"]
             )
         );
+        println!(
+            "{}",
+            out.style(&format!("  Release : {release_url}"), &["accent"])
+        );
+        println!(
+            "{}",
+            out.style(
+                &format!("  Channel : {}", channel_label(&channel)),
+                &["muted"]
+            )
+        );
+    }
+    if let Some(ref notes) = effective_notes {
+        let heading = if info.update_available {
+            format!("What's new in {latest_ver}:")
+        } else {
+            format!("Release notes (v{VERSION}):")
+        };
+        println!();
+        println!("{}", out.style(&format!("  {heading}"), &["white", "bold"]));
+        let note_lines: Vec<&str> = notes.lines().collect();
+        let max_lines = 16usize;
+        for line in note_lines.iter().take(max_lines) {
+            println!("{}", out.style(&format!("  {}", to_ascii(line)), &["muted"]));
+        }
+        if note_lines.len() > max_lines {
+            println!(
+                "{}",
+                out.style(
+                    &format!("  ... full changelog: {release_url}"),
+                    &["accent"]
+                )
+            );
+        }
     }
     if copy {
         if copied {
@@ -1220,6 +1333,22 @@ pub fn run_cli_check_update(as_json: bool, no_color: bool, theme: &str, copy: bo
                 "{}",
                 out.style(
                     "  Clipboard unavailable; copy the command above.",
+                    &["warn"]
+                )
+            );
+        }
+    }
+    if open {
+        if opened {
+            println!(
+                "{}",
+                out.style("  Opened release page in your browser.", &["down"])
+            );
+        } else {
+            println!(
+                "{}",
+                out.style(
+                    "  Could not launch browser; open the Release URL above manually.",
                     &["warn"]
                 )
             );

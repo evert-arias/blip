@@ -140,22 +140,11 @@ pub fn builtin_servers() -> Vec<ServerSpec> {
             "Singapore, SG",
             "sin-speed.hetzner.com",
         ),
-        (
-            "ovh-rbx",
-            "OVH Roubaix",
-            "FR",
-            "Roubaix, FR",
-            "proof.ovh.net",
-        ),
     ];
 
     let mut out = vec![ServerSpec::cloudflare()];
     for (id, name, country, location, host) in static_nodes {
-        let bin_url = if host == "proof.ovh.net" {
-            format!("https://{host}/files/100Mb.dat")
-        } else {
-            format!("https://{host}/100MB.bin")
-        };
+        let bin_url = format!("https://{host}/100MB.bin");
         out.push(ServerSpec {
             id: id.to_string(),
             name: name.to_string(),
@@ -272,13 +261,15 @@ fn extract_country_code(raw: &str) -> Option<String> {
     None
 }
 
-const COUNTRY_NAMES: [(&str, &str); 32] = [
+const COUNTRY_NAMES: &[(&str, &str)] = &[
     ("indonesia", "ID"),
     ("belgium", "BE"),
     ("germany", "DE"),
     ("france", "FR"),
     ("netherlands", "NL"),
     ("united kingdom", "GB"),
+    ("england", "GB"),
+    ("scotland", "GB"),
     ("uk", "GB"),
     ("switzerland", "CH"),
     ("finland", "FI"),
@@ -291,14 +282,35 @@ const COUNTRY_NAMES: [(&str, &str); 32] = [
     ("portugal", "PT"),
     ("austria", "AT"),
     ("ireland", "IE"),
+    ("greece", "GR"),
+    ("serbia", "RS"),
+    ("czech republic", "CZ"),
+    ("czechia", "CZ"),
+    ("romania", "RO"),
+    ("hungary", "HU"),
+    ("slovakia", "SK"),
+    ("croatia", "HR"),
+    ("bulgaria", "BG"),
+    ("ukraine", "UA"),
+    ("turkey", "TR"),
+    ("israel", "IL"),
     ("united states", "US"),
     ("usa", "US"),
     ("canada", "CA"),
     ("brazil", "BR"),
     ("mexico", "MX"),
+    ("chile", "CL"),
+    ("argentina", "AR"),
+    ("colombia", "CO"),
     ("singapore", "SG"),
     ("japan", "JP"),
     ("south korea", "KR"),
+    ("hong kong", "HK"),
+    ("taiwan", "TW"),
+    ("thailand", "TH"),
+    ("vietnam", "VN"),
+    ("philippines", "PH"),
+    ("malaysia", "MY"),
     ("india", "IN"),
     ("australia", "AU"),
     ("new zealand", "NZ"),
@@ -316,7 +328,7 @@ pub fn normalize_country_input(raw: &str) -> Option<String> {
         return Some(trimmed.to_ascii_uppercase());
     }
     let lower = trimmed.to_ascii_lowercase();
-    for (name, cc) in COUNTRY_NAMES {
+    for &(name, cc) in COUNTRY_NAMES {
         if lower == name {
             return Some(cc.to_string());
         }
@@ -338,7 +350,7 @@ fn infer_country_from_name(name: &str) -> Option<String> {
         }
     }
     let lower = name.to_ascii_lowercase();
-    for (kw, cc) in COUNTRY_NAMES {
+    for &(kw, cc) in COUNTRY_NAMES {
         if lower.contains(kw) {
             return Some(cc.to_string());
         }
@@ -355,13 +367,33 @@ fn infer_country_from_name(name: &str) -> Option<String> {
         ("helsinki", "FI"),
         ("stockholm", "SE"),
         ("warsaw", "PL"),
+        ("poznan", "PL"),
+        ("prague", "CZ"),
+        ("belgrade", "RS"),
+        ("novi sad", "RS"),
+        ("athens", "GR"),
         ("milan", "IT"),
+        ("roma", "IT"),
         ("madrid", "ES"),
         ("new york", "US"),
         ("chicago", "US"),
         ("dallas", "US"),
         ("los angeles", "US"),
+        ("detroit", "US"),
+        ("grand rapids", "US"),
+        ("michigan", "US"),
+        ("atlanta", "US"),
+        ("denver", "US"),
+        ("las vegas", "US"),
+        ("seattle", "US"),
+        ("miami", "US"),
+        ("ashburn", "US"),
+        ("hillsboro", "US"),
+        ("san jose", "US"),
+        ("phoenix", "US"),
+        ("boston", "US"),
         ("toronto", "CA"),
+        ("montreal", "CA"),
         ("tokyo", "JP"),
         ("mumbai", "IN"),
         ("sydney", "AU"),
@@ -487,6 +519,22 @@ pub fn load_server_catalog_with_custom(
     allow_network: bool,
     custom: &[CustomServerEntry],
 ) -> Vec<ServerSpec> {
+    load_server_catalog_inner(cache_path, allow_network, false, custom)
+}
+
+pub fn force_refresh_server_catalog_with_custom(
+    cache_path: &Path,
+    custom: &[CustomServerEntry],
+) -> Vec<ServerSpec> {
+    load_server_catalog_inner(cache_path, true, true, custom)
+}
+
+fn load_server_catalog_inner(
+    cache_path: &Path,
+    allow_network: bool,
+    force_refresh: bool,
+    custom: &[CustomServerEntry],
+) -> Vec<ServerSpec> {
     let mut servers = custom_entries_to_specs(custom);
     for builtin in builtin_servers() {
         if !servers.iter().any(|existing| existing.id == builtin.id) {
@@ -494,11 +542,12 @@ pub fn load_server_catalog_with_custom(
         }
     }
 
-    let cache_fresh = fs::metadata(cache_path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|mt| SystemTime::now().duration_since(mt).ok())
-        .is_some_and(|age| age < SERVERS_CACHE_TTL);
+    let cache_fresh = !force_refresh
+        && fs::metadata(cache_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+            .is_some_and(|age| age < SERVERS_CACHE_TTL);
 
     let cached_raw = if cache_path.exists() && (cache_fresh || !allow_network) {
         fs::read_to_string(cache_path).ok()

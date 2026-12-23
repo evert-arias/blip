@@ -29,15 +29,15 @@ use crate::export::{
 };
 use crate::history::{DelayMetrics, HistoryRow, HistoryStore};
 use crate::servers::{
-    default_servers_cache_path, filter_servers, load_server_catalog_with_custom, resolve_server,
-    ServerSpec,
+    default_servers_cache_path, filter_servers, force_refresh_server_catalog_with_custom,
+    load_server_catalog_with_custom, resolve_server, ServerSpec,
 };
 use crate::theme::{next_theme, normalize_theme_name, TuiColors};
 use crate::update::{
     auto_update_check_enabled, channel_label, check_for_update, copy_to_clipboard,
-    default_update_cache_path, detect_install_channel, open_url, release_notes_enabled,
+    current_version_changelog, default_update_cache_path, detect_install_channel, open_url,
     remember_update_prompt, should_auto_prompt_update, update_badge_text, upgrade_command,
-    UpdateInfo,
+    UpdateInfo, RELEASES_URL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,10 +169,13 @@ pub struct BlipTuiApp {
     update_rx: Option<mpsc::Receiver<UpdateInfo>>,
     update_info: Option<UpdateInfo>,
     update_prompted: bool,
+    update_scroll: usize,
     clipboard_msg: Option<(String, Instant)>,
     test_started_at: Option<Instant>,
     check_updates: bool,
     server: ServerSpec,
+    custom_servers: Vec<CustomServerEntry>,
+    pending_saved_server_id: Option<String>,
     servers_catalog: Vec<ServerSpec>,
     servers_rx: Option<mpsc::Receiver<Vec<ServerSpec>>>,
     server_filter: String,
@@ -572,11 +575,18 @@ impl BlipTuiApp {
             Some("light") => 2,
             _ => 0,
         };
+        let mut pending_saved_server_id: Option<String> = None;
         let server = if !explicit.server {
-            store
-                .get_pref("server")
-                .and_then(|id| resolve_server(Some(&id), None, &servers_catalog).ok())
-                .unwrap_or(server)
+            if let Some(saved_id) = store.get_pref("server") {
+                if let Ok(resolved) = resolve_server(Some(&saved_id), None, &servers_catalog) {
+                    resolved
+                } else {
+                    pending_saved_server_id = Some(saved_id);
+                    server
+                }
+            } else {
+                server
+            }
         } else {
             server
         };
@@ -585,11 +595,16 @@ impl BlipTuiApp {
             st.edge_server = server.edge_label();
             st.colo_code = server.country.clone();
             st.colo_display = server.colo_label();
+            st.tls_version = if server.down_url.starts_with("http://") {
+                "Plaintext".to_string()
+            } else {
+                "TLS (rustls)".to_string()
+            };
         }
 
         // Refresh LibreSpeed server catalog in background
         let (srv_tx, srv_rx) = mpsc::channel();
-        let custom_bg = custom_servers;
+        let custom_bg = custom_servers.clone();
         std::thread::spawn(move || {
             let list = load_server_catalog_with_custom(
                 &default_servers_cache_path(),
@@ -638,10 +653,13 @@ impl BlipTuiApp {
             update_rx,
             update_info: None,
             update_prompted: false,
+            update_scroll: 0,
             clipboard_msg: None,
             test_started_at: None,
             check_updates,
             server,
+            custom_servers,
+            pending_saved_server_id,
             servers_catalog,
             servers_rx: Some(srv_rx),
             server_filter: String::new(),
@@ -662,6 +680,33 @@ impl BlipTuiApp {
             text_weight,
             live_row: None,
         })
+    }
+
+    fn apply_selected_server(&mut self, srv: ServerSpec, save_pref: bool) {
+        self.server = srv;
+        self.pending_saved_server_id = None;
+        if save_pref {
+            let _ = self.store.set_pref("server", &self.server.id);
+        }
+        if let Ok(mut st) = self.runner.state.lock() {
+            st.edge_server = self.server.edge_label();
+            if self.server.is_cloudflare() {
+                st.colo_code = st.cf_colo_code.clone();
+                st.colo_display = st.cf_colo_display.clone();
+                st.tls_version = "TLS 1.3".to_string();
+            } else {
+                st.colo_code = self.server.country.clone();
+                st.colo_display = self.server.colo_label();
+                st.tls_version = if self.server.down_url.starts_with("http://") {
+                    "Plaintext".to_string()
+                } else {
+                    "TLS (rustls)".to_string()
+                };
+            }
+            if !self.testing {
+                st.status = format!("Server: {} ({})", self.server.name, self.server.country);
+            }
+        }
     }
 
     fn open_export_modal(&mut self, scope: ExportScope) {
@@ -1069,6 +1114,16 @@ impl BlipTuiApp {
             if let Ok(list) = rx.try_recv() {
                 self.servers_catalog = list;
                 self.servers_rx = None;
+                if let Some(saved_id) = self.pending_saved_server_id.clone() {
+                    if !self.testing {
+                        if let Ok(resolved) =
+                            resolve_server(Some(&saved_id), None, &self.servers_catalog)
+                        {
+                            self.apply_selected_server(resolved, false);
+                        }
+                    }
+                    self.pending_saved_server_id = None;
+                }
             }
         }
 
@@ -1393,6 +1448,19 @@ impl BlipTuiApp {
         }
 
         if self.modal == ModalKind::Update {
+            let open_release = |app: &mut Self| {
+                let url = app
+                    .update_info
+                    .as_ref()
+                    .and_then(|u| u.url.clone())
+                    .unwrap_or_else(|| format!("{RELEASES_URL}/latest"));
+                let msg = if open_url(&url) {
+                    "Opened release page in browser!".to_string()
+                } else {
+                    format!("Could not launch browser — see {url}")
+                };
+                app.clipboard_msg = Some((msg, Instant::now()));
+            };
             match code {
                 KeyCode::Esc | KeyCode::Char('q' | 'Q') => {
                     self.modal = ModalKind::None;
@@ -1406,6 +1474,9 @@ impl BlipTuiApp {
                     };
                     self.clipboard_msg = Some((msg, Instant::now()));
                 }
+                KeyCode::Char('o' | 'O') | KeyCode::Enter => {
+                    open_release(self);
+                }
                 KeyCode::Char('r' | 'R') => {
                     if let Some(latest) = self.update_info.as_ref().and_then(|u| u.latest.as_ref())
                     {
@@ -1413,14 +1484,17 @@ impl BlipTuiApp {
                     }
                     self.modal = ModalKind::None;
                 }
-                KeyCode::Enter => {
-                    if release_notes_enabled() {
-                        if let Some(url) = self.update_info.as_ref().and_then(|u| u.url.as_ref()) {
-                            let _ = open_url(url);
-                        }
-                    } else {
-                        self.modal = ModalKind::None;
-                    }
+                KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                    self.update_scroll = self.update_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                    self.update_scroll = self.update_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.update_scroll = self.update_scroll.saturating_sub(5);
+                }
+                KeyCode::PageDown => {
+                    self.update_scroll = self.update_scroll.saturating_add(5);
                 }
                 _ => {}
             }
@@ -1429,9 +1503,29 @@ impl BlipTuiApp {
 
         if self.modal == ModalKind::Servers {
             let filtered_len = filter_servers(&self.servers_catalog, &self.server_filter).len();
+            let is_ctrl = modifiers.contains(KeyModifiers::CONTROL);
             match code {
                 KeyCode::Esc => {
                     self.modal = ModalKind::None;
+                }
+                KeyCode::Char('u' | 'U') if is_ctrl => {
+                    self.server_filter.clear();
+                    self.server_selected_idx = 0;
+                    self.server_scroll = 0;
+                }
+                KeyCode::Char('r' | 'R') if is_ctrl => {
+                    if self.servers_rx.is_none() {
+                        let (srv_tx, srv_rx) = mpsc::channel();
+                        let custom_bg = self.custom_servers.clone();
+                        std::thread::spawn(move || {
+                            let list = force_refresh_server_catalog_with_custom(
+                                &default_servers_cache_path(),
+                                &custom_bg,
+                            );
+                            let _ = srv_tx.send(list);
+                        });
+                        self.servers_rx = Some(srv_rx);
+                    }
                 }
                 KeyCode::Up => {
                     if self.server_selected_idx > 0 {
@@ -1441,6 +1535,24 @@ impl BlipTuiApp {
                 KeyCode::Down => {
                     if self.server_selected_idx + 1 < filtered_len {
                         self.server_selected_idx += 1;
+                    }
+                }
+                KeyCode::PageUp => {
+                    self.server_selected_idx = self.server_selected_idx.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    if filtered_len > 0 {
+                        self.server_selected_idx =
+                            (self.server_selected_idx + 8).min(filtered_len - 1);
+                    }
+                }
+                KeyCode::Home => {
+                    self.server_selected_idx = 0;
+                    self.server_scroll = 0;
+                }
+                KeyCode::End => {
+                    if filtered_len > 0 {
+                        self.server_selected_idx = filtered_len - 1;
                     }
                 }
                 KeyCode::Backspace => {
@@ -1453,23 +1565,11 @@ impl BlipTuiApp {
                         .get(self.server_selected_idx)
                         .map(|s| (*s).clone());
                     if let Some(srv) = picked {
-                        self.server = srv;
-                        let _ = self.store.set_pref("server", &self.server.id);
-                        if let Ok(mut st) = self.runner.state.lock() {
-                            st.edge_server = self.server.edge_label();
-                            if !self.server.is_cloudflare() {
-                                st.colo_code = self.server.country.clone();
-                                st.colo_display = self.server.colo_label();
-                            }
-                            st.status = format!(
-                                "Server: {} ({})",
-                                self.server.name, self.server.country
-                            );
-                        }
+                        self.apply_selected_server(srv, true);
                         self.modal = ModalKind::None;
                     }
                 }
-                KeyCode::Char(c) if !c.is_control() => {
+                KeyCode::Char(c) if !c.is_control() && !is_ctrl => {
                     self.server_filter.push(c);
                     self.server_selected_idx = 0;
                     self.server_scroll = 0;
@@ -1600,29 +1700,21 @@ impl BlipTuiApp {
                 }
             }
             KeyCode::Char('u' | 'U') => {
-                if self.check_updates && self.update_info.is_none() {
-                    let info = check_for_update(false, true, &default_update_cache_path(), None);
-                    self.update_info = Some(info);
+                // Non-blocking: spawn background check if not already loaded or in flight,
+                // and always open the Update / Release Notes modal so users can read
+                // changelog notes or open the GitHub Release page anytime.
+                if self.check_updates && self.update_info.is_none() && self.update_rx.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let info =
+                            check_for_update(true, true, &default_update_cache_path(), None);
+                        let _ = tx.send(info);
+                    });
+                    self.update_rx = Some(rx);
                 }
-                if let Some(ref info) = self.update_info {
-                    if info.update_available {
-                        self.modal = ModalKind::Update;
-                    } else if let Some(ref latest) = info.latest {
-                        if let Ok(mut st) = self.runner.state.lock() {
-                            st.status = format!("blip v{VERSION} is up to date (latest {latest})");
-                        }
-                    } else if let Ok(mut st) = self.runner.state.lock() {
-                        st.status = format!(
-                            "Could not check for updates — {}/latest",
-                            crate::update::RELEASES_URL
-                        );
-                    }
-                } else if let Ok(mut st) = self.runner.state.lock() {
-                    st.status = format!(
-                        "Could not check for updates — {}/latest",
-                        crate::update::RELEASES_URL
-                    );
-                }
+                self.update_scroll = 0;
+                self.clipboard_msg = None;
+                self.modal = ModalKind::Update;
             }
             KeyCode::Enter => {
                 if !self.visible_row_indices().is_empty() {
@@ -4919,36 +5011,81 @@ impl BlipTuiApp {
     }
 
     fn render_update_modal(
-        &self,
+        &mut self,
         f: &mut Frame,
         area: Rect,
         colors: &TuiColors,
         border_type: BorderType,
     ) {
-        let w = 68u16.min(area.width.saturating_sub(4));
-        let h = 13u16.min(area.height.saturating_sub(4));
+        let current_notes = current_version_changelog();
+        let (is_update_avail, release_url, notes_heading, raw_notes) = match &self.update_info {
+            Some(info) if info.update_available => {
+                let tag = info.latest.as_deref().unwrap_or("latest");
+                (
+                    true,
+                    info.url
+                        .clone()
+                        .unwrap_or_else(|| format!("{RELEASES_URL}/tag/{tag}")),
+                    format!("What's New in {tag}"),
+                    info.notes.clone(),
+                )
+            }
+            Some(info) => {
+                let url = info
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| format!("{RELEASES_URL}/tag/v{VERSION}"));
+                let notes = info.notes.clone().or(current_notes);
+                (false, url, format!("Changelog (v{VERSION})"), notes)
+            }
+            None => (
+                false,
+                format!("{RELEASES_URL}/latest"),
+                format!("Changelog (v{VERSION})"),
+                current_notes,
+            ),
+        };
+
+        let has_notes = raw_notes.as_ref().is_some_and(|s| !s.trim().is_empty());
+        let w = 72u16.min(area.width.saturating_sub(4));
+        let desired_h: u16 = if has_notes { 19 } else { 13 };
+        let h = desired_h.min(area.height.saturating_sub(4));
         let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
         f.render_widget(Clear, rect);
 
+        let border_col = if is_update_avail {
+            colors.warn
+        } else {
+            colors.accent
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
             .padding(Padding::new(2, 2, 1, 1))
-            .border_style(Style::default().fg(colors.warn))
+            .border_style(Style::default().fg(border_col))
             .title(Span::styled(
-                " BLIP UPDATE ",
+                if is_update_avail {
+                    " BLIP UPDATE "
+                } else {
+                    " BLIP RELEASE & CHANGELOG "
+                },
                 Style::default()
-                    .fg(colors.warn)
+                    .fg(border_col)
                     .add_modifier(Modifier::BOLD),
             ));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.height < 5 || inner.width < 20 {
+            return;
+        }
 
         let channel = detect_install_channel();
         let cmd = upgrade_command(&channel);
 
-        let mut lines = Vec::new();
+        let mut header_lines = Vec::new();
         if let Some(ref info) = self.update_info {
             if info.update_available {
-                lines.push(Line::from(Span::styled(
+                header_lines.push(Line::from(Span::styled(
                     to_ascii(&format!(
                         "Update available: v{VERSION} → {}",
                         info.latest.as_deref().unwrap_or("")
@@ -4958,45 +5095,165 @@ impl BlipTuiApp {
                         .add_modifier(Modifier::BOLD),
                 )));
             } else if let Some(ref latest) = info.latest {
-                lines.push(Line::from(Span::styled(
+                header_lines.push(Line::from(Span::styled(
                     format!("blip v{VERSION} is up to date (latest {latest})"),
                     Style::default()
                         .fg(colors.down)
                         .add_modifier(Modifier::BOLD),
                 )));
             } else {
-                lines.push(Line::from(Span::styled(
+                header_lines.push(Line::from(Span::styled(
                     "Update check unavailable right now.",
                     Style::default().fg(colors.warn),
                 )));
             }
         } else {
-            lines.push(Line::from("Checking for updates..."));
+            header_lines.push(Line::from(Span::styled(
+                "Checking GitHub Releases for updates...",
+                Style::default().fg(colors.muted),
+            )));
         }
 
-        lines.push(Line::from(vec![
+        header_lines.push(Line::from(vec![
             Span::styled("Channel  ", Style::default().fg(colors.muted)),
             Span::styled(channel_label(&channel), Style::default().fg(colors.white)),
         ]));
-        lines.push(Line::from(vec![
-            Span::styled("Upgrade  ", Style::default().fg(colors.muted)),
-            Span::styled(cmd, Style::default().fg(colors.accent)),
-        ]));
-        if let Some((ref msg, _)) = self.clipboard_msg {
-            lines.push(Line::from(Span::styled(
-                msg.as_str(),
-                Style::default().fg(colors.down),
-            )));
-        } else {
-            lines.push(Line::from(""));
+        if is_update_avail || !has_notes {
+            header_lines.push(Line::from(vec![
+                Span::styled("Upgrade  ", Style::default().fg(colors.muted)),
+                Span::styled(cmd, Style::default().fg(colors.accent)),
+            ]));
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "[C] Copy command  [R] Remind next launch  [Esc] Close",
-            Style::default().fg(colors.muted),
-        )));
+        header_lines.push(Line::from(vec![
+            Span::styled("Release  ", Style::default().fg(colors.muted)),
+            Span::styled(release_url, Style::default().fg(colors.accent)),
+        ]));
 
-        f.render_widget(Paragraph::new(lines).block(block), rect);
+        let header_h = header_lines.len() as u16;
+        f.render_widget(
+            Paragraph::new(header_lines),
+            Rect::new(inner.x, inner.y, inner.width, header_h.min(inner.height)),
+        );
+
+        let mut can_scroll = false;
+        // Reserve bottom 2 rows: feedback line + footer keybinds
+        let notes_y = inner.y + header_h + 1;
+        let footer_y = inner.y + inner.height.saturating_sub(1);
+        let msg_y = footer_y.saturating_sub(1);
+
+        if let Some(ref notes) = raw_notes {
+            if msg_y > notes_y + 1 {
+                let wrap_w = (inner.width as usize).saturating_sub(2).max(16);
+                let mut wrapped: Vec<(String, bool)> = Vec::new();
+                for raw_line in notes.lines() {
+                    let clean = to_ascii(raw_line.trim_end());
+                    let is_hdr = clean.starts_with('#');
+                    let display = if is_hdr {
+                        clean.trim_start_matches('#').trim().to_string()
+                    } else {
+                        clean
+                    };
+                    if display.is_empty() {
+                        if wrapped.last().is_some_and(|(s, _)| !s.is_empty()) {
+                            wrapped.push((String::new(), false));
+                        }
+                        continue;
+                    }
+                    // Simple word-wrap to fit modal width cleanly
+                    let mut cur = String::new();
+                    for word in display.split_whitespace() {
+                        if cur.is_empty() {
+                            cur.push_str(word);
+                        } else if cur.chars().count() + 1 + word.chars().count() <= wrap_w {
+                            cur.push(' ');
+                            cur.push_str(word);
+                        } else {
+                            wrapped.push((cur, is_hdr));
+                            cur = format!("  {word}");
+                        }
+                    }
+                    if !cur.is_empty() {
+                        wrapped.push((cur, is_hdr));
+                    }
+                }
+
+                let view_h = (msg_y - notes_y - 1) as usize;
+                can_scroll = wrapped.len() > view_h;
+                let max_scroll = wrapped.len().saturating_sub(view_h);
+                if self.update_scroll > max_scroll {
+                    self.update_scroll = max_scroll;
+                }
+                let scroll_tag = if can_scroll {
+                    format!(
+                        " ({}-{}/{})",
+                        self.update_scroll + 1,
+                        (self.update_scroll + view_h).min(wrapped.len()),
+                        wrapped.len()
+                    )
+                } else {
+                    String::new()
+                };
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            notes_heading,
+                            Style::default()
+                                .fg(colors.white)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(scroll_tag, Style::default().fg(colors.muted)),
+                    ])),
+                    Rect::new(inner.x, notes_y, inner.width, 1),
+                );
+                let visible_lines: Vec<Line<'static>> = wrapped
+                    .into_iter()
+                    .skip(self.update_scroll)
+                    .take(view_h)
+                    .map(|(txt, is_hdr)| {
+                        let st = if is_hdr {
+                            Style::default()
+                                .fg(colors.down)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(colors.muted)
+                        };
+                        Line::from(Span::styled(txt, st))
+                    })
+                    .collect();
+                f.render_widget(
+                    Paragraph::new(visible_lines),
+                    Rect::new(inner.x, notes_y + 1, inner.width, view_h as u16),
+                );
+            }
+        }
+
+        if let Some((ref msg, _)) = self.clipboard_msg {
+            let col = if msg.starts_with("Could not") || msg.starts_with("Clipboard unavailable") {
+                colors.warn
+            } else {
+                colors.down
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(msg.as_str(), Style::default().fg(col))),
+                Rect::new(inner.x, msg_y, inner.width, 1),
+            );
+        }
+
+        let mut footer_parts = vec!["[C] Copy", "[O] Open release"];
+        if is_update_avail {
+            footer_parts.push("[R] Remind");
+        }
+        if can_scroll {
+            footer_parts.push("↑/↓ Scroll");
+        }
+        footer_parts.push("[Esc] Close");
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                to_ascii(&footer_parts.join("  ")),
+                Style::default().fg(colors.muted),
+            )),
+            Rect::new(inner.x, footer_y, inner.width, 1),
+        );
     }
 
     fn render_servers_modal(
@@ -5037,6 +5294,11 @@ impl BlipTuiApp {
             self.server_selected_idx = filtered.len() - 1;
         }
 
+        let count_label = if self.servers_rx.is_some() {
+            format!("   ({} available · refreshing...)", filtered.len())
+        } else {
+            format!("   ({} available)", filtered.len())
+        };
         let filter_line = Line::from(vec![
             Span::styled("Filter: ", Style::default().fg(colors.muted)),
             Span::styled(
@@ -5045,17 +5307,22 @@ impl BlipTuiApp {
                     .fg(colors.white)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!("   ({} available)", filtered.len()),
-                Style::default().fg(colors.muted),
-            ),
+            Span::styled(to_ascii(&count_label), Style::default().fg(colors.muted)),
         ]);
         f.render_widget(
             Paragraph::new(filter_line),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
 
-        let list_h = inner.height.saturating_sub(3) as usize;
+        let selected_cross_up = filtered
+            .get(self.server_selected_idx)
+            .is_some_and(|s| s.up_url.contains("postman-echo.com"));
+        let reserved_bottom: u16 = if selected_cross_up && inner.height >= 6 {
+            3
+        } else {
+            2
+        };
+        let list_h = inner.height.saturating_sub(reserved_bottom + 1) as usize;
         if self.server_selected_idx < self.server_scroll {
             self.server_scroll = self.server_selected_idx;
         } else if list_h > 0 && self.server_selected_idx >= self.server_scroll + list_h {
@@ -5142,9 +5409,19 @@ impl BlipTuiApp {
             }
         }
 
+        if selected_cross_up && inner.height >= 6 {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    to_ascii("Note: static HTTP node — upload uses postman-echo.com fallback"),
+                    Style::default().fg(colors.warn),
+                )),
+                Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+            );
+        }
+
         f.render_widget(
             Paragraph::new(Span::styled(
-                to_ascii("Type to filter  •  ↑/↓ Select  •  Enter Apply  •  Esc Close"),
+                to_ascii("Type filter  •  ↑/↓/PgUp/Dn  •  Enter Apply  •  Ctrl+R Refresh  •  Esc"),
                 Style::default().fg(colors.muted),
             )),
             Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),

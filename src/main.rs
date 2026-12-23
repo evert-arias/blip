@@ -14,9 +14,9 @@ mod update;
 use clap::Parser;
 
 use crate::cli::{
-    render_man_page, resolve_cli_format, run_cli_check_update, run_cli_explain, run_cli_export,
-    run_cli_history, run_cli_history_export_stdout, run_cli_list_servers, run_cli_test,
-    run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat,
+    render_man_page, resolve_cli_format, run_cli_changelog, run_cli_check_update, run_cli_explain,
+    run_cli_export, run_cli_history, run_cli_history_export_stdout, run_cli_list_servers,
+    run_cli_test, run_install_desktop, run_uninstall_desktop, CliArgs, OutputFormat,
 };
 use crate::config::{load_config, resolve_settings, CliOverrides, THEME_ENV};
 use crate::constants::{set_unicode, size_preset_for_mb};
@@ -101,6 +101,10 @@ fn main() {
         std::process::exit(run_cli_explain(settings.no_color, &settings.theme));
     }
 
+    if args.changelog {
+        std::process::exit(run_cli_changelog(as_json, settings.no_color, &settings.theme));
+    }
+
     if args.doctor {
         let code = run_doctor(
             &settings.db,
@@ -113,8 +117,14 @@ fn main() {
         std::process::exit(code);
     }
 
-    if args.check_update || args.copy {
-        let code = run_cli_check_update(as_json, settings.no_color, &settings.theme, args.copy);
+    if args.check_update || args.copy || args.open {
+        let code = run_cli_check_update(
+            as_json,
+            settings.no_color,
+            &settings.theme,
+            args.copy,
+            args.open,
+        );
         std::process::exit(code);
     }
 

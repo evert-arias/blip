@@ -10,7 +10,7 @@ use crate::bufferbloat::{
     compute_blip_score, compute_loaded_stats, compute_loaded_stats_with_timeouts,
     diagnose_bufferbloat_directional, median_sorted, GatewayReport, LoadedLatencyStats,
 };
-use crate::constants::{parse_colo_info, USER_AGENT_BROWSER, VPN_PREFIXES};
+use crate::constants::{parse_colo_info, USER_AGENT_BROWSER, VERSION, VPN_PREFIXES};
 use crate::servers::{ProviderKind, ServerSpec};
 
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +79,8 @@ pub struct RunnerState {
     pub ip: String,
     pub colo_code: String,
     pub colo_display: String,
+    pub cf_colo_code: String,
+    pub cf_colo_display: String,
     pub edge_server: String,
     pub tls_version: String,
     pub iface_summary: String,
@@ -109,6 +111,8 @@ impl Default for RunnerState {
             ip: "...".to_string(),
             colo_code: "--".to_string(),
             colo_display: "Detecting...".to_string(),
+            cf_colo_code: "--".to_string(),
+            cf_colo_display: "Detecting...".to_string(),
             edge_server: "speed.cloudflare.com (Anycast)".to_string(),
             tls_version: "TLS 1.3".to_string(),
             iface_summary: "Detecting...".to_string(),
@@ -249,6 +253,8 @@ impl SpeedTestRunner {
         };
         if let Some((code, disp)) = parse_cf_ray_colo(raw) {
             let mut st = self.state.lock().unwrap();
+            st.cf_colo_code = code.clone();
+            st.cf_colo_display = disp.clone();
             st.colo_code = code;
             st.colo_display = disp;
         }
@@ -312,10 +318,14 @@ impl SpeedTestRunner {
                     st.asn = asn_str;
                     st.location = location;
                     st.ip = ip;
-                    st.colo_code = colo_code;
-                    st.colo_display = colo_disp;
-                    st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
-                    st.tls_version = "TLS 1.3".to_string();
+                    st.cf_colo_code = colo_code.clone();
+                    st.cf_colo_display = colo_disp.clone();
+                    if st.edge_server.starts_with("speed.cloudflare.com") {
+                        st.colo_code = colo_code;
+                        st.colo_display = colo_disp;
+                        st.edge_server = "speed.cloudflare.com (Anycast)".to_string();
+                        st.tls_version = "TLS 1.3".to_string();
+                    }
                     return;
                 }
             }
@@ -360,9 +370,13 @@ impl SpeedTestRunner {
                     st.asn = asn_str;
                     st.location = location;
                     st.ip = ip;
-                    st.colo_code = colo_code;
-                    st.colo_display = colo_disp;
-                    st.tls_version = "TLS 1.3".to_string();
+                    st.cf_colo_code = colo_code.clone();
+                    st.cf_colo_display = colo_disp.clone();
+                    if st.edge_server.starts_with("speed.cloudflare.com") {
+                        st.colo_code = colo_code;
+                        st.colo_display = colo_disp;
+                        st.tls_version = "TLS 1.3".to_string();
+                    }
                     return;
                 }
             }
@@ -454,28 +468,55 @@ impl SpeedTestRunner {
         let do_ping_req = |ag: &ureq::Agent,
                            req_timeout: Option<Duration>|
          -> Result<(Option<String>, Option<f64>), TestError> {
-            let mut req = match server.provider {
-                ProviderKind::Cloudflare => Self::apply_browser_headers(ag.get(&server.ping_url)),
-                ProviderKind::LibreSpeed => ag
-                    .get(&server.ping_url)
-                    .set("User-Agent", USER_AGENT_BROWSER),
-                ProviderKind::StaticHttp => ag
-                    .head(&server.ping_url)
-                    .set("User-Agent", USER_AGENT_BROWSER),
+            let call_req = |use_head: bool| -> Result<ureq::Response, Box<ureq::Error>> {
+                let mut req = match server.provider {
+                    ProviderKind::Cloudflare => {
+                        Self::apply_browser_headers(ag.get(&server.ping_url))
+                    }
+                    ProviderKind::LibreSpeed => ag
+                        .get(&server.ping_url)
+                        .set("User-Agent", USER_AGENT_BROWSER),
+                    ProviderKind::StaticHttp if use_head => ag
+                        .head(&server.ping_url)
+                        .set("User-Agent", &format!("blip/{VERSION}")),
+                    ProviderKind::StaticHttp => ag
+                        .get(&server.ping_url)
+                        .set("User-Agent", &format!("blip/{VERSION}"))
+                        .set("Range", "bytes=0-0"),
+                };
+                if let Some(t) = req_timeout {
+                    req = req.timeout(t);
+                }
+                req.call().map_err(Box::new)
             };
-            if let Some(t) = req_timeout {
-                req = req.timeout(t);
-            }
-            let resp = req.call().map_err(|e| match e {
-                ureq::Error::Status(403, _) => TestError::Permission("HTTP 403".to_string()),
-                ureq::Error::Status(code, _) => TestError::Other(format!("HTTP {code}")),
-                other => TestError::Other(other.to_string()),
-            })?;
+            let resp = match call_req(false) {
+                Ok(r) => r,
+                Err(e)
+                    if server.provider == ProviderKind::StaticHttp
+                        && matches!(*e, ureq::Error::Status(405 | 416 | 501, _)) =>
+                {
+                    call_req(true).map_err(|e| match *e {
+                        ureq::Error::Status(403, _) => TestError::Permission("HTTP 403".to_string()),
+                        ureq::Error::Status(code, _) => TestError::Other(format!("HTTP {code}")),
+                        other => TestError::Other(other.to_string()),
+                    })?
+                }
+                Err(e) => match *e {
+                    ureq::Error::Status(403, _) => {
+                        return Err(TestError::Permission("HTTP 403".to_string()));
+                    }
+                    ureq::Error::Status(code, _) => {
+                        return Err(TestError::Other(format!("HTTP {code}")));
+                    }
+                    other => return Err(TestError::Other(other.to_string())),
+                },
+            };
             let cf_ray = resp.header("cf-ray").map(|s| s.to_string());
             let server_timing_ms = resp
                 .header("server-timing")
                 .and_then(parse_server_timing_ms);
-            let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
+            // Bound drain to 4 KB so Range-ignoring static mirrors never pull full files on ping.
+            let _ = std::io::copy(&mut resp.into_reader().take(4096), &mut std::io::sink());
             Ok((cf_ray, server_timing_ms))
         };
 
@@ -769,7 +810,7 @@ impl SpeedTestRunner {
                         ProviderKind::StaticHttp => {
                             let mut r = ag
                                 .get(&srv.down_url)
-                                .set("User-Agent", USER_AGENT_BROWSER);
+                                .set("User-Agent", &format!("blip/{VERSION}"));
                             if use_range {
                                 let end = range_offset + 25_000_000 - 1;
                                 r = r.set("Range", &format!("bytes={range_offset}-{end}"));
@@ -1969,16 +2010,49 @@ impl LoadedLatencyProbe {
             // Use 5s timeout so severe Grade-F bufferbloat spikes (2–4.5s) are measured
             // instead of silently dropped by a short timeout.
             let ag = SpeedTestRunner::build_agent(5);
-            // Warm up keep-alive TLS/TCP connection once so handshake doesn't skew loaded latency.
-            let warmup_req = match provider {
-                ProviderKind::Cloudflare => SpeedTestRunner::apply_browser_headers(ag.get(&ping_url)),
-                ProviderKind::LibreSpeed => ag.get(&ping_url).set("User-Agent", USER_AGENT_BROWSER),
-                ProviderKind::StaticHttp => ag.head(&ping_url).set("User-Agent", USER_AGENT_BROWSER),
+            let call_probe = |use_head: bool| -> Result<ureq::Response, Box<ureq::Error>> {
+                match provider {
+                    ProviderKind::Cloudflare => {
+                        SpeedTestRunner::apply_browser_headers(ag.get(&ping_url)).call()
+                    }
+                    ProviderKind::LibreSpeed => ag
+                        .get(&ping_url)
+                        .set("User-Agent", USER_AGENT_BROWSER)
+                        .call(),
+                    ProviderKind::StaticHttp if use_head => ag
+                        .head(&ping_url)
+                        .set("User-Agent", &format!("blip/{VERSION}"))
+                        .call(),
+                    ProviderKind::StaticHttp => ag
+                        .get(&ping_url)
+                        .set("User-Agent", &format!("blip/{VERSION}"))
+                        .set("Range", "bytes=0-0")
+                        .call(),
+                }
+                .map_err(Box::new)
             };
-            let warmed = match warmup_req.call() {
+            let mut static_use_head = false;
+            // Warm up keep-alive TLS/TCP connection once so handshake doesn't skew loaded latency.
+            let warmed = match call_probe(false) {
                 Ok(resp) => {
-                    let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
+                    let _ = std::io::copy(&mut resp.into_reader().take(4096), &mut std::io::sink());
                     true
+                }
+                Err(e)
+                    if provider == ProviderKind::StaticHttp
+                        && matches!(*e, ureq::Error::Status(405 | 416 | 501, _)) =>
+                {
+                    static_use_head = true;
+                    match call_probe(true) {
+                        Ok(resp) => {
+                            let _ = std::io::copy(
+                                &mut resp.into_reader().take(4096),
+                                &mut std::io::sink(),
+                            );
+                            true
+                        }
+                        Err(_) => false,
+                    }
                 }
                 Err(_) => false,
             };
@@ -1986,17 +2060,12 @@ impl LoadedLatencyProbe {
             let start_t0 = Instant::now();
             while !stop_bg.load(Ordering::Relaxed) && !runner.is_cancelled() {
                 let t0 = Instant::now();
-                let req = match provider {
-                    ProviderKind::Cloudflare => SpeedTestRunner::apply_browser_headers(ag.get(&ping_url)),
-                    ProviderKind::LibreSpeed => ag.get(&ping_url).set("User-Agent", USER_AGENT_BROWSER),
-                    ProviderKind::StaticHttp => ag.head(&ping_url).set("User-Agent", USER_AGENT_BROWSER),
-                };
-                match req.call() {
+                match call_probe(static_use_head) {
                     Ok(resp) => {
                         let server_ms = resp
                             .header("server-timing")
                             .and_then(parse_server_timing_ms);
-                        let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
+                        let _ = std::io::copy(&mut resp.into_reader().take(4096), &mut std::io::sink());
                         let raw_ms = t0.elapsed().as_secs_f64() * 1000.0;
                         let ms = match server_ms {
                             Some(srv) if srv >= 0.0 && srv < raw_ms => (raw_ms - srv).max(0.1),

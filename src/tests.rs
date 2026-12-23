@@ -192,6 +192,7 @@ fn test_update_version_and_prompt_logic() {
         installed: "0.6.0".to_string(),
         latest: Some("v0.7.0".to_string()),
         url: Some("https://example.com".to_string()),
+        notes: None,
         update_available: true,
         checked_at: Some(100),
         stale: false,
@@ -1624,4 +1625,339 @@ eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000
 ";
     assert_eq!(parse_all_ping_rtts(multi_ping), vec![1.82, 2.15, 1.95]);
 }
+
+#[test]
+fn test_install_channel_detection_and_os_upgrade_commands() {
+    use crate::update::{
+        channel_label, detect_install_channel_from_path, upgrade_command_for_os,
+    };
+    use std::path::Path;
+
+    // Homebrew (macOS & Linuxbrew)
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new("/opt/homebrew/Cellar/blip-speedtest/0.10.0/bin/blip"),
+            false,
+            false
+        ),
+        "homebrew"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new("/home/linuxbrew/.linuxbrew/Cellar/blip-speedtest/0.10.0/bin/blip"),
+            false,
+            false
+        ),
+        "homebrew"
+    );
+
+    // Cargo & source checkout with Windows backslashes and Unix forward slashes
+    assert_eq!(
+        detect_install_channel_from_path(Path::new(r"C:\Users\alice\.cargo\bin\blip.exe"), true, false),
+        "cargo"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(Path::new("/home/alice/.cargo/bin/blip"), false, false),
+        "cargo"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(Path::new(r"C:\dev\blip\target\release\blip.exe"), true, false),
+        "source"
+    );
+
+    // npm, pnpm, pipx, uv, scoop, AUR
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new(r"C:\Users\alice\AppData\Roaming\npm\node_modules\@picogeeks\blip-speedtest-linux-x64\bin\blip"),
+            true,
+            false
+        ),
+        "npm"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new("/home/alice/.local/share/pnpm/global/5/.pnpm/@picogeeks+blip-speedtest-linux-x64@0.10.0/node_modules/@picogeeks/blip-speedtest-linux-x64/bin/blip"),
+            false,
+            false
+        ),
+        "npm"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new(r"C:\Users\alice\.local\pipx\venvs\blip-speedtest\Scripts\blip.exe"),
+            true,
+            false
+        ),
+        "pipx"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new("/home/alice/.local/share/uv/tools/blip-speedtest/bin/blip"),
+            false,
+            false
+        ),
+        "uv"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new(r"C:\Users\alice\scoop\apps\blip\current\blip.exe"),
+            true,
+            false
+        ),
+        "scoop"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(Path::new("/usr/bin/blip"), false, true),
+        "aur"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(Path::new("/usr/bin/blip"), false, false),
+        "standalone"
+    );
+
+    // pip detection via macOS/Windows Python user paths AND real venv/dist-info directory layout
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new("/Users/alice/Library/Python/3.12/bin/blip"),
+            false,
+            false
+        ),
+        "pip"
+    );
+    assert_eq!(
+        detect_install_channel_from_path(
+            Path::new(r"C:\Users\alice\AppData\Roaming\Python\Python312\Scripts\blip.exe"),
+            true,
+            false
+        ),
+        "pip"
+    );
+    let tmp_venv = TempDir::new().unwrap();
+    std::fs::write(tmp_venv.path().join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    let venv_bin = tmp_venv.path().join("bin");
+    std::fs::create_dir_all(&venv_bin).unwrap();
+    let venv_exe = venv_bin.join("blip");
+    assert_eq!(
+        detect_install_channel_from_path(&venv_exe, false, false),
+        "pip"
+    );
+
+    // OS-aware upgrade commands
+    assert!(upgrade_command_for_os("standalone", true).contains("install.ps1"));
+    assert!(upgrade_command_for_os("standalone", false).contains("install.sh"));
+    assert_eq!(upgrade_command_for_os("uv", false), "uv tool upgrade blip-speedtest");
+    assert_eq!(upgrade_command_for_os("scoop", true), "scoop update blip");
+    assert_eq!(channel_label("uv"), "uv tool");
+    assert_eq!(channel_label("scoop"), "Scoop");
+}
+
+#[test]
+fn test_changelog_extraction_and_cli_flags() {
+    use crate::cli::CliArgs;
+    use crate::update::{
+        current_version_changelog, extract_changelog_section, release_notes_enabled,
+        EMBEDDED_CHANGELOG,
+    };
+    use clap::Parser;
+
+    assert!(release_notes_enabled());
+    let cur = current_version_changelog().expect("current version should exist in CHANGELOG.md");
+    assert!(!cur.is_empty());
+
+    let sample = "\
+# Changelog
+
+## [v0.10.0]
+
+### Added
+- Bufferbloat soak mode
+
+## [v0.9.0]
+
+### Added
+- Multi-stream engine
+";
+    assert_eq!(
+        extract_changelog_section(sample, "v0.10.0").as_deref(),
+        Some("### Added\n- Bufferbloat soak mode")
+    );
+    assert_eq!(
+        extract_changelog_section(sample, "0.10.0-rc.1").as_deref(),
+        Some("### Added\n- Bufferbloat soak mode")
+    );
+    assert_eq!(
+        extract_changelog_section(sample, "v0.9.0").as_deref(),
+        Some("### Added\n- Multi-stream engine")
+    );
+    assert_eq!(extract_changelog_section(sample, "v9.9.9"), None);
+    assert!(EMBEDDED_CHANGELOG.contains("## [v0.10.0]"));
+
+    let cl_args = CliArgs::try_parse_from(["blip", "--changelog"]).unwrap();
+    assert!(cl_args.changelog);
+    let open_args = CliArgs::try_parse_from(["blip", "--check-update", "--open"]).unwrap();
+    assert!(open_args.check_update && open_args.open);
+}
+
+#[test]
+fn test_static_http_ping_handles_servers_that_drop_head() {
+    use crate::engine::{SpeedTestRunner, TestOptions};
+    use crate::servers::{ProviderKind, ServerSpec};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Mock server mimicking Hetzner nginx: immediately drops HEAD connections (empty reply),
+    // while serving GET Range: bytes=0-0 -> 206 Partial Content and full Range downloads.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let head_hits = Arc::new(AtomicUsize::new(0));
+    let range_zero_hits = Arc::new(AtomicUsize::new(0));
+
+    let stop_bg = stop_srv.clone();
+    let head_bg = head_hits.clone();
+    let range_bg = range_zero_hits.clone();
+
+    let srv_handle = std::thread::spawn(move || {
+        let payload = Arc::new(vec![b'z'; 131_072]);
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = payload.clone();
+                    let head_bg = head_bg.clone();
+                    let range_bg = range_bg.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut hdr_buf = [0u8; 4096];
+                        loop {
+                            let n = match stream.read(&mut hdr_buf) {
+                                Ok(n) if n > 0 => n,
+                                _ => break,
+                            };
+                            let req_str = String::from_utf8_lossy(&hdr_buf[..n]);
+                            let first_line = req_str.lines().next().unwrap_or("");
+                            if first_line.starts_with("HEAD ") {
+                                head_bg.fetch_add(1, Ordering::Relaxed);
+                                // Drop connection without replying (Hetzner nginx 444 behavior)
+                                break;
+                            } else if first_line.starts_with("GET /100MB.bin") {
+                                let is_ping_range = req_str
+                                    .lines()
+                                    .any(|l| l.eq_ignore_ascii_case("range: bytes=0-0"));
+                                if is_ping_range {
+                                    range_bg.fetch_add(1, Ordering::Relaxed);
+                                    let hdr = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/131072\r\nConnection: keep-alive\r\n\r\nz";
+                                    if stream.write_all(hdr).is_err() {
+                                        break;
+                                    }
+                                } else {
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        payload.len()
+                                    );
+                                    if stream.write_all(hdr.as_bytes()).is_ok() {
+                                        let _ = stream.write_all(&payload);
+                                    }
+                                    break;
+                                }
+                            } else if first_line.starts_with("POST /up") {
+                                let cl = req_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                let body_start =
+                                    req_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
+                                let mut rem = cl.saturating_sub(n.saturating_sub(body_start));
+                                let mut sink = [0u8; 16384];
+                                while rem > 0 {
+                                    let to_read = rem.min(sink.len());
+                                    match stream.read(&mut sink[..to_read]) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(k) => rem -= k,
+                                    }
+                                }
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = ServerSpec {
+        id: "mock-hetzner".to_string(),
+        name: "Mock Hetzner".to_string(),
+        country: "DE".to_string(),
+        location: "Nuremberg, DE".to_string(),
+        provider: ProviderKind::StaticHttp,
+        host: format!("127.0.0.1:{}", addr.port()),
+        ping_url: format!("http://127.0.0.1:{}/100MB.bin", addr.port()),
+        down_url: format!("http://127.0.0.1:{}/100MB.bin", addr.port()),
+        up_url: format!("http://127.0.0.1:{}/up", addr.port()),
+    };
+
+    let runner = SpeedTestRunner::new();
+    let opts = TestOptions {
+        duration_secs: 2,
+        streams: Some(2),
+        max_down_bytes: 2_000_000,
+        max_up_bytes: 2_000_000,
+        bufferbloat_mode: false,
+    };
+    let res = runner.run_test_with_options(&server, opts).unwrap();
+    assert_eq!(head_hits.load(Ordering::Relaxed), 0);
+    assert!(range_zero_hits.load(Ordering::Relaxed) >= 11);
+    assert!(res.ping_ms > 0.0);
+    assert!(res.down_mbps > 0.0);
+    assert!(res.up_mbps > 0.0);
+
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+}
+
+#[test]
+fn test_expanded_server_country_inference_and_no_ovh() {
+    use crate::servers::{builtin_servers, parse_librespeed_json};
+
+    let builtins = builtin_servers();
+    assert!(!builtins.iter().any(|s| s.id == "ovh-rbx"));
+    assert!(builtins.iter().any(|s| s.id == "hetzner-sin"));
+
+    let sample = r#"[
+        {"id": 104, "name": "Argalasti, Magnesia, Greece", "server": "https://argalasti.example/"},
+        {"id": 106, "name": "Belgrade, Serbia (SOX)", "server": "https://sox.example/"},
+        {"id": 79,  "name": "Prague, Czech Republic (CESNET)", "server": "https://cesnet.example/"},
+        {"id": 109, "name": "Detroit, Michigan (RackGenius)", "server": "https://dtw.example/"},
+        {"id": 49,  "name": "London, England (Clouvider)", "server": "https://lon.example/"}
+    ]"#;
+    let parsed = parse_librespeed_json(sample);
+    let cc = |id: &str| parsed.iter().find(|s| s.id == id).unwrap().country.as_str();
+    assert_eq!(cc("ls-104"), "GR");
+    assert_eq!(cc("ls-106"), "RS");
+    assert_eq!(cc("ls-79"), "CZ");
+    assert_eq!(cc("ls-109"), "US");
+    assert_eq!(cc("ls-49"), "GB");
+}
+
 

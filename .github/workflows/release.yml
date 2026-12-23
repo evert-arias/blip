@@ -203,13 +203,31 @@ jobs:
           if [[ "${{ github.ref_name }}" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
+          TAG_BASE="${GITHUB_REF_NAME%%-*}"
+          NOTES_ARGS="--generate-notes"
+          EXTRA_ASSETS=()
+          if [ -f CHANGELOG.md ]; then
+            awk -v ver="${TAG_BASE#v}" '
+              /^## \[/ {
+                if (found) exit
+                if ($0 ~ "^## \\[v?" ver "\\]") { found=1; next }
+              }
+              found { print }
+            ' CHANGELOG.md > dist/RELEASE_NOTES.md || true
+            if [ -s dist/RELEASE_NOTES.md ]; then
+              NOTES_ARGS="--notes-file dist/RELEASE_NOTES.md"
+              EXTRA_ASSETS+=(dist/RELEASE_NOTES.md)
+            else
+              rm -f dist/RELEASE_NOTES.md
+            fi
+          fi
           if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
             gh release delete "${{ github.ref_name }}" --yes
           fi
           gh release create "${{ github.ref_name }}" \
-            dist/blip-* dist/blip.1 dist/SHA256SUMS dist/install.sh dist/install.ps1 \
+            dist/blip-* dist/blip.1 dist/SHA256SUMS dist/install.sh dist/install.ps1 "${EXTRA_ASSETS[@]}" \
             --title "${{ github.ref_name }}" \
-            --generate-notes \
+            $NOTES_ARGS \
             $PRERELEASE_FLAG
 
   publish-pypi:
