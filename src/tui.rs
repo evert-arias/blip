@@ -2127,7 +2127,7 @@ impl BlipTuiApp {
             let disp_vpn = if st.vpn_name.is_empty() {
                 String::new()
             } else if self.privacy {
-                MASK_VISUAL_SHORT.to_string()
+                to_ascii(MASK_VISUAL_SHORT)
             } else {
                 st.vpn_name.clone()
             };
@@ -2457,7 +2457,7 @@ impl BlipTuiApp {
         let disp_vpn = if st.vpn_name.is_empty() {
             String::new()
         } else if self.privacy {
-            MASK_VISUAL_SHORT.to_string()
+            to_ascii(MASK_VISUAL_SHORT)
         } else {
             st.vpn_name.clone()
         };
@@ -3950,7 +3950,10 @@ impl BlipTuiApp {
                 if !cv.is_empty() {
                     preview_spans.push(sep);
                     preview_spans.push(Span::styled("VPN: ", Style::default().fg(colors.muted)));
-                    preview_spans.push(Span::styled(MASK_VISUAL_SHORT, Style::default().fg(colors.warn)));
+                    preview_spans.push(Span::styled(
+                        to_ascii(MASK_VISUAL_SHORT),
+                        Style::default().fg(colors.warn),
+                    ));
                 }
             } else {
                 preview_spans.push(Span::styled(
@@ -4323,7 +4326,7 @@ impl BlipTuiApp {
         let disp_vpn = if cv.is_empty() {
             String::new()
         } else if self.privacy {
-            MASK_VISUAL_SHORT.to_string()
+            to_ascii(MASK_VISUAL_SHORT)
         } else {
             cv
         };
