@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/picogeeks/blip/security/advisories/new
+    about: Please report security vulnerabilities privately rather than opening a public issue.
+  - name: Questions, Ideas & Discussions
+    url: https://github.com/picogeeks/blip/discussions
+    about: Ask usage questions, share homelab/network setups, or discuss larger feature ideas (RFCs).
+  - name: Methodology & Metrics Docs
+    url: https://github.com/picogeeks/blip/blob/main/docs/methodology.md
+    about: Read how blip measures throughput, latency, jitter, packet loss, and blip Score.
