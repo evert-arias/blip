@@ -27,6 +27,7 @@ All notable changes to `blip` — including pre-releases — are documented in t
 - **TUI Polish:**
   - Added a Privacy Mode-aware delete confirmation modal on `[D]` (`Y`/`Enter` confirm, `N`/`Esc` cancel) to prevent accidental history removal.
   - Added a subtle fixed-width sweeping status ellipsis (`480 ms`/step), startup network profile detection indicator, and `warn` amber status coloring while cancelling tests.
+  - Required a routable IPv4 address for active split-tunnel VPN detection across Linux, macOS, and Windows (preventing false positives from idle/logged-out Tailscale Wintun adapters) and fixed ASCII privacy masking (`***`) for VPN labels under `--no-unicode`.
 
 ## [v0.9.0] - 2026-12-22
 
