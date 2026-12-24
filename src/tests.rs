@@ -2877,5 +2877,71 @@ fn test_status_line_animation_and_ellipsis() {
     assert_eq!(ellipsis_active_dot(18), 0);
 }
 
+#[test]
+fn test_cross_platform_vpn_ipv4_detection() {
+    use crate::engine::{
+        extract_ifconfig_inet_ipv4, is_routable_tunnel_ipv4, parse_linux_ip_addr_ipv4,
+        parse_windows_netsh_ipv4_ifaces,
+    };
+
+    assert!(is_routable_tunnel_ipv4("100.100.50.10"));
+    assert!(is_routable_tunnel_ipv4("10.8.0.2"));
+    assert!(is_routable_tunnel_ipv4("192.168.1.42"));
+    assert!(!is_routable_tunnel_ipv4("127.0.0.1"));
+    assert!(!is_routable_tunnel_ipv4("169.254.12.34"));
+    assert!(!is_routable_tunnel_ipv4("0.0.0.0"));
+    assert!(!is_routable_tunnel_ipv4("not-an-ip"));
+
+    let linux_out = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: wlan0 inet 192.168.1.25/24 brd 192.168.1.255 scope global wlan0
+3: tailscale0 inet 100.88.12.3/32 scope global tailscale0
+4: wg0   inet 169.254.1.2/16 scope link wg0
+5: tun0@if7 inet 10.8.0.6/24 scope global tun0
+";
+    let linux_set = parse_linux_ip_addr_ipv4(linux_out);
+    assert!(linux_set.contains("wlan0"));
+    assert!(linux_set.contains("tailscale0"));
+    assert!(linux_set.contains("tun0"));
+    assert!(!linux_set.contains("lo"));
+    assert!(!linux_set.contains("wg0"));
+
+    assert_eq!(
+        extract_ifconfig_inet_ipv4("\tinet 100.90.1.2 --> 100.90.1.2 netmask 0xffffffff").as_deref(),
+        Some("100.90.1.2")
+    );
+    assert_eq!(
+        extract_ifconfig_inet_ipv4("\tinet 169.254.44.55 netmask 0xffff0000").as_deref(),
+        Some("169.254.44.55")
+    );
+    assert_eq!(extract_ifconfig_inet_ipv4("\tinet6 fe80::1%utun0 prefixlen 64"), None);
+
+    let win_out = r#"
+Configuration for interface "Wi-Fi"
+    DHCP enabled:                         Yes
+    IP Address:                           192.168.1.42
+    Subnet Prefix:                        192.168.1.0/24 (mask 255.255.255.0)
+    Default Gateway:                      192.168.1.1
+
+Configuration for interface "Tailscale"
+    DHCP enabled:                         No
+    Autoconfiguration IP Address:         169.254.10.20
+
+Configuration for interface "WireGuard"
+    DHCP enabled:                         No
+    IP Address:                           10.0.0.2
+    Subnet Prefix:                        10.0.0.0/24 (mask 255.255.255.0)
+
+Konfiguration der Schnittstelle "Tailscale-DE"
+    DHCP aktiviert:                       Nein
+    IP-Adresse:                           100.100.50.10
+"#;
+    let win_set = parse_windows_netsh_ipv4_ifaces(win_out);
+    assert!(win_set.contains("Wi-Fi"));
+    assert!(!win_set.contains("Tailscale"));
+    assert!(win_set.contains("WireGuard"));
+    assert!(win_set.contains("Tailscale-DE"));
+}
+
 
 

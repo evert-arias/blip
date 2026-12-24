@@ -1664,6 +1664,12 @@ pub fn detect_local_interface() -> (String, String, String, String) {
                 .filter_map(|e| e.file_name().into_string().ok())
                 .collect();
             names.sort();
+            let linux_ipv4_ifaces = Command::new("ip")
+                .args(["-4", "-o", "addr", "show"])
+                .output()
+                .ok()
+                .map(|out| parse_linux_ip_addr_ipv4(&String::from_utf8_lossy(&out.stdout)))
+                .unwrap_or_default();
             for net_if in names {
                 if net_if == "lo" {
                     continue;
@@ -1673,7 +1679,8 @@ pub fn detect_local_interface() -> (String, String, String, String) {
                     .map(|s| s.trim().to_string())
                     .unwrap_or_else(|_| "unknown".to_string());
                 if is_vpn_iface(&net_if) {
-                    if state == "up" || state == "unknown" {
+                    if (state == "up" || state == "unknown") && linux_ipv4_ifaces.contains(&net_if)
+                    {
                         active_tunnels.push(net_if);
                     }
                 } else if physical_fallback.is_empty() && state == "up" {
@@ -1702,16 +1709,17 @@ pub fn detect_local_interface() -> (String, String, String, String) {
                     if let Some((name, _)) = line.split_once(':') {
                         cur_if = name.to_string();
                     }
-                } else if !cur_if.is_empty()
-                    && line.contains("inet ")
-                    && !line.contains("127.0.0.1")
-                {
-                    if is_vpn_iface(&cur_if) {
-                        if !active_tunnels.contains(&cur_if) {
-                            active_tunnels.push(cur_if.clone());
+                } else if !cur_if.is_empty() {
+                    if let Some(ip) = extract_ifconfig_inet_ipv4(line) {
+                        if is_routable_tunnel_ipv4(&ip) {
+                            if is_vpn_iface(&cur_if) {
+                                if !active_tunnels.contains(&cur_if) {
+                                    active_tunnels.push(cur_if.clone());
+                                }
+                            } else if physical_fallback.is_empty() && cur_if.starts_with("en") {
+                                physical_fallback = cur_if.clone();
+                            }
                         }
-                    } else if physical_fallback.is_empty() && cur_if.starts_with("en") {
-                        physical_fallback = cur_if.clone();
                     }
                 }
             }
@@ -1728,7 +1736,17 @@ pub fn detect_local_interface() -> (String, String, String, String) {
                 default_iface = win_iface;
             }
             if let Some(vpn) = win_vpn {
-                active_tunnels.push(vpn);
+                let has_ipv4 = Command::new("netsh")
+                    .args(["interface", "ipv4", "show", "addresses"])
+                    .output()
+                    .ok()
+                    .map(|addr_out| {
+                        parse_windows_netsh_ipv4_ifaces(&String::from_utf8_lossy(&addr_out.stdout))
+                    })
+                    .is_some_and(|set| set.iter().any(|name| name.eq_ignore_ascii_case(&vpn)));
+                if has_ipv4 {
+                    active_tunnels.push(vpn);
+                }
             }
         }
     }
@@ -1753,6 +1771,94 @@ pub fn detect_local_interface() -> (String, String, String, String) {
     };
 
     (iface_summary, iface_type, vpn_name, lan_ip)
+}
+
+/// True when `raw` is a valid IPv4 address that is not loopback (`127.0.0.0/8`),
+/// link-local / APIPA (`169.254.0.0/16`), or unspecified (`0.0.0.0`).
+pub(crate) fn is_routable_tunnel_ipv4(raw: &str) -> bool {
+    let Ok(ip) = raw.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified()
+}
+
+/// Parse interface names that have a routable IPv4 address from `ip -4 -o addr show`.
+pub(crate) fn parse_linux_ip_addr_ipv4(output: &str) -> std::collections::HashSet<String> {
+    let mut active = std::collections::HashSet::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 || parts[2] != "inet" {
+            continue;
+        }
+        let iface = parts[1].split('@').next().unwrap_or(parts[1]);
+        let ip = parts[3].split('/').next().unwrap_or(parts[3]);
+        if is_routable_tunnel_ipv4(ip) {
+            active.insert(iface.to_string());
+        }
+    }
+    active
+}
+
+/// Extract the IPv4 address from a macOS `ifconfig` `inet ...` line.
+pub(crate) fn extract_ifconfig_inet_ipv4(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("inet ")?;
+    let ip = rest.split_whitespace().next()?;
+    if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+        Some(ip.to_string())
+    } else {
+        None
+    }
+}
+
+/// Parse interface names that have a routable IPv4 address from
+/// `netsh interface ipv4 show addresses` output on Windows (English and localized).
+pub(crate) fn parse_windows_netsh_ipv4_ifaces(output: &str) -> std::collections::HashSet<String> {
+    let mut active = std::collections::HashSet::new();
+    let mut cur_iface: Option<String> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            cur_iface = trimmed
+                .find('"')
+                .and_then(|start| {
+                    let rest = &trimmed[start + 1..];
+                    rest.find('"').map(|end| rest[..end].to_string())
+                })
+                .filter(|name| !name.is_empty());
+            continue;
+        }
+        let Some(ref iface) = cur_iface else {
+            continue;
+        };
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let low_key = key.to_lowercase();
+        let is_ip_field = low_key.contains("ip")
+            && !low_key.contains("subnet")
+            && !low_key.contains("prefix")
+            && !low_key.contains("mask")
+            && !low_key.contains("gateway")
+            && !low_key.contains("dns")
+            && !low_key.contains("wins");
+        if !is_ip_field {
+            continue;
+        }
+        let val_trimmed = val.trim();
+        if val_trimmed.contains('/') {
+            continue;
+        }
+        let ip = val_trimmed.split_whitespace().next().unwrap_or("");
+        if is_routable_tunnel_ipv4(ip) {
+            active.insert(iface.clone());
+        }
+    }
+    active
 }
 
 fn is_windows_vpn_name(name: &str) -> bool {
