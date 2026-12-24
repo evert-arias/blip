@@ -134,11 +134,11 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
-          args: --out dist-wheels
+          args: --out ${{ runner.temp }}/dist-wheels
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-sdist
-          path: dist-wheels/*.tar.gz
+          path: ${{ runner.temp }}/dist-wheels/*.tar.gz
 
   build-windows:
     runs-on: windows-latest

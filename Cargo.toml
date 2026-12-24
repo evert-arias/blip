@@ -18,6 +18,7 @@ exclude = [
     ".github/",
     "install.sh",
     "pyproject.toml",
+    "dist-wheels/",
     "ROLLOUT.md",
 ]
 
