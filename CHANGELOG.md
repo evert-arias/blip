@@ -2,6 +2,12 @@
 
 All notable changes to `blip` — including pre-releases — are documented in this file.
 
+## [v0.10.1] - 2026-12-24
+
+### Fixed & Improved
+- **PyPI `sdist` Packaging Fix:** Excluded `dist-wheels/` from `.gitignore` and `Cargo.toml` and built `sdist` archives outside the source tree (`runner.temp`) so `maturin` never packs its own temporary tarball recursively.
+- **Documentation:** Refreshed `README.md` for `v0.10.x` accuracy, decluttered layout, added missing `--expect-edge` reference, and linked `docs/glossary.md`.
+
 ## [v0.10.0] - 2026-12-23
 
 ### Added
